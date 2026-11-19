@@ -26,6 +26,7 @@ pub const TextFilter = struct {
     hidden_from: usize = 0,
     hid: bool = false, // an envelope was hidden (TF_TOOL_CALL_GUARD logs it)
     deferred: bool = false, // a closed envelope was hidden: later prose waits for the reply's final content
+    defer_after_close: bool = true,
     code: reply_code.Scanner = .{},
 
     pub fn feed(f: *TextFilter, a: Allocator, text: []const u8) Allocator.Error![]const u8 {
@@ -41,11 +42,12 @@ pub const TextFilter = struct {
     }
 
     fn step(f: *TextFilter, finished: bool) []const u8 {
-        const b = f.buf.items;
+        var b = f.buf.items;
         const emit_start = f.sent;
         if (f.hidden) |tag| {
             f.matchCloser(b, tag);
-            return b[emit_start..f.sent];
+            if (f.hidden != null or f.deferred) return f.buf.items[emit_start..f.sent];
+            b = f.buf.items;
         }
         while (std.mem.indexOfScalarPos(u8, b, f.scan, '<')) |start| {
             switch (f.code.check(b, start, finished)) {
@@ -84,7 +86,9 @@ pub const TextFilter = struct {
                 f.hid = true;
                 f.hidden_from = start + end + 1;
                 f.matchCloser(b, f.hidden.?);
-                return b[emit_start..f.sent];
+                if (f.hidden != null or f.deferred) return f.buf.items[emit_start..f.sent];
+                b = f.buf.items;
+                continue;
             }
             f.sent = start + 1;
             f.scan = start + 1;
@@ -104,7 +108,16 @@ pub const TextFilter = struct {
             }
             if (b[i + 1] == '/' and std.ascii.eqlIgnoreCase(b[i + 2 .. i + 2 + name.len], name) and b[i + 2 + name.len] == '>') {
                 f.hidden = null;
-                f.deferred = true;
+                if (f.defer_after_close) {
+                    f.deferred = true;
+                } else {
+                    const close_end = i + 3 + name.len;
+                    const rest = f.buf.items[close_end..];
+                    std.mem.copyForwards(u8, f.buf.items[f.sent..][0..rest.len], rest);
+                    f.buf.items.len = f.sent + rest.len;
+                    f.scan = f.sent;
+                    f.code.jumpTo(f.sent);
+                }
                 return;
             }
             at = i + 1;
@@ -131,7 +144,9 @@ pub const Policy = struct {
 
     /// Filters a str delta's text (dict deltas lose tool_calls and filter content), or passes it through.
     pub fn text(p: *Policy, a: Allocator, s: []const u8) Allocator.Error![]const u8 {
-        return if (p.filtering()) p.filter.feed(a, s) else s;
+        if (!p.filtering()) return s;
+        if (!p.single) p.filter.defer_after_close = false;
+        return p.filter.feed(a, s);
     }
 
     pub fn flush(p: *Policy) []const u8 {
@@ -140,7 +155,7 @@ pub const Policy = struct {
 
     pub fn content(p: *const Policy, a: Allocator, s: []const u8) Allocator.Error![]const u8 {
         if (!p.filtering()) return s;
-        var f: TextFilter = .{};
+        var f: TextFilter = .{ .defer_after_close = p.single };
         const head = try f.feed(a, s);
         return std.mem.concat(a, u8, &.{ head, f.finish() });
     }
@@ -172,7 +187,7 @@ pub const Policy = struct {
 
 /// ``s`` without its call envelopes (whole ones, and an unclosed one to the end).
 pub fn hideCalls(a: Allocator, s: []const u8) Allocator.Error![]const u8 {
-    var f: TextFilter = .{};
+    var f: TextFilter = .{ .defer_after_close = false };
     const head = try f.feed(a, s);
     return std.mem.concat(a, u8, &.{ head, f.finish() });
 }

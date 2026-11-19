@@ -228,7 +228,15 @@ pub const Server = struct {
             };
         };
         const a = srv.arena.allocator();
-        srv.eos = try @import("extra_eos.zig").merge(a, text, try a.dupe(u32, text.eosIds()));
+        srv.eos = blk: {
+            const base = try a.dupe(u32, text.eosIds());
+            const raw = extra_eos.fromEnv() orelse break :blk base;
+            var unknown: []const u8 = "";
+            break :blk extra_eos.merge(a, base, raw, text, model_text.Text.tokenId, &unknown) catch |e| {
+                if (e == error.UnknownExtraEos) log.line("TF_EXTRA_EOS: token \"{s}\" is not in this tokenizer", .{unknown});
+                return e;
+            };
+        };
         if (text.tokenId(reply_text.channel_markers.close) != null) srv.markers = reply_text.channel_markers;
         const minimax = text.tokenId(reply_text.mm_markers.close) != null;
         if (minimax) srv.markers = reply_text.mm_markers;
