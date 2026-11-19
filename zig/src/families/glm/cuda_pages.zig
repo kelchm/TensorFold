@@ -180,10 +180,30 @@ pub const Pages = struct {
 
     /// Whether a request's pages fit now and a paged sequence is free for it. One that needs more pages than the whole
     /// pool holds is admitted at once, so its opening refuses it (error.PoolTooSmall) instead of it waiting forever.
-    pub fn fits(p: *const Pages, prompt: usize, max_tokens: usize) bool {
+    pub fn fits(p: *Pages, prompt: usize, max_tokens: usize) bool {
         const n = need(p.layout, prompt, max_tokens);
-        for (p.used) |u| if (!u) return n > p.pool.total() or p.pool.fits(n);
-        return false;
+        const free_seq = for (p.used) |u| {
+            if (!u) break true;
+        } else false;
+        const ok = free_seq and (n > p.pool.total() or p.pool.fits(n));
+        p.noteWait(n, prompt, max_tokens, ok, free_seq);
+        return ok;
+    }
+
+    /// One line when admission starts holding a request back, saying for what, and one when it fits again.
+    fn noteWait(p: *Pages, n: usize, prompt: usize, max_tokens: usize, ok: bool, free_seq: bool) void {
+        if (@import("builtin").is_test) return;
+        if (ok) { // the held-back request's own admission ends its wait (another request fitting beside it does not)
+            if (p.waiting == n) {
+                std.log.info("kv pool: the request waiting for {d} pages fits now ({d} free of {d})", .{ n, p.pool.available(), p.pool.total() });
+                p.waiting = null;
+            }
+            return;
+        }
+        if (p.waiting == n) return;
+        p.waiting = n;
+        if (!free_seq) return std.log.info("kv pool: a request ({d} prompt + {d} reply tokens, {d} pages) waits for a stream: all {d} paged sequences are busy", .{ prompt, max_tokens, n, p.used.len });
+        std.log.info("kv pool: a request ({d} prompt + {d} reply tokens) waits for {d} pages: {d} free and {d} reclaimable of {d}, while the running streams hold the rest", .{ prompt, max_tokens, n, p.pool.available(), p.pool.reclaimable(), p.pool.total() });
     }
 
     /// Rank 0: paged slot `slot` takes the pages of a prompt, its reply and a last window; LaneMemory: not yet.
@@ -234,6 +254,9 @@ pub const Pages = struct {
 
     /// The slot's sequence reaches its pages' rows (past the `kept` first, NaN first under TF_KV_POISON).
     fn mapped(p: *Pages, slot: u32, ids: []const u32, kept: usize) !void {
+        // every id names a page of this pool, on every rank (the kernels read pt[pos / 512] for pos under the capacity
+        // set below, and State.ready refuses a pass past it), so no table can send a kernel past the pages' arena
+        for (ids) |id| if (id >= p.pool.total()) return error.BadStep;
         const st = &p.e.seqs.items[slot].?.st;
         const page = p.page;
         if (p.poison) for (ids[kept..]) |id| try p.e.d.check(p.e.d.api.cuMemsetD32Async(p.base() + id * page, 0xFFFF_FFFF, page / 4, p.e.stream.handle), "cuMemsetD32Async");
