@@ -3,6 +3,7 @@ const std = @import("std");
 const json = @import("json");
 const chat = @import("chat.zig");
 const tool_parse = @import("tool_parse.zig");
+const tool_policy = @import("tool_policy.zig");
 const tool_stream = @import("tool_stream.zig");
 const cortheon = @import("cortheon/cortheon.zig");
 const log = @import("log.zig");
@@ -14,7 +15,14 @@ const choice: u32 = 0;
 
 pub fn attach(r: anytype, reply: *chat.Reply) Allocator.Error!?[]Value {
     const tools = r.plan.input.tools;
-    if (tools.len == 0) return null;
+    if (tools.len == 0) {
+        if (r.plan.policy.guard) {
+            const shown = try r.plan.policy.content(r.a, reply.content);
+            if (shown.len != reply.content.len) log.line("tool-call guard: hid call markup from {s}, a reply to a request without tools", .{r.id});
+            reply.content = shown;
+        }
+        return null;
+    }
     if (reply.native_tool_format) {
         const found = reply.native_calls;
         const calls = (if (r.turn != null) cortheon.clientCalls(found) else found) orelse return null;
@@ -33,12 +41,16 @@ pub fn attach(r: anytype, reply: *chat.Reply) Allocator.Error!?[]Value {
     const cut = if (!r.plan.policy.single and std.mem.eql(u8, reply.finish_reason, "length")) try tool_stream.cutCalls(r.a, reply.content, tools) else null;
     if (cut != null) reply.content = try @import("reply_text.zig").cutProse(r.a, reply.content);
     const found = cut orelse parsed.calls;
+    // TF_TOOL_CALL_GUARD: the envelopes the parser kept as text (unoffered tools, malformed calls) leave the reply
+    const dropped = r.plan.policy.drop_rejected and parsed.rejected_envelopes > 0;
+    const base = if (dropped) try tool_policy.hideCalls(r.a, parsed.content) else parsed.content;
+    if (dropped) log.line("tool-call guard: hid {d} unoffered or malformed tool envelopes from {s}", .{ parsed.rejected_envelopes, r.id });
     const calls = (if (r.turn != null) cortheon.clientCalls(found) else found) orelse {
-        if (r.plan.policy.single or parsed.calls != null) reply.content = try r.plan.policy.parsedContent(r.a, parsed.content);
+        if (r.plan.policy.single or parsed.calls != null or dropped) reply.content = try r.plan.policy.parsedContent(r.a, base);
         return null;
     };
     if (cut != null) return try numbered(r, calls);
-    reply.content = try r.plan.policy.parsedContent(r.a, parsed.content);
+    reply.content = try r.plan.policy.parsedContent(r.a, base);
     reply.finish_reason = "tool_calls";
     if (r.plan.policy.single) reply.tool_calls_streamed = false;
     return try numbered(r, if (r.plan.policy.single and calls.len > 1) calls[0..1] else calls);
