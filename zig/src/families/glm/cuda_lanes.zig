@@ -293,6 +293,10 @@ pub const Lanes = struct {
         const marks: []const u32 = if (share) (try share_mod.begin(self.x.e, s, &owner, &adopt)).marks else &.{};
         var held = true;
         errdefer if (held) gpa.free(marks);
+        if (self.x.e.pages) |p| if (p.replyFor(ids.len, s.max_new)) |capped| if (capped < s.max_new) {
+            std.log.info("kv pool: a request of {d} prompt tokens asks {d} reply tokens and opens with {d}: the pool holds no more pages", .{ ids.len, s.max_new, capped });
+            s.max_new = @intCast(capped);
+        };
         const pages = try self.seat(s, ids.len, s.max_new, adopt.items);
         errdefer {
             self.x.e.release(self.lanes.get(s).?.slot);

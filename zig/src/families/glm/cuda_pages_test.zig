@@ -574,3 +574,19 @@ test "a request needing more pages than the whole pool is admitted at once and r
     p.close(1);
     try expect(p.fits(600, 100));
 }
+
+test "a request needing more pages opens with the pool's longest reply, not a refusal" {
+    var f: Fake = undefined;
+    try f.init(std.testing.allocator);
+    const l = try pages_mod.layout(std.testing.allocator, &f.e, 0);
+    const p = try f.pool(l, 3, 4, true); // 4 pages: 2,048 rows in all
+    defer f.deinit(p);
+    try expectEqual(@as(?usize, 1016), p.replyFor(1000, 3000)); // 2,048 rows minus the prompt and its window of 32
+    try expect(p.fits(1000, 3000)); // the capped ask: the whole pool, free while nothing runs
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3 }, try p.open(1, 1000, 1016)); // the lanes' capped ask
+    try expectEqual(@as(usize, 2048), f.e.seqs.items[1].?.st.capacity);
+    try expect(!p.fits(600, 100)); // waits: the running stream holds every page
+    p.close(1);
+    try expect(p.pool.idle() and p.pool.census().free == 4);
+    try std.testing.expectError(error.PoolTooSmall, p.open(1, 2049, 10)); // the prompt alone passes the pool's rows
+}

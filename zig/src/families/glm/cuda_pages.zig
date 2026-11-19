@@ -178,10 +178,22 @@ pub const Pages = struct {
         return slot < p.used.len;
     }
 
-    /// Whether a request's pages fit now and a paged sequence is free for it. One that needs more pages than the whole
-    /// pool holds is admitted at once, so its opening refuses it (error.PoolTooSmall) instead of it waiting forever.
+    /// The reply a request opens with: the asked one when its pages fit the pool, else the longest the pool holds
+    /// for its prompt (its window and run included), or null when even the prompt and its window take more pages
+    /// than the whole pool — no reply ever fits, so its opening refuses it (error.PoolTooSmall).
+    pub fn replyFor(p: *const Pages, prompt: usize, max_tokens: usize) ?usize {
+        const budget = p.pool.total();
+        if (need(p.layout, prompt, max_tokens) <= budget) return max_tokens;
+        const rows = (budget -| p.layout.runPages()) * @as(usize, p.layout.page_tokens);
+        if (prompt + fw.window_rows > rows) return null;
+        return rows - prompt - fw.window_rows;
+    }
+
+    /// Whether a request's pages fit now and a paged sequence is free for it. A reply longer than the pool holds
+    /// counts as the pool's longest (its opening takes that); a prompt that never fits even alone is admitted at
+    /// once, so its opening refuses it (error.PoolTooSmall) instead of it waiting forever.
     pub fn fits(p: *Pages, prompt: usize, max_tokens: usize) bool {
-        const n = need(p.layout, prompt, max_tokens);
+        const n = need(p.layout, prompt, p.replyFor(prompt, max_tokens) orelse max_tokens);
         const free_seq = for (p.used) |u| {
             if (!u) break true;
         } else false;
@@ -223,9 +235,10 @@ pub const Pages = struct {
         if (!p.paged(slot) or p.used[slot]) return error.SlotTaken;
         const n = need(p.layout, prompt, max_tokens);
         if (n > tableLen(p.e.capacity) or adopted.len > n) return error.PromptTooLong;
-        if (n > p.pool.total()) return error.PoolTooSmall; // never fits, even with every other stream done
+        const reply = p.replyFor(prompt, max_tokens) orelse return error.PoolTooSmall; // never fits, even with every other stream done
+        const m = need(p.layout, prompt, reply);
         const l = &p.leases[slot];
-        try p.pool.promise(l, n - adopted.len);
+        try p.pool.promise(l, m - adopted.len);
         errdefer p.pool.finish(l);
         if (adopted.len > 0) {
             held = false;
@@ -233,7 +246,7 @@ pub const Pages = struct {
         }
         var up: Upload = .{ .p = p, .slot = slot };
         if (adopted.len > 0) try Upload.write(&up, l.ids.items, 0);
-        try p.pool.cover(l, n, .{ .ctx = &up, .write = Upload.write });
+        try p.pool.cover(l, m, .{ .ctx = &up, .write = Upload.write });
         try p.mapped(slot, l.ids.items, adopted.len);
         return l.ids.items;
     }
