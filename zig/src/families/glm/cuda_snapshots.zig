@@ -127,14 +127,25 @@ fn ringHolds(base: usize, len: usize, rows: usize) bool {
 
 /// A blank state made whole from its image's words (its bytes are in or follow): a restore takes it from here.
 pub fn seal(e: anytype, id: u64, mtp_len: usize, bases: [2]usize, cur: u64, below: u64) !void {
+    return sealWithHalf(e, id, mtp_len, bases, cur, below, null);
+}
+
+/// `seal` checking an optional live-half header bit against this server's mode and every layer's KDA copy bit.
+pub fn sealWithHalf(e: anytype, id: u64, mtp_len: usize, bases: [2]usize, cur: u64, below: u64, half: ?u1) !void {
     const s = e.snaps.getPtr(id) orelse return error.NoKeptState;
     if (s.len != 0) return error.StateKept;
     if (s.cur.len > 64 or (s.cur.len < 64 and cur >> @intCast(s.cur.len) != 0)) return error.DiskWords;
+    const expect_live = layout.liveHalfEnabled() and e.cur.st.kda_layers > 0;
+    if (expect_live != (half != null)) return error.DiskLayout;
+    if (half) |h| {
+        const mask: u64 = if (s.cur.len == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(s.cur.len)) - 1;
+        if (cur != (if (h == 1) mask else 0)) return error.DiskWords;
+    }
     const head = if (e.mtp) @min(e.capacity, s.pos + @import("cuda_state.zig").window_rows) else 0;
     if (mtp_len > head) return error.DiskWords;
     const rows = e.cur.st.ring_rows;
     if (!ringHolds(bases[0], s.pos, rows) or !ringHolds(bases[1], mtp_len, rows)) return error.DiskWords;
-    const n = try layout.Plan.size(&e.cur.st, &e.c, e.capacity, s.pos, if (e.mtp) mtp_len else null, s.shared);
+    const n = try layout.Plan.sizeWithHalf(&e.cur.st, &e.c, e.capacity, s.pos, if (e.mtp) mtp_len else null, s.shared, half);
     if (n == 0 or n > s.lease.ids.items.len * pages.page) return error.SnapshotSize;
     for (s.cur, 0..) |*b, i| b.* = @intCast(cur >> @intCast(i) & 1);
     s.len = n;

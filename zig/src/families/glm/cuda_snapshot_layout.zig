@@ -51,9 +51,14 @@ pub const Plan = struct {
 
     /// A prefix's bytes at `at`, rows to `capacity` counted held or not (a paged sequence holds its request's alone).
     pub fn size(st: *const State, c: *const Config, capacity: usize, at: usize, head: ?usize, shared: usize) !usize {
+        return sizeWithHalf(st, c, capacity, at, head, shared, halfOf(st.cur, st.kda_layers, liveHalfEnabled()));
+    }
+
+    /// `size` for an explicit KDA `half` (null: both halves); used by disk `seal` to match the image's header.
+    pub fn sizeWithHalf(st: *const State, c: *const Config, capacity: usize, at: usize, head: ?usize, shared: usize, half: ?u1) !usize {
         var whole = st.*;
         whole.capacity = capacity;
-        return (try make(&whole, c, at, head, shared, true, halfOf(st.cur, st.kda_layers, liveHalfEnabled()))).len;
+        return (try make(&whole, c, at, head, shared, true, half)).len;
     }
 
     fn make(st: *const State, c: *const Config, at: usize, head: ?usize, shared: usize, sizing: bool, half: ?u1) !Plan {

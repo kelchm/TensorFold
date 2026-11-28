@@ -10,21 +10,27 @@ const Engine = @import("cuda_engine.zig").Engine;
 pub var link: ?*follow.Link = null;
 
 /// A disk step's op (Header.flags); its id is `a`, its image offset `seed`, its bytes `depth`, its rank `top_k`.
-pub const Op = enum(u32) { blank = 1, rows, take, seal, prefixes };
+pub const Op = enum(u32) { blank = 1, rows, take, seal, prefixes, words };
 const kind = @backingInt(follow.Kind.disk); // each op crosses the follow link as a disk step, its bytes as the ids
+
+/// Per-rank words check gathered before any `take`: status (0 ok, 1 NoKeptState, 2 SnapshotShape), word 7, cur bits.
+const WordCheck = extern struct { status: u64, lword: u64, cur: u64 };
 
 /// This rank's image shape (every sequence of the engine has the same).
 pub fn shape(e: *const Engine) !image.Shape {
     return image.Shape.of(&e.cur.st, &e.c, e.capacity, e.mtp);
 }
 
-/// The words of a kept state on this rank: its position, head rows, ring bases, KDA copy bits and layout (unsplit).
+/// The words of a kept state on this rank: its position, head rows, ring bases, KDA copy bits, layout and live half.
 pub fn wordsOf(e: *const Engine, id: u64) !image.Words {
     const s = e.snaps.get(id) orelse return error.NoKeptState;
     if (s.cur.len > 64) return error.SnapshotShape;
     var cur: u64 = 0;
     for (s.cur, 0..) |b, i| cur |= @as(u64, b) << @intCast(i);
-    return .{ .at = s.pos, .mtp_len = s.mtp_len, .base = s.bases[0], .mtp_base = s.bases[1], .cur = cur, .world = e.share.world, .below = s.below };
+    const live = snapshots.layout.liveHalfEnabled();
+    const half = snapshots.layout.halfOf(s.cur, e.cur.st.kda_layers, live);
+    if (live and e.cur.st.kda_layers > 0 and half == null) return error.SnapshotShape;
+    return .{ .at = s.pos, .mtp_len = s.mtp_len, .base = s.bases[0], .mtp_base = s.bases[1], .cur = cur, .world = e.share.world, .below = s.below, .half = half };
 }
 
 /// Bytes [off, off + host.len) of this rank's image of `id`, out (lease to host) or in; unsealed: before its head only.
@@ -61,7 +67,8 @@ fn through(e: *Engine, id: u64, off: u64, len: u64, how: anytype) !void {
     var segs: std.ArrayList(image.Seg) = .empty;
     defer segs.deinit(e.gpa);
     try image.segments(sh, at, s.mtp_len, &segs, e.gpa);
-    var w = (try wordsOf(e, id)).encode();
+    var w: [image.Words.count]u64 = @splat(0);
+    if (off < image.Words.bytes) w = (try wordsOf(e, id)).encode();
     const pool = if (e.snap_pages) |*p| p else return error.NoSnapshotCache;
     try how.run(image.Copy{ .d = e.d, .pool = pool, .lease = &s.lease, .segs = segs.items, .words = &w }, off);
 }
@@ -169,8 +176,50 @@ pub fn take(e: *Engine, rank: u32, id: u64, off: u64, out: []u8) !void {
     }
 }
 
+fn localWords(e: *const Engine, id: u64) WordCheck {
+    const w = wordsOf(e, id) catch |err| return .{
+        .status = switch (err) {
+            error.NoKeptState => 1,
+            error.SnapshotShape => 2,
+        },
+        .lword = 0,
+        .cur = 0,
+    };
+    const enc = w.encode();
+    return .{ .status = 0, .lword = enc[7], .cur = enc[5] };
+}
+
+fn wordError(status: u64) anyerror!void {
+    return switch (status) {
+        0 => {},
+        1 => error.NoKeptState,
+        else => error.SnapshotShape,
+    };
+}
+
+/// Rank 0: collectively verify every rank's words, live-half mode/bit and KDA copy bits before any `take`.
+pub fn agreeWords(e: *Engine, id: u64) !void {
+    const mine = localWords(e, id);
+    const x = leader(e) orelse return wordError(mine.status);
+    var all: [64]WordCheck = undefined;
+    if (e.share.world > all.len) return error.BadStep;
+    const size = @sizeOf(WordCheck);
+    // Allocate and upload rank 0's collective buffer before Op.words so setup errors never hang followers.
+    var dev = try cuda.DeviceBuffer.alloc(x.link.d, size * e.share.world);
+    defer dev.free();
+    try dev.upload(e.share.rank * size, std.mem.asBytes(&mine));
+    try x.disk(.{ .kind = kind, .flags = @backingInt(Op.words), .a = id }, &.{});
+    const gathered = x.link.lib.api.ncclAllGather(dev.ptr + e.share.rank * size, dev.ptr, size, .u8, x.link.comm, x.link.stream.handle);
+    try x.link.lib.check(gathered, "ncclAllGather");
+    try x.link.stream.synchronize();
+    try dev.download(0, std.mem.sliceAsBytes(all[0..e.share.world]));
+    for (all[0..e.share.world]) |w| try wordError(w.status);
+    for (all[1..e.share.world]) |w| if (w.lword != all[0].lword or w.cur != all[0].cur) return error.RanksDiffer;
+}
+
 /// Rank 0: each other rank's bytes of `id` past its prefix (`each`) equal to `shared`, but for `loose` (zeros there).
 pub fn same(e: *Engine, id: u64, each: []const u64, shared: []const u8, loose: []const image.Span, theirs: []u8) !void {
+    try agreeWords(e, id);
     for (each[1..], 1..) |q, r| {
         try take(e, @intCast(r), id, image.Words.bytes + q, theirs);
         image.clear(loose, 0, theirs);
@@ -178,14 +227,15 @@ pub fn same(e: *Engine, id: u64, each: []const u64, shared: []const u8, loose: [
     }
 }
 
-/// Words read back for a state at `at`: refused by name unless this server's world and layout (unsplit) wrote them.
+/// Words read back for `at`: refused unless this server's world, layout and live-half mode wrote them.
 pub fn decode(e: *const Engine, x: [image.Words.count]u64, at: u32) !image.Words {
-    return image.Words.decode(x, at, @intCast(e.share.world), .unsplit);
+    const live_half = snapshots.layout.liveHalfEnabled() and e.cur.st.kda_layers > 0;
+    return image.Words.decodeMode(x, at, @intCast(e.share.world), .unsplit, live_half);
 }
 
-/// Rank 0: every rank's blank `id` sealed with `w` (head rows, ring bases, KDA copy bits and cut digest).
+/// Rank 0: every rank's blank `id` sealed with `w` (head rows, ring bases, KDA copy bits, live half and cut digest).
 pub fn seal(e: *Engine, id: u64, w: image.Words) !void {
-    try snapshots.seal(e, id, w.mtp_len, .{ w.base, w.mtp_base }, w.cur, w.below);
+    try snapshots.sealWithHalf(e, id, w.mtp_len, .{ w.base, w.mtp_base }, w.cur, w.below, w.half);
     if (leader(e)) |x| {
         const words = w.encode();
         try x.disk(.{ .kind = kind, .flags = @backingInt(Op.seal), .a = id }, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(&words)));
@@ -213,7 +263,7 @@ fn gather(l: *follow.Link, e: *const Engine, mine: u64, out: []u64) !void {
 
 /// A rank other than 0: rank 0's disk step on this rank's copy of its state.
 pub fn step(e: *Engine, l: *follow.Link, h: follow.Header, ids: []const u32) !void {
-    if (h.flags < @backingInt(Op.blank) or h.flags > @backingInt(Op.prefixes)) return error.BadStep;
+    if (h.flags < @backingInt(Op.blank) or h.flags > @backingInt(Op.words)) return error.BadStep;
     const op: Op = @fromBackingInt(h.flags);
     const rank: u32 = @intCast(e.share.rank);
     switch (op) {
@@ -223,7 +273,7 @@ pub fn step(e: *Engine, l: *follow.Link, h: follow.Header, ids: []const u32) !vo
             var x: [image.Words.count]u64 = undefined;
             @memcpy(std.mem.sliceAsBytes(&x), std.mem.sliceAsBytes(ids));
             const w = try decode(e, x, @intCast((e.snaps.get(h.a) orelse return error.NoKeptState).pos));
-            try snapshots.seal(e, h.a, w.mtp_len, .{ w.base, w.mtp_base }, w.cur, w.below);
+            try snapshots.sealWithHalf(e, h.a, w.mtp_len, .{ w.base, w.mtp_base }, w.cur, w.below, w.half);
         },
         .rows => {
             try fits(ids, h.depth, l.buf.len - 64);
@@ -245,6 +295,20 @@ pub fn step(e: *Engine, l: *follow.Link, h: follow.Header, ids: []const u32) !vo
             const sh = try shape(e);
             try gather(l, e, sh.prefix, out[0..e.share.world]);
             try gather(l, e, sh.window, out[0..e.share.world]);
+        },
+        .words => {
+            if (e.share.world > 64) return error.BadStep;
+            const mine = localWords(e, h.a);
+            const size = @sizeOf(WordCheck);
+            if (64 + size * e.share.world <= l.buf.len) {
+                try l.buf.upload(64 + e.share.rank * size, std.mem.asBytes(&mine));
+                const base = l.buf.ptr + 64;
+                try l.lib.check(l.lib.api.ncclAllGather(base + e.share.rank * size, base, size, .u8, l.comm, l.stream.handle), "ncclAllGather");
+                try l.stream.synchronize();
+            } else {
+                var out: [64]WordCheck = undefined;
+                try @import("cuda_ranks.zig").gather(WordCheck, l.d, l.lib, l.comm, l.stream, e.share.rank, mine, out[0..e.share.world]);
+            }
         },
     }
 }

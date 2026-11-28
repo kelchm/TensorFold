@@ -16,6 +16,7 @@ const t = std.testing;
 const Wire = struct {
     var fail = false;
     var odd: c_int = 0; // a rank whose bytes differ from rank 0's (0: none)
+    var gather_world: usize = 2;
     var sent: [8]follow.Header = undefined;
     var steps: usize = 0;
     var casts: usize = 0;
@@ -23,6 +24,7 @@ const Wire = struct {
     fn reset() void {
         fail = false;
         odd = 0;
+        gather_world = 2;
         steps = 0;
         casts = 0;
     }
@@ -41,6 +43,15 @@ const Wire = struct {
         if (root != 0) for (@as([*]u8, @ptrFromInt(dst))[0..n], 0..) |*b, i| {
             b.* = byte(i) ^ @intFromBool(root == odd);
         };
+        return 0;
+    }
+    fn allgather(src: cuda.abi.DevicePtr, dst: cuda.abi.DevicePtr, n: usize, _: cuda.nccl.DataType, _: cuda.nccl.Comm, _: cuda.abi.Stream) callconv(.c) cuda.nccl.Result {
+        if (fail) return 1;
+        const mine = @as([*]const u8, @ptrFromInt(src))[0..n];
+        for (0..gather_world) |r| {
+            const out = @as([*]u8, @ptrFromInt(dst + r * n))[0..n];
+            if (@intFromPtr(out.ptr) != @intFromPtr(mine.ptr)) @memcpy(out, mine);
+        }
         return 0;
     }
     fn device(out: *cuda.abi.Device) callconv(.c) cuda.abi.Result {
@@ -75,6 +86,7 @@ const Rig = struct {
         x.d.api.cuDeviceGetAttribute = Wire.attribute;
         x.lib = .{ .lib = undefined, .api = undefined };
         x.lib.api.ncclBroadcast = Wire.broadcast;
+        x.lib.api.ncclAllGather = Wire.allgather;
         x.seq = .{ .st = try State.initFormat(a, &x.d, &x.m.w, fixture.capacity, false) };
         errdefer x.seq.st.deinit();
         const e = try a.create(Engine);
@@ -195,7 +207,7 @@ test "GLM disk ranks: a follower refuses a disk step rank 0 does not send, befor
     const room = x.link.ids.len * 4;
     const bad = [_]struct { h: follow.Header, n: usize }{
         .{ .h = .{ .kind = disk, .flags = 0 }, .n = 0 }, // no op
-        .{ .h = .{ .kind = disk, .flags = op(.prefixes) + 1 }, .n = 0 }, // past the last op
+        .{ .h = .{ .kind = disk, .flags = op(.words) + 1 }, .n = 0 }, // past the last op
         .{ .h = .{ .kind = disk, .flags = op(.seal), .a = 1 }, .n = 1 }, // words of another length
         .{ .h = .{ .kind = disk, .flags = op(.rows), .a = 1, .depth = 8 }, .n = 3 }, // a table of part pieces
         .{ .h = .{ .kind = disk, .flags = op(.rows), .a = 1, .depth = 9 }, .n = 4 }, // pieces of other bytes than the step's
@@ -206,6 +218,7 @@ test "GLM disk ranks: a follower refuses a disk step rank 0 does not send, befor
     for (bad) |b| try t.expectError(error.BadStep, ranks.step(x.e, &x.link, b.h, x.ids[0..b.n]));
     x.e.share.world = 65; // more ranks than a gather holds
     try t.expectError(error.BadStep, ranks.step(x.e, &x.link, .{ .kind = disk, .flags = op(.prefixes) }, &.{}));
+    try t.expectError(error.BadStep, ranks.step(x.e, &x.link, .{ .kind = disk, .flags = op(.words) }, &.{}));
     try t.expectEqual(@as(u32, 0), x.e.snaps.count());
     try t.expectEqual(@as(usize, 0), Wire.casts);
 }
@@ -214,14 +227,19 @@ test "GLM disk ranks: each other rank's shared bytes come from past its own pref
     var x: Rig = undefined;
     try x.init();
     defer x.deinit();
+    try snapshots.blankAs(x.e, 7, 2048);
+    x.e.share.world = 3;
+    Wire.gather_world = 3;
     ranks.link = &x.link;
     const prefixes = [_]u64{ 4096, 1024, 2048 }; // TP=3: each rank's own bytes first
     var shared: [100]u8 = undefined;
     for (&shared, 0..) |*b, i| b.* = Wire.byte(i);
     var theirs: [100]u8 = undefined;
     try ranks.same(x.e, 7, &prefixes, &shared, &.{}, &theirs);
-    try t.expectEqual(@as(usize, 2), Wire.steps);
-    for (Wire.sent[0..2], 1..) |h, r| {
+    try t.expectEqual(@as(usize, 3), Wire.steps);
+    try t.expectEqual(op(.words), Wire.sent[0].flags);
+    try t.expectEqual(@as(u64, 7), Wire.sent[0].a);
+    for (Wire.sent[1..3], 1..) |h, r| {
         try t.expectEqual(op(.take), h.flags);
         try t.expectEqual(@as(u64, 7), h.a);
         try t.expectEqual(@as(u32, @intCast(r)), h.top_k);
@@ -235,6 +253,31 @@ test "GLM disk ranks: each other rank's shared bytes come from past its own pref
     try ranks.same(x.e, 7, &prefixes, &shared, &loose, &theirs);
     Wire.odd = 2;
     try t.expectError(error.RanksDiffer, ranks.same(x.e, 7, &prefixes, &shared, &loose, &theirs));
+}
+
+test "GLM disk ranks: agreeWords setup alloc or upload failure never dispatches Op.words" {
+    var x: Rig = undefined;
+    try x.init();
+    defer x.deinit();
+    try snapshots.blankAs(x.e, 7, 2048);
+    ranks.link = &x.link;
+
+    // Alloc failure before Op.words dispatches zero steps to followers.
+    const prev_limit = try cuda.setAllocationLimit(cuda.usage(false).device);
+    defer _ = cuda.setAllocationLimit(prev_limit) catch {};
+    try t.expectError(error.OutOfDeviceMemory, ranks.agreeWords(x.e, 7));
+    try t.expectEqual(@as(usize, 0), Wire.steps);
+    try t.expectEqual(@as(usize, 0), Wire.casts);
+
+    // Upload failure after alloc frees dev and dispatches zero steps to followers.
+    _ = try cuda.setAllocationLimit(prev_limit);
+    const before = cuda.usage(false).device;
+    try cuda.copy_source.captureBegin(x.e.stream, .thread_local);
+    defer cuda.copy_source.captureEnd(x.e.stream);
+    try t.expectError(error.UnownedCaptureSource, ranks.agreeWords(x.e, 7));
+    try t.expectEqual(before, cuda.usage(false).device);
+    try t.expectEqual(@as(usize, 0), Wire.steps);
+    try t.expectEqual(@as(usize, 0), Wire.casts);
 }
 
 test "GLM disk ranks: rank 0 sends a block's pieces for every rank in as few steps as the link holds, and copies the shared ones itself" {

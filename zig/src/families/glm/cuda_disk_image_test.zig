@@ -557,3 +557,37 @@ test "GLM disk image: off-grid positions (at % 4 != 0) match Plan sizes, validat
         }
     }
 }
+
+test "GLM disk image: live-half Words and Shape shrink prefix/window by one KDA half and reject cross-mode decode" {
+    var m: Model = undefined;
+    try m.init();
+    var d = H.driver();
+    const a = std.testing.allocator;
+    var st = try State.initFormat(a, &d, &m.w, capacity, true);
+    defer st.deinit();
+    const half_len: u64 = st.kda_layers * st.rec_layer;
+    try expect(half_len > 0);
+    const full = try image.Shape.ofMode(&st, &m.w.config, capacity, true, false);
+    const live = try image.Shape.ofMode(&st, &m.w.config, capacity, true, true);
+    try expect(!full.live_half and live.live_half);
+    try expectEqual(full.prefix - half_len, live.prefix);
+    try expectEqual(full.window - half_len, live.window);
+    try expectEqual(full.prefix - full.window, live.prefix - live.window);
+    for ([_]u1{ 0, 1 }) |h| {
+        const plan = try Plan.withHalf(&st, &m.w.config, 2048, 2047, 0, h);
+        try expectEqual(@as(u64, plan.len), image.leaseBytes(live, 2048, 2047));
+        const w: image.Words = .{ .at = 2048, .mtp_len = 2047, .base = 0, .mtp_base = 0, .cur = if (h == 1) 0b11 else 0, .world = 2, .half = h };
+        const enc = w.encode();
+        try expectEqual(w, try image.Words.decodeMode(enc, 2048, 2, .unsplit, true));
+        try expectError(error.DiskLayout, image.Words.decodeMode(enc, 2048, 2, .unsplit, false));
+    }
+    const w_full: image.Words = .{ .at = 2048, .mtp_len = 2047, .base = 0, .mtp_base = 0, .cur = 0b10, .world = 2 };
+    const enc_full = w_full.encode();
+    try expectEqual(w_full, try image.Words.decodeMode(enc_full, 2048, 2, .unsplit, false));
+    try expectError(error.DiskLayout, image.Words.decodeMode(enc_full, 2048, 2, .unsplit, true));
+    var bad = enc_full;
+    bad[7] |= @as(u64, 1) << 9; // stray half bit without live_half_flag
+    try expectError(error.DiskLayout, image.Words.decodeMode(bad, 2048, 2, .unsplit, false));
+    bad[7] = @as(u64, 1) << 12; // unknown layout flag bit
+    try expectError(error.DiskLayout, image.Words.decodeMode(bad, 2048, 2, .unsplit, true));
+}

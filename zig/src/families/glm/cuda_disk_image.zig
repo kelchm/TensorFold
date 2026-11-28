@@ -19,27 +19,42 @@ pub const Words = struct {
     layout: Layout = .unsplit,
     owner: u64 = no_owner, // the rank holding its latent rows alone (split layouts); unsplit: no_owner
     below: u64 = 0, // cuda_prompt_cuts.below of the pass that kept it (0 on the plain grid)
+    half: ?u1 = null, // TF_GLM_KV_LIVE_HALF=1: the single KDA half the image holds (null: both halves)
 
     pub const count = 10;
     pub const bytes: u64 = count * 8;
     const format: u64 = 2;
+    const layout_mask: u64 = 0xff;
+    const live_half_flag: u64 = 1 << 8;
+    const half_bit: u64 = 1 << 9;
 
     /// Which rows each rank's image holds: unsplit, every rank every row (the only layout written so far).
     pub const Layout = enum(u64) { unsplit = 0, _ };
     pub const no_owner: u64 = std.math.maxInt(u64);
 
     pub fn encode(w: Words) [count]u64 {
-        return .{ format, w.at, w.mtp_len, w.base, w.mtp_base, w.cur, w.world, @backingInt(w.layout), w.owner, w.below };
+        const lword = @backingInt(w.layout) | if (w.half) |h| (live_half_flag | (@as(u64, h) << 9)) else 0;
+        return .{ format, w.at, w.mtp_len, w.base, w.mtp_base, w.cur, w.world, lword, w.owner, w.below };
     }
 
     /// Words read back, refused by name unless this format at `at`, written by `world` ranks in this server's `layout`.
     pub fn decode(x: [count]u64, at: u32, world: u32, layout: Layout) !Words {
+        return decodeMode(x, at, world, layout, false);
+    }
+
+    /// `decode` checking the encoded KDA live-half bit against this server's `live_half` mode.
+    pub fn decodeMode(x: [count]u64, at: u32, world: u32, layout: Layout, live_half: bool) !Words {
         if (x[0] != format or x[1] != at) return error.DiskWords;
         if (x[6] != world) return error.DiskWorld;
-        const l: Layout = @fromBackingInt(@intCast(x[7]));
+        if (x[7] & ~(layout_mask | live_half_flag | half_bit) != 0) return error.DiskLayout;
+        const has_half = (x[7] & live_half_flag) != 0;
+        const half_val = (x[7] & half_bit) != 0;
+        if (!has_half and half_val) return error.DiskLayout;
+        if (has_half != live_half) return error.DiskLayout;
+        const l: Layout = @fromBackingInt(x[7] & layout_mask);
         if (l != layout) return error.DiskLayout;
         if (if (l == .unsplit) x[8] != no_owner else x[8] >= world) return error.DiskLayout;
-        return .{ .at = x[1], .mtp_len = x[2], .base = x[3], .mtp_base = x[4], .cur = x[5], .world = x[6], .layout = l, .owner = x[8], .below = x[9] };
+        return .{ .at = x[1], .mtp_len = x[2], .base = x[3], .mtp_base = x[4], .cur = x[5], .world = x[6], .layout = l, .owner = x[8], .below = x[9], .half = if (has_half) @intFromBool(half_val) else null };
     }
 };
 
@@ -62,21 +77,28 @@ pub const Shape = struct {
     pooled_row: u32,
     capacity: u32,
     head: bool, // the MTP head's caches are kept (drafting)
+    live_half: bool = false, // TF_GLM_KV_LIVE_HALF=1 with KDA layers: prefix carries only the live KDA half
     window: u64, // the prefix's bytes before a verify window's rows (its KDA projections and saves, read by its keep)
     draft: u64, // the tail's bytes before the first-draft row (written at a prompt pass's end)
 
     pub fn of(st: *const State, c: *const Config, capacity: usize, head: bool) !Shape {
+        return ofMode(st, c, capacity, head, @import("cuda_snapshot_layout.zig").liveHalfEnabled());
+    }
+
+    pub fn ofMode(st: *const State, c: *const Config, capacity: usize, head: bool, live_half: bool) !Shape {
         if (st.rings.len == 0) return error.SnapshotShape;
         const base = st.arena.buf.ptr;
         const first = if (st.table != 0) st.rings[0] else if (st.caches.len > 0) st.caches[0].lc else st.mtp_caches.lc;
         const end = if (st.table != 0) st.table else base + st.arena.buf.len;
         if (first < base or st.mtp_pos_dev < first or end < st.mtp_pos_dev) return error.SnapshotShape;
         if (st.proj < base or first < st.proj or st.prompt_hidden < st.mtp_pos_dev or end < st.prompt_hidden) return error.SnapshotShape;
+        const half_len: u64 = if (live_half and st.kda_layers > 0) try std.math.mul(u64, st.kda_layers, st.rec_layer) else 0;
+        if (half_len > 0 and (st.rec < base or st.proj < st.rec or st.proj - st.rec < 2 * half_len)) return error.SnapshotShape;
         const fp8 = st.kv8 or (if (st.caches.len > 0) st.caches[0].ls != 0 else st.mtp_caches.ls != 0);
         return .{
-            .window = st.proj - base,
+            .window = (st.proj - base) - half_len,
             .draft = st.prompt_hidden - st.mtp_pos_dev,
-            .prefix = first - base,
+            .prefix = (first - base) - half_len,
             .tail = end - st.mtp_pos_dev,
             .layers = @intCast(st.caches.len),
             .latent = c.kv_lora * @as(u32, if (fp8) 1 else 2),
@@ -87,6 +109,7 @@ pub const Shape = struct {
             .pooled_row = c.i_dim * 2,
             .capacity = @intCast(capacity),
             .head = head,
+            .live_half = half_len > 0,
         };
     }
 

@@ -15,10 +15,10 @@ const Allocator = std.mem.Allocator;
 pub const image: rows.Image = .{ .parts = parts, .gather = gather, .blank = blank, .blank_bytes = blankBytes, .scatter = scatter, .whole = whole, .starts = startsOf, .set_starts = setStarts };
 
 /// Every rank's prefix bytes, read at attach (the process serves one model; rank 0 alone serves).
-var prefix_buf: [8]u64 = undefined;
-var prefixes: []const u64 = &.{};
+pub var prefix_buf: [8]u64 = undefined;
+pub var prefixes: []const u64 = &.{};
 /// Where each rank's verify window rows begin in its prefix (the probe's hash leaves them out).
-var window_buf: [prefix_buf.len]u64 = undefined;
+pub var window_buf: [prefix_buf.len]u64 = undefined;
 
 fn engineOf(ptr: *anyopaque) *Engine {
     return @ptrCast(@alignCast(ptr));
@@ -54,6 +54,7 @@ fn gather(ptr: *anyopaque, saved: api.prompt_cache.Saved, ranges: []const rows.i
     const k: *Kept = @ptrCast(@alignCast(saved));
     const rest = Rest.of(e);
     defer rest.done();
+    try ranks.agreeWords(e, k.id);
     var pieces: std.ArrayList(img.Piece) = .empty;
     defer pieces.deinit(e.gpa);
     const sh = try ranks.shape(e);
@@ -190,11 +191,22 @@ fn probe(a: Allocator, io: std.Io, backend: lanes.backend.Backend, e: *Engine) !
     return .{ .hash = std.hash.Wyhash.hash(0x676c6d, bytes), .rate = @as(f64, @floatFromInt(toks.len)) / (@as(f64, @floatFromInt(@max(ns, 1))) / 1e9) };
 }
 
-/// What --learn-conversations refuses before it reads a rank: TF_KV_SHARE, and more ranks than `prefix_buf` holds.
-fn refusal(e: *const Engine) !void {
+/// What --learn-conversations refuses before it reads a rank: full DSA, TF_KV_SHARE, or too many ranks.
+pub fn refusal(e: *const Engine) !void {
+    if (e.c.dsa) return error.UnsupportedModel;
     // TF_KV_SHARE leaves a kept state's prefix pages in the pool's prompt cache, outside the lease the image reads
     if (e.share_pages) return error.KvShareWithLearnConversations;
     if (e.share.world > prefix_buf.len) return error.TooManyRanks;
+}
+
+/// Identity facts hashed for a GLM disk store (distinct per world, shape, drafter, live-half mode and rank prefixes).
+pub fn attachFacts(a: Allocator, world: u64, sh: img.Shape, has_drafter: bool, rank_prefixes: []const u64) ![]u64 {
+    var facts: std.ArrayList(u64) = .empty;
+    errdefer facts.deinit(a);
+    try facts.appendSlice(a, &.{ world, sh.capacity, sh.ring_rows, sh.tail, @intFromBool(sh.head), @intFromBool(sh.scales), @intFromBool(has_drafter) });
+    if (sh.live_half) try facts.append(a, 1);
+    try facts.appendSlice(a, rank_prefixes);
+    return facts.toOwnedSlice(a);
 }
 
 /// --learn-conversations: every rank's prefix read, the identity probed on this thread, the store attached.
@@ -207,11 +219,10 @@ pub fn attach(a: Allocator, io: std.Io, ctx: *const cuda.Context, o: api.Open, r
     try ranks.prefixes(e, prefix_buf[0..e.share.world], window_buf[0..e.share.world]);
     prefixes = prefix_buf[0..e.share.world];
     const sh = try ranks.shape(e);
-    var facts: std.ArrayList(u64) = .empty;
-    try facts.appendSlice(a, &.{ e.share.world, sh.capacity, sh.ring_rows, sh.tail, @intFromBool(sh.head), @intFromBool(sh.scales), @intFromBool(e.drafter != null) });
-    try facts.appendSlice(a, prefixes);
+    const facts = try attachFacts(a, e.share.world, sh, e.drafter != null, prefixes);
+    defer a.free(facts);
     const p = try probe(a, io, loaded.backend, e);
-    const id = try cuda_disk.identityOf(a, io, ctx, o.dir, kernels, facts.items, p.hash, .{ .family = o.model_type, .backend = "cuda" });
+    const id = try cuda_disk.identityOf(a, io, ctx, o.dir, kernels, facts, p.hash, .{ .family = o.model_type, .backend = "cuda" });
     const r = try open(store, o, root, id, img.longest(sh));
     r.prefill_rate = p.rate;
     std.log.info("glm: conversation states on disk in {s} ({d} states, {d} MiB of {d} MiB; {d} ranks' parts; a save stages up to {d} MiB)", .{ r.dir, r.states.items.len, r.held() >> 20, r.cap >> 20, prefixes.len, r.staging_bytes >> 20 });
@@ -254,6 +265,7 @@ fn maxFittingTokens(store: *const api.prompt_cache.Store, longest: u32) u32 {
 test "GLM disk attach: TF_KV_SHARE and more ranks than the prefixes hold are refused by name" {
     const e = try std.testing.allocator.create(Engine);
     defer std.testing.allocator.destroy(e);
+    e.c = .{};
     e.share_pages = false;
     e.share.world = prefix_buf.len;
     try refusal(e);
@@ -581,5 +593,6 @@ test "CUDA disk open: off-grid TF_GLM_REQUEST_STARTS state round-trips via rows 
 test {
     _ = @import("cuda_glm_disk_test.zig");
     _ = @import("cuda_glm_disk_marks_test.zig");
+    _ = @import("cuda_glm_disk_live_half_test.zig");
     std.testing.refAllDecls(@This());
 }
