@@ -294,11 +294,11 @@ test "GLM snapshots: disk blankAs/seal/restore stays target-only and cold-restar
     try glm.disk_image.segments(sh, at, 0, &segs, t.allocator);
     const img_buf = try t.allocator.alloc(u8, @intCast(glm.disk_image.imageBytes(sh, at)));
     defer t.allocator.free(img_buf);
-    var words = (glm.disk_image.Words{ .at = at, .mtp_len = 0, .base = 0, .mtp_base = 0, .cur = 0, .world = 1 }).encode();
+    var words = (glm.disk_image.Words{ .at = at, .mtp_len = 0, .base = at / 4 * 4, .mtp_base = 0, .cur = 0, .world = 1 }).encode();
     try (glm.disk_image.Copy{ .d = &d, .pool = &f.e.snap_pages.?, .lease = &ram.lease, .segs = segs.items, .words = &words }).run(0, img_buf, true);
     try glm.snapshots.blankAs(&f.e, 2, at);
     try (glm.disk_image.Copy{ .d = &d, .pool = &f.e.snap_pages.?, .lease = &f.e.snaps.getPtr(2).?.lease, .segs = segs.items, .words = &words }).run(0, img_buf, false);
-    try glm.snapshots.seal(&f.e, 2, 0, .{ 0, 0 }, 0, 0);
+    try glm.snapshots.seal(&f.e, 2, 0, .{ at / 4 * 4, 0 }, 0, 0);
     const disk = f.e.snaps.get(2).?;
     try t.expectEqual(ram.len, disk.len);
     try t.expectEqual(disk.len, disk.packed_len);
@@ -367,12 +367,12 @@ test "GLM snapshots: disk blankAs/seal/restore fits a pool sized strictly for ta
     const img_buf = try t.allocator.alloc(u8, @intCast(glm.disk_image.imageBytes(sh, at)));
     defer t.allocator.free(img_buf);
     @memset(img_buf, 0x3c);
-    var words = (glm.disk_image.Words{ .at = at, .mtp_len = 0, .base = 0, .mtp_base = 0, .cur = 0, .world = 1 }).encode();
+    var words = (glm.disk_image.Words{ .at = at, .mtp_len = 0, .base = at / 4 * 4, .mtp_base = 0, .cur = 0, .world = 1 }).encode();
     try glm.snapshots.blankAs(&f.e, 1, at);
     const leased = f.e.snaps.get(1).?.lease.ids.items.len * glm.snapshots.pages.page;
     try t.expectEqual(target_budget, leased);
     try (glm.disk_image.Copy{ .d = &d, .pool = &f.e.snap_pages.?, .lease = &f.e.snaps.getPtr(1).?.lease, .segs = segs.items, .words = &words }).run(0, img_buf, false);
-    try glm.snapshots.seal(&f.e, 1, 0, .{ 0, 0 }, 0, 0);
+    try glm.snapshots.seal(&f.e, 1, 0, .{ at / 4 * 4, 0 }, 0, 0);
     try f.e.restoreState(1);
     try t.expectEqual(@as(i64, at), dr.slots.items[0].from);
     try t.expectEqual(@as(usize, 0), dr.slots.items[0].prompt_history.rows(at));

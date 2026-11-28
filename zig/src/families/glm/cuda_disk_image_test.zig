@@ -14,7 +14,7 @@ const expectError = std.testing.expectError;
 /// Device addresses are host addresses: allocations from the page allocator, copies and fills as memcpy and memset.
 pub const H = struct {
     var held: [16]struct { ptr: u64 = 0, len: usize = 0 } = @splat(.{});
-    fn bytes(p: u64, n: usize) []u8 {
+    pub fn bytes(p: u64, n: usize) []u8 {
         return @as([*]u8, @ptrFromInt(p))[0..n];
     }
     fn alloc(out: *u64, n: usize) callconv(.c) cuda.abi.Result {
@@ -109,6 +109,8 @@ test "GLM disk image: the lease bytes the image counts are the snapshot plan's, 
             const sh = try image.Shape.of(&st, &m.w.config, capacity, head);
             for ([_]u32{ 2048, 4096, 6144 }) |at| {
                 for ([_]u64{ at - 1, at, sh.headRows(at) }) |mtp| {
+                    st.base = (at -| 1024) / st.pool * st.pool;
+                    st.mtp_base = (@as(usize, @intCast(mtp)) -| 1024) / st.pool * st.pool;
                     const plan = try Plan.init(&st, &m.w.config, at, if (head) mtp else null, 0);
                     try expectEqual(@as(u64, plan.len), image.leaseBytes(sh, at, if (head) mtp else 0));
                 }
@@ -164,7 +166,7 @@ test "GLM disk image: the store's rows are by position from 0 in whole blocks; r
     try expectEqual(@as(usize, 3 * 2), rows); // each DSA layer's latent rows, scales and whole pools
     const last = segs.items[segs.items.len - 1];
     try expectEqual(total, last.img + last.len);
-    try expectEqual(@as(u64, 2 * 256), list.items[7].bytes); // layer 0's pools past `at`: the spare rows
+    try expectEqual(@as(u64, 2 * 256), list.items[5].bytes); // layer 0's pools past `at`: the spare rows (0 ring tail at 6144)
     try expectError(error.SnapshotShape, image.segments(sh, at, sh.headRows(at) + 1, &segs, a));
 }
 
@@ -193,13 +195,13 @@ test "GLM disk image: a kept state's image read out of its lease restores every 
     const last = segs.items[segs.items.len - 1];
     const img = try a.alloc(u8, @intCast(last.img + last.len));
     defer a.free(img);
-    var words = (image.Words{ .at = at, .mtp_len = mtp, .base = 0, .mtp_base = 0, .cur = 0b10, .world = 2 }).encode();
+    var words = (image.Words{ .at = at, .mtp_len = mtp, .base = at / 4 * 4, .mtp_base = mtp / 4 * 4, .cur = 0b10, .world = 2 }).encode();
     const out: image.Copy = .{ .d = &d, .pool = &pool, .lease = &kept, .segs = segs.items, .words = &words };
     const cut = [_]u64{ 0, 1000, plan.len / 2, img.len }; // the store asks for ranges, not the whole image
     for (cut[0..3], cut[1..]) |lo, hi| try out.run(lo, img[@intCast(lo)..@intCast(hi)], true);
     for (segs.items) |s| if (s.from == .zeros) for (img[@intCast(s.img)..][0..@intCast(s.len)]) |b| try expectEqual(@as(u8, 0), b);
     // a blank state as a disk read takes it (room for the head's whole window), filled from the image
-    var blank = try pool.take(@intCast(image.leaseBytes(sh, at, sh.headRows(at))));
+    var blank = try pool.take(@intCast(image.imageBytes(sh, at) - image.Words.bytes));
     defer pool.give(&blank);
     var back: [image.Words.count]u64 = undefined;
     const in: image.Copy = .{ .d = &d, .pool = &pool, .lease = &blank, .segs = segs.items, .words = &back };
@@ -210,7 +212,7 @@ test "GLM disk image: a kept state's image read out of its lease restores every 
     try expectError(error.DiskWords, image.Words.decode(back, at + 2048, 2, .unsplit));
     var fresh = try State.initFormat(a, &d, &m.w, capacity, false);
     defer fresh.deinit();
-    const into = try Plan.init(&fresh, c, at, w.mtp_len, 0);
+    const into = try Plan.initFor(&fresh, c, at, w.mtp_len, 0, fresh.cur);
     try expectEqual(plan.len, into.len);
     try pool.move(stream, &blank, &into, false);
     for (plan.parts[0..plan.count], into.parts[0..into.count]) |x, y| {
@@ -295,33 +297,33 @@ test "GLM disk image: a disk read's blank state is refused until sealed, and its
     try expectError(error.UnsealedState, snaps.restore(&e, 7));
     try expectError(error.DiskWords, snaps.seal(&e, 7, at + @import("cuda_state.zig").window_rows + 1, .{ 0, 0 }, 0, 0)); // a head past its verify window
     try expectError(error.DiskWords, snaps.seal(&e, 7, at, .{ 0, 0 }, @as(u64, 1) << @intCast(e.cur.st.cur.len), 0)); // a copy bit no layer has
-    try expectError(error.DiskWords, snaps.seal(&e, 7, at - 1, .{ at + 1, 0 }, 0, 0)); // a main ring based past the state
-    try expectError(error.DiskWords, snaps.seal(&e, 7, at - 1, .{ 0, at }, 0, 0)); // a head ring based past its rows
-    try snaps.seal(&e, 7, at - 1, .{ 3, 5 }, 0b01, 0x1235);
+    try expectError(error.DiskWords, snaps.seal(&e, 7, at - 1, .{ at + 1, 2044 }, 0, 0)); // non-compact main base
+    try expectError(error.DiskWords, snaps.seal(&e, 7, at - 1, .{ 2048, at }, 0, 0)); // non-compact head base
+    try expectError(error.DiskWords, snaps.seal(&e, 7, at - 1, .{ 0, 0 }, 0, 0)); // legacy uncompacted bases refused
+    try snaps.seal(&e, 7, at - 1, .{ 2048, 2044 }, 0b01, 0x1235);
     const s = e.snaps.get(7).?;
     const sh = try image.Shape.of(&e.cur.st, &e.c, capacity, true);
     try expectEqual(image.leaseBytes(sh, at, at - 1), @as(u64, s.len));
     try expectEqual(@as(usize, at - 1), s.mtp_len);
-    try expectEqual([2]usize{ 3, 5 }, s.bases);
+    try expectEqual([2]usize{ 2048, 2044 }, s.bases);
     try expectEqual(@as(u64, 0x1235), s.below);
     try std.testing.expectEqualSlices(u1, &.{ 1, 0 }, s.cur);
-    try expectError(error.StateKept, snaps.seal(&e, 7, at, .{ 0, 0 }, 0, 0));
+    try expectError(error.StateKept, snaps.seal(&e, 7, at, .{ 2048, 2048 }, 0, 0));
     const far: u32 = capacity - 1024; // a state past the rings' rows
-    const back: u32 = far - @as(u32, @intCast(e.cur.st.ring_rows)); // the least base whose ring still holds its rows
     try snaps.blankAs(&e, 8, far);
     defer {
         var held = e.snaps.get(8).?;
         snaps.free(&e, &held);
     }
-    try expectError(error.DiskWords, snaps.seal(&e, 8, far, .{ back - 1, back }, 0, 0)); // a main ring too far back
-    try expectError(error.DiskWords, snaps.seal(&e, 8, far, .{ back, back - 1 }, 0, 0)); // a head ring too far back
-    try snaps.seal(&e, 8, far, .{ back, back }, 0, 0);
+    try expectError(error.DiskWords, snaps.seal(&e, 8, far, .{ far - 4, far }, 0, 0)); // main base behind compact pool
+    try expectError(error.DiskWords, snaps.seal(&e, 8, far, .{ far, far - 4 }, 0, 0)); // head base behind compact pool
+    try snaps.seal(&e, 8, far, .{ far, far }, 0, 0);
     try snaps.blankAs(&e, 9, far);
     defer {
         var held = e.snaps.get(9).?;
         snaps.free(&e, &held);
     }
-    try snaps.seal(&e, 9, 0, .{ back, 0 }, 0, 0); // no head rows yet (as without drafts): the main ring holds the state's rows
+    try snaps.seal(&e, 9, 0, .{ far, 0 }, 0, 0); // no head rows yet (as without drafts): compact main base, 0 head base
 }
 
 test "GLM disk image: the words record the world, the layout, the owner and the cut digest, and a read refuses another by name" {
@@ -351,7 +353,7 @@ test "GLM disk image: the words record the world, the layout, the owner and the 
     y = x;
     y[8] = 0; // an unsplit image that names an owner
     try expectError(error.DiskLayout, image.Words.decode(y, at, 3, .unsplit));
-    for ([_]u64{ 1, 3 }) |bad_fmt| {
+    for ([_]u64{ 1, 2, 4 }) |bad_fmt| {
         y = x;
         y[0] = bad_fmt; // the format comes first: a format this server does not read is DiskWords, whatever its layout
         try expectError(error.DiskWords, image.Words.decode(y, at, 2, .unsplit));
@@ -476,7 +478,7 @@ test "GLM disk image: paged FP8 and BF16 round-trip across disjoint shuffled pag
         const last = segs.items[segs.items.len - 1];
         const img = try a.alloc(u8, @intCast(last.img + last.len));
         defer a.free(img);
-        var words = (image.Words{ .at = at, .mtp_len = mtp, .base = 0, .mtp_base = 0, .cur = 0b10, .world = 2 }).encode();
+        var words = (image.Words{ .at = at, .mtp_len = mtp, .base = at / 4 * 4, .mtp_base = mtp / 4 * 4, .cur = 0b10, .world = 2 }).encode();
         const out: image.Copy = .{ .d = &d, .pool = &pool, .lease = &kept, .segs = segs.items, .words = &words };
         const cuts = [_]u64{ 0, 999, plan_a.len / 2, img.len };
         for (cuts[0..3], cuts[1..]) |lo, hi| try out.run(lo, img[@intCast(lo)..@intCast(hi)], true);
@@ -513,7 +515,9 @@ test "GLM disk image: paged FP8 and BF16 round-trip across disjoint shuffled pag
                 try std.testing.expectEqualSlices(u8, H.bytes(pagedRow(&sa, x, x.lc, r, lat_w, 512), lat_w), H.bytes(pagedRow(&e.cur.st, y, y.lc, r, lat_w, 512), lat_w));
                 if (kv8) try std.testing.expectEqualSlices(u8, H.bytes(pagedRow(&sa, x, x.ls, r, 4, 512), 4), H.bytes(pagedRow(&e.cur.st, y, y.ls, r, 4, 512), 4));
             }
-            for (0..2) |k| try std.testing.expectEqualSlices(u8, H.bytes(sa.rings[2 * j + k], @min(rows, sa.ring_rows) * sa.ring_row), H.bytes(e.cur.st.rings[2 * j + k], @min(rows, sa.ring_rows) * sa.ring_row));
+            const tail_rows = rows % sa.pool;
+            const src_off = (rows / sa.pool * sa.pool) * sa.ring_row;
+            for (0..2) |k| try std.testing.expectEqualSlices(u8, H.bytes(sa.rings[2 * j + k] + src_off, tail_rows * sa.ring_row), H.bytes(e.cur.st.rings[2 * j + k], tail_rows * sa.ring_row));
             for (0..@min(rows / 4 + 2, x.pk_rows)) |p| try std.testing.expectEqualSlices(u8, H.bytes(pagedRow(&sa, x, x.pk, p, c.i_dim * 2, 128), c.i_dim * 2), H.bytes(pagedRow(&e.cur.st, y, y.pk, p, c.i_dim * 2, 128), c.i_dim * 2));
         }
         for (ids_a) |pid| try std.testing.expectEqualSlices(u8, saved_a[pid * page ..][0..page], H.bytes(kv.ptr + pid * page, page));

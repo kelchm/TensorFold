@@ -53,15 +53,20 @@ test "live half: the plan leaves the dead half out as one hole of the state's re
         const half = try layout.Plan.withHalf(&st, &w.config, 2048, null, 0, h);
         try t.expectEqual(@as(?u1, h), half.half);
         try t.expectEqual(whole.len - len, half.len);
-        try t.expectEqual(whole.count + 1, half.count);
         const dead = st.rec + @as(u64, 1 - h) * len;
-        // the head in two parts around the dead half: [start, dead) and [dead + len, the first cache's rows)
+        const after_dead: usize = @intCast(st.proj - (dead + len));
+        const head_parts: usize = @as(usize, 1) + @intFromBool(after_dead > 0);
+        try t.expectEqual(whole.count + head_parts - 1, half.count);
+        // Head parts around the dead half up to st.proj: [start, dead) and (if non-empty) [dead + len, st.proj).
         try t.expectEqual(st.arena.buf.ptr, half.parts[0].live);
         try t.expectEqual(@as(usize, @intCast(dead - st.arena.buf.ptr)), half.parts[0].len);
-        try t.expectEqual(dead + len, half.parts[1].live);
-        try t.expectEqual(whole.parts[0].len - half.parts[0].len - len, half.parts[1].len);
+        if (after_dead > 0) {
+            try t.expectEqual(dead + len, half.parts[1].live);
+            try t.expectEqual(after_dead, half.parts[1].len);
+        }
+        try t.expectEqual(whole.parts[0].len - len, half.parts[0].len + after_dead);
         // every later part as in the whole plan
-        for (whole.parts[1..whole.count], half.parts[2..half.count]) |a, b| try t.expectEqual(a, b);
+        for (whole.parts[1..whole.count], half.parts[head_parts..half.count]) |a, b| try t.expectEqual(a, b);
     }
 }
 
@@ -134,11 +139,10 @@ test "cache shape: a full GLM-5.3 state's plan carries every cache's 576-wide ro
     const at = 2048;
     const plan = try layout.Plan.init(&st, &w.config, at, at, 0);
     try t.expectEqual(@as(?u1, null), plan.half);
-    try t.expectEqual(@as(usize, 1 + 79 * 4 + 1), plan.count); // the head, each cache's latent, rings and pooled keys, the tail
+    try t.expectEqual(@as(usize, 1 + 79 * 2 + 1), plan.count); // head, 79x (latent + pooled; pool=1 has 0 ring), tail
     for (0..79) |j| {
-        try t.expectEqual(@as(usize, at * 576 * 2), plan.parts[1 + 4 * j].len);
-        try t.expectEqual(@as(usize, at * 128 * 2), plan.parts[2 + 4 * j].len);
-        try t.expectEqual(@as(usize, (at + 2) * 128 * 2), plan.parts[4 + 4 * j].len);
+        try t.expectEqual(@as(usize, at * 576 * 2), plan.parts[1 + 2 * j].len);
+        try t.expectEqual(@as(usize, (at + 2) * 128 * 2), plan.parts[2 + 2 * j].len);
     }
 }
 
@@ -186,7 +190,7 @@ test "cache shape: full GLM-5.3's 57 shared layers keep latent rows alone, on pa
     var arena = try state.State.init(t.allocator, &d, &w, 4096);
     defer arena.deinit();
     const plan = try layout.Plan.init(&arena, &w.config, 2048, 2048, 0);
-    try t.expectEqual(@as(usize, 1 + 22 * 4 + 57 + 1), plan.count); // a shared cache: its latent rows only
+    try t.expectEqual(@as(usize, 1 + 22 * 2 + 57 + 1), plan.count); // shared: latent only; pool=1: 0 ring tail
 }
 
 test "cache shape: index keys stay in GLM-5.3-Flash's ring of index_ring rows, a rebase keeping whole pools" {

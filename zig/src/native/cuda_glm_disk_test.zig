@@ -128,20 +128,37 @@ test "CUDA disk open: GLM TP=2 staging floor covers 310K..1M and prevents Stagin
         defer r.deinit();
         defer store.deinit();
         const full = try rows.write.coldCharge(r, longest_1m);
-        try t.expectEqual(full, r.staging_bytes);
-        try t.expectEqual(@as(u64, 6914), r.staging_bytes >> 20);
-        for ([_]u32{ 310_000, 481_000, 768_000, longest_1m }) |at| {
+        const tail3 = try rows.write.coldCharge(r, longest_1m - 1);
+        try t.expect(tail3 > full); // residue 3 carries 3 live ring rows per layer
+        try t.expectEqual(tail3, r.staging_bytes);
+        try t.expectEqual(@as(u64, 6870), r.staging_bytes >> 20);
+        for ([_]u32{ 310_000, 481_000, 768_000, longest_1m - 3, longest_1m - 2, longest_1m - 1, longest_1m }) |at| {
             try t.expect(try rows.write.coldCharge(r, at) <= r.staging_bytes);
         }
     }
-    // Tight 4 GiB RAM budget at TP=2 FP8: 600K fits per-rank RAM (<= 4 GiB) while disk coldCharge > 4 GiB.
+    // Non-monotonic residue boundary (554 pages): 148058/148059/148060 cost 554/555/554 pages.
+    {
+        const budget: u64 = 554 * page_bytes;
+        try t.expectEqual(budget, Model.bytes(&fp8, 148_058));
+        try t.expectEqual(555 * page_bytes, Model.bytes(&fp8, 148_059));
+        try t.expectEqual(budget, Model.bytes(&fp8, 148_060));
+        var store = api.prompt_cache.Store.init(gpa, .{ .ptr = &fp8, .vtable = &vt }, .{ .lookahead = 1 }, budget);
+        const r = try glm_disk.open(&store, .{ .dir = "d", .model_type = "glm5_next", .learn = root, .learn_conversations = true }, root, 104, longest_1m);
+        defer r.deinit();
+        defer store.deinit();
+        const c58 = try rows.write.coldCharge(r, 148_058);
+        const c60 = try rows.write.coldCharge(r, 148_060);
+        try t.expect(c60 > c58);
+        try t.expect(r.staging_bytes >= @max(c58, c60));
+    }
+    // Tight 4 GiB RAM budget at TP=2 FP8: 610K fits per-rank RAM (<= 4 GiB) while disk coldCharge > 4 GiB.
     {
         const budget: u64 = 4 << 30;
         var store = api.prompt_cache.Store.init(gpa, .{ .ptr = &fp8, .vtable = &vt }, .{ .lookahead = 1 }, budget);
         const r = try glm_disk.open(&store, .{ .dir = "d", .model_type = "glm5_next", .learn = root, .learn_conversations = true }, root, 102, longest_1m);
         defer r.deinit();
         defer store.deinit();
-        const at: u32 = 600_000;
+        const at: u32 = 610_000;
         try t.expect(Model.bytes(&fp8, at) <= budget);
         const cold = try rows.write.coldCharge(r, at);
         try t.expect(cold > budget); // old rows.attach clamp to store.budget would fail StagingFull here

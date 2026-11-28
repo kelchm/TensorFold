@@ -270,9 +270,9 @@ test "CUDA disk open: TF_GLM_KV_LIVE_HALF=1 round-trips half 0 & 1 into opposite
     // Mismatched cur vs half bit rejected by sealWithHalf.
     const bad_id = try ranks.blank(e, at);
     defer glm.snapshots.drop(e, bad_id);
-    try t.expectError(error.DiskWords, glm.snapshots.sealWithHalf(e, bad_id, 0, .{ 0, 0 }, 0b01, 0, 1));
-    try t.expectError(error.DiskWords, glm.snapshots.sealWithHalf(e, bad_id, 0, .{ 0, 0 }, 0b11, 0, 0));
-    try t.expectError(error.DiskLayout, glm.snapshots.sealWithHalf(e, bad_id, 0, .{ 0, 0 }, 0, 0, null));
+    try t.expectError(error.DiskWords, glm.snapshots.sealWithHalf(e, bad_id, 0, .{ at / 4 * 4, 0 }, 0b01, 0, 1));
+    try t.expectError(error.DiskWords, glm.snapshots.sealWithHalf(e, bad_id, 0, .{ at / 4 * 4, 0 }, 0b11, 0, 0));
+    try t.expectError(error.DiskLayout, glm.snapshots.sealWithHalf(e, bad_id, 0, .{ at / 4 * 4, 0 }, 0, 0, null));
 }
 
 test "CUDA disk open: kv_live_half changes attachFacts identity and shrinks staging_bytes floor" {

@@ -56,7 +56,12 @@ fn currentBelow(e: anytype, at: usize) u64 {
 fn targetLen(e: anytype, at: usize) ?usize {
     const head: ?usize = if (e.mtp) @min(e.capacity, std.math.add(usize, at, @import("cuda_state.zig").window_rows) catch return null) else null;
     // a paged sequence holds its request's rows: its prefix is counted to the capacity, in a window's bytes
-    return layout.Plan.size(&e.cur.st, &e.c, e.capacity, at, head, heldPages(e, at)) catch null;
+    const base = layout.Plan.size(&e.cur.st, &e.c, e.capacity, at, head, heldPages(e, at)) catch return null;
+    const h = head orelse return base;
+    // Reserve worst-case incomplete MTP ring tail (pool - 1 rows) so blankAs covers any mtp_len <= head.
+    if (e.cur.st.pool <= 1) return base;
+    const extra = @min(h, e.cur.st.pool - 1) - (h % e.cur.st.pool);
+    return std.math.add(usize, base, std.math.mul(usize, 2 * extra, e.cur.st.ring_row) catch return null) catch null;
 }
 
 /// Target-only rounded pages for `at`, excluding any RAM-only DFlash2 draft tail (used by disk restores).
@@ -101,7 +106,9 @@ pub fn keepAs(e: anytype, id: u64) !void {
     errdefer e.gpa.free(cur);
     try pool.move(e.stream, &lease, &plan, true);
     try e.stream.synchronize();
-    e.snaps.putAssumeCapacityNoClobber(id, .{ .lease = lease, .len = target_len, .packed_len = plan.len, .draft = saved, .pos = e.cur.st.pos, .mtp_len = e.cur.st.mtp_len, .cur = cur, .bases = .{ e.cur.st.base, e.cur.st.mtp_base }, .shared = plan.shared, .below = currentBelow(e, e.cur.st.pos) });
+    const pool_rows = e.cur.st.pool;
+    const bases: [2]usize = .{ e.cur.st.pos / pool_rows * pool_rows, if (e.mtp) e.cur.st.mtp_len / pool_rows * pool_rows else 0 };
+    e.snaps.putAssumeCapacityNoClobber(id, .{ .lease = lease, .len = target_len, .packed_len = plan.len, .draft = saved, .pos = e.cur.st.pos, .mtp_len = e.cur.st.mtp_len, .cur = cur, .bases = bases, .shared = plan.shared, .below = currentBelow(e, e.cur.st.pos) });
     if (saved.count != 0) std.log.info("glm draft snapshot keep rank={d} slot={d} id={d} pos={d} rows={d} bytes={d}", .{ e.share.rank, e.slot, id, saved.end, saved.count, draft.bytes(saved.count) });
     if (profiled) {
         const wall_ms: f64 = @as(f64, @floatFromInt(std.Io.Clock.awake.now(e.io).toNanoseconds() - started)) / 1e6;
@@ -118,11 +125,6 @@ pub fn blankAs(e: anytype, id: u64, at: usize) !void {
     const cur = try e.gpa.alloc(u1, e.cur.st.cur.len);
     @memset(cur, 0);
     e.snaps.putAssumeCapacityNoClobber(id, .{ .lease = lease, .len = 0, .pos = at, .mtp_len = 0, .cur = cur, .bases = .{ 0, 0 } });
-}
-
-/// Whether an index ring of `rows` rows based at `base` holds every row up to `len`, as the image's ring bytes do.
-fn ringHolds(base: usize, len: usize, rows: usize) bool {
-    return base <= len and len - base <= rows;
 }
 
 /// A blank state made whole from its image's words (its bytes are in or follow): a restore takes it from here.
@@ -143,8 +145,11 @@ pub fn sealWithHalf(e: anytype, id: u64, mtp_len: usize, bases: [2]usize, cur: u
     }
     const head = if (e.mtp) @min(e.capacity, s.pos + @import("cuda_state.zig").window_rows) else 0;
     if (mtp_len > head) return error.DiskWords;
-    const rows = e.cur.st.ring_rows;
-    if (!ringHolds(bases[0], s.pos, rows) or !ringHolds(bases[1], mtp_len, rows)) return error.DiskWords;
+    const pool_rows = e.cur.st.pool;
+    if (pool_rows == 0 or pool_rows > e.cur.st.ring_rows) return error.SnapshotShape;
+    const want_base = s.pos / pool_rows * pool_rows;
+    const want_mtp_base = if (e.mtp) mtp_len / pool_rows * pool_rows else 0;
+    if (bases[0] != want_base or bases[1] != want_mtp_base) return error.DiskWords;
     const n = try layout.Plan.sizeWithHalf(&e.cur.st, &e.c, e.capacity, s.pos, if (e.mtp) mtp_len else null, s.shared, half);
     if (n == 0 or n > s.lease.ids.items.len * pages.page) return error.SnapshotSize;
     for (s.cur, 0..) |*b, i| b.* = @intCast(cur >> @intCast(i) & 1);

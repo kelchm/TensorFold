@@ -23,7 +23,7 @@ pub const Words = struct {
 
     pub const count = 10;
     pub const bytes: u64 = count * 8;
-    const format: u64 = 2;
+    const format: u64 = 3;
     const layout_mask: u64 = 0xff;
     const live_half_flag: u64 = 1 << 8;
     const half_bit: u64 = 1 << 9;
@@ -73,12 +73,13 @@ pub const Shape = struct {
     scales: bool, // fp8 latent rows: a 4-byte scale each
     ring_rows: u32,
     ring_row: u32,
+    pool: u32 = sparse.pool,
     pk_rows: u32,
     pooled_row: u32,
     capacity: u32,
     head: bool, // the MTP head's caches are kept (drafting)
     live_half: bool = false, // TF_GLM_KV_LIVE_HALF=1 with KDA layers: prefix carries only the live KDA half
-    window: u64, // the prefix's bytes before a verify window's rows (its KDA projections and saves, read by its keep)
+    window: u64, // the prefix's bytes before verify-window scratch (equals prefix once [st.proj, first) is trimmed)
     draft: u64, // the tail's bytes before the first-draft row (written at a prompt pass's end)
 
     pub fn of(st: *const State, c: *const Config, capacity: usize, head: bool) !Shape {
@@ -86,7 +87,7 @@ pub const Shape = struct {
     }
 
     pub fn ofMode(st: *const State, c: *const Config, capacity: usize, head: bool, live_half: bool) !Shape {
-        if (st.rings.len == 0) return error.SnapshotShape;
+        if (st.rings.len == 0 or st.pool == 0 or st.pool > st.ring_rows) return error.SnapshotShape;
         const base = st.arena.buf.ptr;
         const first = if (st.table != 0) st.rings[0] else if (st.caches.len > 0) st.caches[0].lc else st.mtp_caches.lc;
         const end = if (st.table != 0) st.table else base + st.arena.buf.len;
@@ -98,13 +99,14 @@ pub const Shape = struct {
         return .{
             .window = (st.proj - base) - half_len,
             .draft = st.prompt_hidden - st.mtp_pos_dev,
-            .prefix = (first - base) - half_len,
+            .prefix = (st.proj - base) - half_len,
             .tail = end - st.mtp_pos_dev,
             .layers = @intCast(st.caches.len),
             .latent = c.kv_lora * @as(u32, if (fp8) 1 else 2),
             .scales = fp8,
             .ring_rows = @intCast(st.ring_rows),
             .ring_row = @intCast(st.ring_row),
+            .pool = @intCast(st.pool),
             .pk_rows = @intCast(capacity / sparse.pool + 2),
             .pooled_row = c.i_dim * 2,
             .capacity = @intCast(capacity),
@@ -119,15 +121,25 @@ pub const Shape = struct {
     }
 };
 
-/// One cache's parts in the lease's order, for `n` rows: latent, scales, the two index rings, the pooled keys.
+/// One cache's parts in the lease's order, for `n` rows: latent, scales, live index-ring tail, pooled keys.
 fn cache(sh: Shape, n: u64) [5]u64 {
+    const ring = (n % sh.pool) * sh.ring_row;
     return .{
         n * sh.latent,
         if (sh.scales) n * 4 else 0,
-        @min(n, sh.ring_rows) * sh.ring_row,
-        @min(n, sh.ring_rows) * sh.ring_row,
+        ring,
+        ring,
         @min(n / sparse.pool + 2, sh.pk_rows) * sh.pooled_row,
     };
+}
+
+/// Fixed MTP head disk slot at `n` rows: rings reserve up to `pool - 1` rows so `full >= held` for any `mtp_len <= n`.
+fn headCache(sh: Shape, n: u64) [5]u64 {
+    var c = cache(sh, n);
+    const ring = @min(n, sh.pool - 1) * sh.ring_row;
+    c[2] = ring;
+    c[3] = ring;
+    return c;
 }
 
 /// The longest state an image holds: up to the sequence's capacity.
@@ -144,11 +156,11 @@ pub fn parts(sh: Shape, at: u32, out: *std.ArrayList(Part), a: std.mem.Allocator
         const c = cache(sh, at);
         try out.append(a, .{ .bytes = c[0], .row = sh.latent });
         if (sh.scales) try out.append(a, .{ .bytes = c[1], .row = 4 });
-        try out.appendSlice(a, &.{ .{ .bytes = c[2] }, .{ .bytes = c[3] } });
+        if (c[2] > 0) try out.appendSlice(a, &.{ .{ .bytes = c[2] }, .{ .bytes = c[3] } });
         // whole pools are rows by position; the pool past them and the spare row stay the state's own
         try out.appendSlice(a, &.{ .{ .bytes = pooled * sh.pooled_row, .row = sh.pooled_row, .per = sparse.pool }, .{ .bytes = c[4] - pooled * sh.pooled_row } });
     }
-    if (sh.head) for (cache(sh, sh.headRows(at))) |n| if (n > 0) try out.append(a, .{ .bytes = n });
+    if (sh.head) for (headCache(sh, sh.headRows(at))) |n| if (n > 0) try out.append(a, .{ .bytes = n });
     try out.append(a, .{ .bytes = sh.tail });
 }
 
@@ -162,7 +174,7 @@ pub fn segments(sh: Shape, at: u32, mtp_len: u64, out: *std.ArrayList(Seg), a: s
     try out.append(a, .{ .img = img, .len = f, .from = .{ .lease = 0 } });
     img += f;
     lease += f;
-    if (sh.head) for (cache(sh, sh.headRows(at)), cache(sh, mtp_len)) |full, held| {
+    if (sh.head) for (headCache(sh, sh.headRows(at)), cache(sh, mtp_len)) |full, held| {
         if (held > 0) try out.append(a, .{ .img = img, .len = held, .from = .{ .lease = lease } });
         if (full > held) try out.append(a, .{ .img = img + held, .len = full - held, .from = .zeros });
         img += full;
@@ -195,7 +207,7 @@ pub fn leaseBytes(sh: Shape, at: u32, mtp_len: u64) u64 {
 /// Rank 0's image bytes at `at` (its head counted at a verify window past `at`).
 pub fn imageBytes(sh: Shape, at: u32) u64 {
     var n: u64 = Words.bytes + front(sh, at) + sh.tail;
-    if (sh.head) for (cache(sh, sh.headRows(at))) |x| {
+    if (sh.head) for (headCache(sh, sh.headRows(at))) |x| {
         n += x;
     };
     return n;
@@ -235,10 +247,10 @@ pub const Span = struct { off: u64, len: u64 };
 
 /// Store image bytes no prompt pass to `at` writes: each rank's window rows, pools past the whole ones, the draft row.
 pub fn unwritten(sh: Shape, prefixes: []const u64, windows: []const u64, at: u32, mtp_len: u64, out: *std.ArrayList(Span), a: std.mem.Allocator) !void {
-    if (windows.len != prefixes.len or windows.len == 0 or windows[0] != sh.window) return error.SnapshotShape;
+    if (windows.len != prefixes.len or windows.len == 0 or windows[0] != sh.window or sh.window > sh.prefix) return error.SnapshotShape;
     if (sh.head and mtp_len > sh.headRows(at)) return error.SnapshotShape;
     var img: u64 = Words.bytes + sh.prefix;
-    try out.append(a, .{ .off = Words.bytes + sh.window, .len = sh.prefix - sh.window });
+    if (sh.prefix > sh.window) try out.append(a, .{ .off = Words.bytes + sh.window, .len = sh.prefix - sh.window });
     for (0..sh.layers) |_| {
         const c = cache(sh, at);
         const whole = at / sparse.pool * sh.pooled_row;
@@ -247,18 +259,18 @@ pub fn unwritten(sh: Shape, prefixes: []const u64, windows: []const u64, at: u32
         img += c[4];
     }
     if (sh.head) {
-        const full = cache(sh, sh.headRows(at));
+        const full = headCache(sh, sh.headRows(at));
         const held = cache(sh, mtp_len)[4];
         const whole = mtp_len / sparse.pool * sh.pooled_row;
         img += full[0] + full[1] + full[2] + full[3];
         try out.append(a, .{ .off = img + whole, .len = held - whole }); // past `held`, the image's zeros
         img += full[4];
     }
-    try out.append(a, .{ .off = img + sh.draft, .len = sh.tail - sh.draft });
+    if (sh.tail > sh.draft) try out.append(a, .{ .off = img + sh.draft, .len = sh.tail - sh.draft });
     img += sh.tail;
     for (prefixes[1..], windows[1..]) |p, w| {
         if (w > p) return error.SnapshotShape;
-        try out.append(a, .{ .off = img + w, .len = p - w }); // a rank's section is its prefix alone
+        if (p > w) try out.append(a, .{ .off = img + w, .len = p - w }); // a rank's section is its prefix alone
         img += p;
     }
 }

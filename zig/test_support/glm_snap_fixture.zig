@@ -67,21 +67,24 @@ pub const Fixture = struct {
         try same(s, expected, s.pos_dev, 4);
         try same(s, expected, s.conv, s.kda_layers * 3 * s.conv_c * 2);
         try same(s, expected, s.rec, 2 * s.kda_layers * s.rec_layer);
-        try same(s, expected, s.proj, s.kda_layers * s.proj_layer * 2);
-        try same(s, expected, s.save_k, s.kda_layers * 8 * s.heads * 128 * 4);
-        try same(s, expected, s.save_v, s.kda_layers * 8 * s.heads * 128 * 2);
-        try same(s, expected, s.save_g, s.kda_layers * 8 * s.heads * 128 * 4);
-        try same(s, expected, s.save_b, s.kda_layers * 8 * s.heads * 4);
-        for (s.caches, 0..) |c, j| try f.expectCache(expected, c, j, at);
-        if (f.e.mtp) try f.expectCache(expected, s.mtp_caches, s.caches.len, head);
+        const orig_base: usize = if (at > 4096) at / 4 * 4 else 0;
+        const orig_mtp_base: usize = if (head > 4096) (head -| 8) / 4 * 4 else 0;
+        for (s.caches, 0..) |c, j| try f.expectCache(expected, c, j, at, orig_base);
+        if (f.e.mtp) try f.expectCache(expected, s.mtp_caches, s.caches.len, head, orig_mtp_base);
         try same(s, expected, s.mtp_pos_dev, 4);
         try same(s, expected, s.prompt_hidden, f.e.c.hidden * 2);
     }
-    fn expectCache(f: *Fixture, expected: []const u8, c: anytype, j: usize, at: usize) !void {
+    fn expectCache(f: *Fixture, expected: []const u8, c: anytype, j: usize, at: usize, orig_base: usize) !void {
         const s = &f.seq.st;
         try same(s, expected, c.lc, at * f.e.c.kv_lora * @as(usize, if (c.ls == 0) 2 else 1));
         if (c.ls != 0) try same(s, expected, c.ls, at * @sizeOf(f32));
-        for (s.rings[2 * j ..][0..2]) |r| try same(s, expected, r, @min(at, s.ring_rows) * s.ring_row);
+        const nb = at / s.pool * s.pool;
+        const tail = (at - nb) * s.ring_row;
+        const src_off = (nb - orig_base) * s.ring_row;
+        for (s.rings[2 * j ..][0..2]) |r| {
+            const off: usize = @intCast(r - s.arena.buf.ptr);
+            try t.expectEqualSlices(u8, expected[off + src_off ..][0..tail], rec.bytes(r, tail));
+        }
         try same(s, expected, c.pk, @min(at / 4 + 2, c.pk_rows) * f.e.c.i_dim * 2);
     }
     fn same(s: *const glm.forward.State, expected: []const u8, ptr: u64, len: usize) !void {

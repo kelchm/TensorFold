@@ -203,7 +203,7 @@ pub fn refusal(e: *const Engine) !void {
 pub fn attachFacts(a: Allocator, world: u64, sh: img.Shape, has_drafter: bool, rank_prefixes: []const u64) ![]u64 {
     var facts: std.ArrayList(u64) = .empty;
     errdefer facts.deinit(a);
-    try facts.appendSlice(a, &.{ world, sh.capacity, sh.ring_rows, sh.tail, @intFromBool(sh.head), @intFromBool(sh.scales), @intFromBool(has_drafter) });
+    try facts.appendSlice(a, &.{ world, sh.capacity, sh.pool, sh.tail, @intFromBool(sh.head), @intFromBool(sh.scales), @intFromBool(has_drafter) });
     if (sh.live_half) try facts.append(a, 1);
     try facts.appendSlice(a, rank_prefixes);
     return facts.toOwnedSlice(a);
@@ -235,31 +235,31 @@ pub fn open(store: *api.prompt_cache.Store, o: api.Open, root: []const u8, id: u
 
 /// Internal open allowing tests to bound the base staging floor and `mark_starts` without mutating process env.
 pub fn openWithFloor(store: *api.prompt_cache.Store, o: api.Open, root: []const u8, id: u64, longest: u32, staging_floor: u64, mark_starts: bool) !*rows.Rows {
-    const gibs = struct {
-        fn bytes(g: f64) u64 {
-            return @intFromFloat(g * (1 << 30));
-        }
-    }.bytes;
+    const gib: f64 = 1 << 30;
     // spill stays off: an eviction would gather on rank 0 mid-pass while the other ranks wait in the gate's all-reduce
-    const r = try rows.attach(store.gpa, store, .{ .root = root, .identity = id, .cap = gibs(o.learn_gib), .floor = gibs(o.learn_min_free_gib), .daily = gibs(o.learn_daily_gib), .lookahead = store.rules.lookahead, .planned = store.rules.planned, .grid = store.rules.grid, .staging_bytes = staging_floor, .longest = longest, .mark_starts = mark_starts });
-    const fit = maxFittingTokens(store, longest);
-    if (fit > 0) r.staging_bytes = @max(r.staging_bytes, rows.write.coldCharge(r, fit) catch 0);
+    const r = try rows.attach(store.gpa, store, .{ .root = root, .identity = id, .cap = @intFromFloat(o.learn_gib * gib), .floor = @intFromFloat(o.learn_min_free_gib * gib), .daily = @intFromFloat(o.learn_daily_gib * gib), .lookahead = store.rules.lookahead, .planned = store.rules.planned, .grid = store.rules.grid, .staging_bytes = staging_floor, .longest = longest, .mark_starts = mark_starts });
+    for (0..4) |rem| if (maxFittingResidue(store, longest, @intCast(rem))) |fit| {
+        r.staging_bytes = @max(r.staging_bytes, rows.write.coldCharge(r, fit) catch 0);
+    };
     return r;
 }
 
-/// The longest prefix <= `longest` whose per-rank RAM snapshot fits `store.budget` (0 if unpriced or none fits).
-fn maxFittingTokens(store: *const api.prompt_cache.Store, longest: u32) u32 {
-    if (longest == 0 or store.budget == 0) return 0;
-    const max_bytes = store.family.vtable.bytes(store.family.ptr, longest);
-    if (max_bytes == 0) return 0;
-    if (max_bytes <= store.budget) return longest;
+/// Longest `at <= longest` with `at % 4 == rem` whose per-rank RAM snapshot fits `store.budget`.
+fn maxFittingResidue(store: *const api.prompt_cache.Store, longest: u32, rem: u32) ?u32 {
+    const min_at: u32 = if (rem == 0) 4 else rem;
+    if (store.budget == 0 or min_at > longest) return null;
+    const max_k = (longest - min_at) / 4;
+    const max_bytes = store.family.vtable.bytes(store.family.ptr, min_at + max_k * 4);
+    if (max_bytes == 0 or max_bytes <= store.budget) return if (max_bytes == 0) null else min_at + max_k * 4;
+    const min_bytes = store.family.vtable.bytes(store.family.ptr, min_at);
+    if (min_bytes == 0 or min_bytes > store.budget) return null;
     var lo: u32 = 0;
-    var hi: u32 = longest;
+    var hi: u32 = max_k;
     while (lo + 1 < hi) {
         const mid = lo + (hi - lo) / 2;
-        if (store.family.vtable.bytes(store.family.ptr, mid) <= store.budget) lo = mid else hi = mid;
+        if (store.family.vtable.bytes(store.family.ptr, min_at + mid * 4) <= store.budget) lo = mid else hi = mid;
     }
-    return lo;
+    return min_at + lo * 4;
 }
 
 test "GLM disk attach: TF_KV_SHARE and more ranks than the prefixes hold are refused by name" {
@@ -388,7 +388,7 @@ test "CUDA disk open: GLM gather zeros unwritten pooled-key tail and scratch spa
         defer glm.snapshots.drop(e, id_a);
         const id_b = try ranks.blank(e, at);
         defer glm.snapshots.drop(e, id_b);
-        const words: img.Words = .{ .at = at, .mtp_len = mtp, .base = 0, .mtp_base = 0, .cur = 0b10, .world = 1 };
+        const words: img.Words = .{ .at = at, .mtp_len = mtp, .base = at / 4 * 4, .mtp_base = mtp / 4 * 4, .cur = 0b10, .world = 1 };
         try ranks.seal(e, id_a, words);
         try ranks.seal(e, id_b, words);
         const total = img.imageBytes(sh, at);
@@ -400,7 +400,7 @@ test "CUDA disk open: GLM gather zeros unwritten pooled-key tail and scratch spa
         var loose: std.ArrayList(img.Span) = .empty;
         defer loose.deinit(gpa);
         try img.unwritten(sh, prefixes, window_buf[0..1], at, mtp, &loose, gpa);
-        try std.testing.expect(loose.items.len >= 4);
+        try std.testing.expectEqual(@as(usize, sh.layers + @intFromBool(head) + 1), loose.items.len);
         for (loose.items) |sp| {
             @memset(seed_a[@intCast(sp.off)..][0..@intCast(sp.len)], 0xaa);
             @memset(seed_b[@intCast(sp.off)..][0..@intCast(sp.len)], 0x55);

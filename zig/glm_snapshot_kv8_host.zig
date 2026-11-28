@@ -28,7 +28,10 @@ fn expectSamePrefix8(c: glm.config.Config, a: *const glm.forward.State, b: *cons
             try same(rowAt(a, x, x.lc, r, c.kv_lora, 512), rowAt(b, y, y.lc, r, c.kv_lora, 512), c.kv_lora);
             try same(rowAt(a, x, x.ls, r, 4, 512), rowAt(b, y, y.ls, r, 4, 512), 4);
         }
-        for (0..2) |k| try same(a.rings[2 * j + k], b.rings[2 * j + k], @min(n, a.ring_rows) * a.ring_row);
+        const nb = n / a.pool * a.pool;
+        const a_off = (nb - if (j < a.caches.len) a.base else a.mtp_base) * a.ring_row;
+        const b_off = (nb - if (j < b.caches.len) b.base else b.mtp_base) * b.ring_row;
+        for (0..2) |k| try same(a.rings[2 * j + k] + a_off, b.rings[2 * j + k] + b_off, (n - nb) * a.ring_row);
         for (0..@min(n / 4 + 2, x.pk_rows)) |p| try same(rowAt(a, x, x.pk, p, c.i_dim * 2, 128), rowAt(b, y, y.pk, p, c.i_dim * 2, 128), c.i_dim * 2);
     }
     try same(a.mtp_pos_dev, b.mtp_pos_dev, 4);

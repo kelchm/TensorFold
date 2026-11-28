@@ -95,7 +95,6 @@ test "GLM snapshots: grid and committed off-grid read sets survive copies on bot
             try f.mark(at, head, @intCast(head % 251));
             const saved = try t.allocator.dupe(u8, rec.bytes(f.seq.st.arena.buf.ptr, f.seq.st.arena.buf.len));
             defer t.allocator.free(saved);
-            const bases = [2]usize{ f.seq.st.base, f.seq.st.mtp_base };
             const id = try f.e.keepState();
             @memset(rec.bytes(f.seq.st.arena.buf.ptr, f.seq.st.arena.buf.len), 0xE9);
             try f.seq.st.restoreHost(f.e.stream, 17, 18, &.{0}, .{ 0, 0 });
@@ -105,8 +104,8 @@ test "GLM snapshots: grid and committed off-grid read sets survive copies on bot
             try t.expectEqual(at, f.seq.st.pos);
             try t.expectEqual(head, f.seq.st.mtp_len);
             try t.expectEqual(@as(u1, @truncate(at)), f.seq.st.cur[0]);
-            try t.expectEqual(bases[0], f.seq.st.base);
-            try t.expectEqual(bases[1], f.seq.st.mtp_base);
+            try t.expectEqual(at / f.seq.st.pool * f.seq.st.pool, f.seq.st.base);
+            try t.expectEqual(head / f.seq.st.pool * f.seq.st.pool, f.seq.st.mtp_base);
             try t.expectEqual(@as(usize, 0), f.seq.in_head);
             const tail = f.seq.st.caches[0].lc + at * f.e.c.kv_lora * 2;
             try t.expectEqual(@as(u8, 0xE9), rec.bytes(tail, 1)[0]);
@@ -429,7 +428,7 @@ test "GLM snapshots: 0.3 GiB fits the first default TP2 prefix at 256K but not a
     var e = Sizing.engine(&seq, &w);
     const minimum = glm.native.snap_min_bytes(&e);
     const budget: u64 = 322122547;
-    try t.expectEqual(@as(u64, 257949696), minimum);
+    try t.expectEqual(@as(u64, 171966464), minimum);
     try t.expect(minimum <= budget);
     try t.expect(glm.native.snap_bytes(&e, 34816) > budget);
 }
@@ -460,22 +459,19 @@ fn same(a: u64, b: u64, len: usize) !void {
 
 /// Every field a prefix at `at` reads (the MTP layer's `head` rows), in `a` and in `b`, from either layout.
 fn expectSamePrefix(c: glm.config.Config, a: *const glm.forward.State, b: *const glm.forward.State, at: usize, head: ?usize) !void {
-    const kv = a.kda_layers * 8 * a.heads * 128;
     try same(a.pos_dev, b.pos_dev, 4);
     try same(a.conv, b.conv, a.kda_layers * 3 * a.conv_c * 2);
     try same(a.rec, b.rec, 2 * a.kda_layers * a.rec_layer);
-    try same(a.proj, b.proj, a.kda_layers * a.proj_layer * 2);
-    try same(a.save_k, b.save_k, kv * 4);
-    try same(a.save_v, b.save_v, kv * 2);
-    try same(a.save_g, b.save_g, kv * 4);
-    try same(a.save_b, b.save_b, a.kda_layers * 8 * a.heads * 4);
     for (0..a.caches.len + 1) |j| {
         const n = if (j < a.caches.len) at else head orelse break;
         const x = if (j < a.caches.len) a.caches[j] else a.mtp_caches;
         const y = if (j < b.caches.len) b.caches[j] else b.mtp_caches;
         const lat = c.kv_lora * 2;
         for (0..n) |r| try same(rowAt(a, x, x.lc, r, lat, 512), rowAt(b, y, y.lc, r, lat, 512), lat);
-        for (0..2) |k| try same(a.rings[2 * j + k], b.rings[2 * j + k], @min(n, a.ring_rows) * a.ring_row);
+        const nb = n / a.pool * a.pool;
+        const a_off = (nb - if (j < a.caches.len) a.base else a.mtp_base) * a.ring_row;
+        const b_off = (nb - if (j < b.caches.len) b.base else b.mtp_base) * b.ring_row;
+        for (0..2) |k| try same(a.rings[2 * j + k] + a_off, b.rings[2 * j + k] + b_off, (n - nb) * a.ring_row);
         for (0..@min(n / 4 + 2, x.pk_rows)) |p| try same(rowAt(a, x, x.pk, p, c.i_dim * 2, 128), rowAt(b, y, y.pk, p, c.i_dim * 2, 128), c.i_dim * 2);
     }
     try same(a.mtp_pos_dev, b.mtp_pos_dev, 4);

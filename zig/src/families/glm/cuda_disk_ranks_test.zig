@@ -194,7 +194,7 @@ test "GLM disk ranks: a blank state takes bytes past its words and front only on
     try ranks.copy(x.e, id, 0, buf[0..front], false);
     try t.expectError(error.DiskOrder, ranks.copy(x.e, id, front - 8, buf[0..16], false)); // across the front
     try t.expectError(error.DiskOrder, ranks.copy(x.e, id, front, buf[0..1], true)); // read out, too
-    try snapshots.seal(x.e, id, at - 1, .{ 0, 0 }, 0, 0);
+    try snapshots.seal(x.e, id, at - 1, .{ at / 4 * 4, (at - 1) / 4 * 4 }, 0, 0);
     try ranks.copy(x.e, id, front - 8, buf[0..16], false);
     try ranks.copy(x.e, id, front, buf[0..1], true);
 }
@@ -348,7 +348,7 @@ test "GLM disk ranks: seal carries the cut digest across ranks at off-grid posit
     // Rank 0 seals locally and emits the 10-word seal payload.
     ranks.link = &x.link;
     const id = try ranks.blank(x.e, at);
-    const w: image.Words = .{ .at = at, .mtp_len = at - 1, .base = 0, .mtp_base = 0, .cur = 0b10, .world = 2, .below = digest };
+    const w: image.Words = .{ .at = at, .mtp_len = at - 1, .base = at / 4 * 4, .mtp_base = (at - 1) / 4 * 4, .cur = 0b10, .world = 2, .below = digest };
     try ranks.seal(x.e, id, w);
     try t.expectEqual(digest, x.e.snaps.get(id).?.below);
     try t.expectEqual(digest, (try ranks.wordsOf(x.e, id)).below);
