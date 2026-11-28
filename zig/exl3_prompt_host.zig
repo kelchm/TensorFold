@@ -17,8 +17,8 @@ const Capture = struct {
             3 => &.{ 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4 },
             5 => &.{ 8, 8, 8, 8, 8, 8, 4, 4, 4, 4, 4 },
             11 => &.{ 8, 4, 8, 8, 4 },
-            12, 14, 30, 32 => &.{ 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 4, 4, 4, 4, 4, 4 },
-            13, 15, 31, 33, 34, 35 => &.{ 8, 8, 8, 8, 8, 8, 8, 4, 4, 4 },
+            12, 14, 30, 32, 36 => &.{ 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 4, 4, 4, 4, 4, 4 },
+            13, 15, 31, 33, 34, 35, 37, 38 => &.{ 8, 8, 8, 8, 8, 8, 8, 4, 4, 4 },
             16, 17, 18 => &.{ 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 4, 4, 4, 4, 4, 4, 8 }, // the mixed: then the widths
             19, 27, 28 => &.{ 8, 8, 8, 8, 8, 8, 8, 4, 4, 4, 8 },
             20 => &.{ 8, 4, 4, 4, 8, 8, 8 }, // plan_small: picks, pairs, experts, tile, members, items, counts
@@ -60,6 +60,9 @@ fn runGu(rows: usize, prompt: bool, shared: bool, gu: ex.prompt.Gu) !void {
     return runMode(rows, prompt, shared, gu, false);
 }
 fn runMode(rows: usize, prompt: bool, shared: bool, gu: ex.prompt.Gu, b16: bool) !void {
+    return runTile(rows, prompt, shared, gu, b16, ex.prompt.tile);
+}
+fn runTile(rows: usize, prompt: bool, shared: bool, gu: ex.prompt.Gu, b16: bool, tile: usize) !void {
     Capture.reset();
     var d: cuda.Driver = undefined;
     d.api.cuLaunchKernel = Capture.launch;
@@ -67,7 +70,7 @@ fn runMode(rows: usize, prompt: bool, shared: bool, gu: ex.prompt.Gu, b16: bool)
     d.api.cuMemcpy2DAsync_v2 = Capture.copy;
     const s: cuda.Stream = .{ .d = &d, .handle = null };
     var k: ex.Experts = .{ .mod = undefined, .group = function(&d, 1), .rot_in = function(&d, 2), .grouped = @splat(function(&d, 3)), .gateup = function(&d, 4), .down_combine = function(&d, 5) };
-    if (comptime @hasField(ex.Experts, "prompt")) k.prompt = .{ .rotate = function(&d, 11), .gateup = function(&d, 12), .down = function(&d, 13), .gateup_k6 = function(&d, 14), .down_k6 = function(&d, 15), .gateup_m = @splat(function(&d, 16)), .down_m = @splat(function(&d, 17)), .gateup_glm = function(&d, 30), .down_glm = function(&d, 31), .down_glm_b16 = function(&d, 34), .gateup_glm_pc = function(&d, 32), .down_glm_h = function(&d, 33), .down_glm_h_b16 = function(&d, 35), .gu = gu };
+    if (comptime @hasField(ex.Experts, "prompt")) k.prompt = .{ .rotate = function(&d, 11), .gateup = function(&d, 12), .down = function(&d, 13), .gateup_k6 = function(&d, 14), .down_k6 = function(&d, 15), .gateup_m = @splat(function(&d, 16)), .down_m = @splat(function(&d, 17)), .gateup_glm = function(&d, 30), .down_glm = function(&d, 31), .down_glm_b16 = function(&d, 34), .gateup_glm_pc = function(&d, 32), .down_glm_h = function(&d, 33), .down_glm_h_b16 = function(&d, 35), .gateup_glm128 = function(&d, 36), .down_glm128 = function(&d, 37), .down_glm128_b16 = function(&d, 38), .gu = gu, .tile = tile };
     const ek: glm.experts.Kernels = .{ .nvfp4 = undefined, .b32 = null, .router = .{ .plan_small = function(&d, 20), .plan_rank = function(&d, 21), .plan_offsets = function(&d, 22), .plan_scatter = function(&d, 23), .plan_rows = function(&d, 24), .plan_rank_rows = function(&d, 25), .plan_scatter_rows = function(&d, 26) } };
     const w: glm.exl3.Experts = .{ .gt = 100, .ut = 200, .dt = 300, .k2 = 400, .suh_g = 500, .suh_u = 600, .svh_g = 700, .svh_u = 800, .suh_d = 900, .svh_d = 1000, .shx = shared };
     const sc: glm.exl3.Scratch = .{ .picks = 0x100000000, .xg = 0, .xu = 0, .z = 0 };
@@ -127,6 +130,53 @@ test "exl3 prompt: TF_EXL3_PROMPT_GU=pc plans 128-member items for 640-thread ga
     try std.testing.expectEqual(@as(usize, 0), Capture.by(32).len);
     try std.testing.expectEqual(P.Gu.pc, glm.exl3.promptGu("pc"));
     for ([_]?[]const u8{ null, "", "0", "1", "wide" }) |raw| try std.testing.expectEqual(P.Gu.plain, glm.exl3.promptGu(raw));
+}
+
+test "exl3 prompt: TF_EXL3_PROMPT_TILE=128 runs 512-thread kernels and composes with TF_EXL3_PROMPT_GU=pc" {
+    const P = ex.prompt;
+    try std.testing.expectEqual(@as(u32, 73728), P.wide.shared); // tsmem_bytes<8, 128>()
+    try std.testing.expect(P.wide.shared + 128 * 4 + 1024 <= 99 * 1024); // sm_86 to sm_121
+    const items: u32 = @intCast(cuda.grouped.maxItems(360, 10, 128));
+    // plain + tile=128: gateup_glm128 and down_glm128[_b16] for both shared and separate rotations
+    for ([_]bool{ true, false }) |shared| for ([_]bool{ false, true }) |b16| {
+        try runTile(40, true, shared, .plain, b16, 128);
+        try std.testing.expectEqual(@as(u64, 128), Capture.by(20)[0].args[3]);
+        try std.testing.expectEqual(@as(usize, 0), Capture.by(30).len + Capture.by(31).len + Capture.by(32).len + Capture.by(33).len + Capture.by(34).len + Capture.by(35).len);
+        const dn_id: usize = if (b16) 38 else 37;
+        try std.testing.expectEqual(@as(usize, 0), Capture.by(if (b16) 37 else 38).len);
+        for ([_][]const Capture.Call{ Capture.by(36), Capture.by(dn_id) }, [_]u32{ 256 / 128, 512 / 256 }) |calls, x| {
+            try std.testing.expectEqual(@as(usize, 1), calls.len);
+            try std.testing.expectEqual([3]u32{ x, items, 1 }, calls[0].grid);
+            try std.testing.expectEqual(@as(u32, 512), calls[0].block);
+            try std.testing.expectEqual(P.wide.shared, calls[0].shared);
+        }
+    };
+    // pc + tile=128 with shared rotation: 640-thread gateup_glm_pc + 512-thread down_glm128[_b16] (halves=1)
+    for ([_]bool{ false, true }) |b16| {
+        try runTile(40, true, true, .pc, b16, 128);
+        try std.testing.expectEqual(@as(u64, 128), Capture.by(20)[0].args[3]);
+        try std.testing.expectEqual(@as(usize, 0), Capture.by(30).len + Capture.by(31).len + Capture.by(33).len + Capture.by(35).len + Capture.by(36).len);
+        const gu = Capture.by(32);
+        try std.testing.expectEqual(@as(usize, 1), gu.len);
+        try std.testing.expectEqual([3]u32{ 256 / 128, items, 1 }, gu[0].grid);
+        try std.testing.expectEqual(@as(u32, 640), gu[0].block);
+        try std.testing.expectEqual(P.pc.shared, gu[0].shared);
+        const dn = Capture.by(if (b16) 38 else 37);
+        try std.testing.expectEqual(@as(usize, 1), dn.len);
+        try std.testing.expectEqual([3]u32{ 512 / 256, items, 1 }, dn[0].grid);
+        try std.testing.expectEqual(@as(u32, 512), dn[0].block);
+        try std.testing.expectEqual(P.wide.shared, dn[0].shared);
+    }
+    // pc + tile=128 with separate rotations: falls back to gateup_glm128 + down_glm128
+    try runTile(40, true, false, .pc, false, 128);
+    try std.testing.expectEqual(@as(usize, 1), Capture.by(36).len);
+    try std.testing.expectEqual(@as(usize, 1), Capture.by(37).len);
+    try std.testing.expectEqual(@as(usize, 0), Capture.by(32).len + Capture.by(33).len);
+    Capture.reset();
+    try std.testing.expectError(error.Exl3Shape, runTile(40, true, true, .plain, false, 96));
+    try std.testing.expectEqual(@as(usize, 0), Capture.count);
+    try std.testing.expectEqual(@as(usize, 128), glm.exl3.promptTile("128"));
+    for ([_]?[]const u8{ null, "", "64", "96" }) |raw| try std.testing.expectEqual(@as(usize, 64), glm.exl3.promptTile(raw));
 }
 
 test "exl3 prompt: GLM refuses unaligned vector outputs before any driver call and keeps 3-bit fallback" {

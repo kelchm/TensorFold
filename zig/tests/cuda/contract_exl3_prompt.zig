@@ -76,14 +76,15 @@ pub const Case = struct {
 
     pub fn kernel(self: *Case) g.Kernel {
         const wide = self.geometry.tile != cuda.exl3_experts.prompt.tile;
+        const is_pc = self.geometry.threads == cuda.exl3_experts.prompt.pc.threads;
         const name = switch (self.fault) {
-            .last_member => if (wide) "control: GLM prompt pc 128-member item's last member dropped" else "control: GLM prompt last item member dropped",
+            .last_member => if (wide) (if (is_pc) "control: GLM prompt pc 128-member item's last member dropped" else "control: GLM prompt 128-member item's last member dropped") else "control: GLM prompt last item member dropped",
             .wrong_skip => "control: GLM prompt down skips the active expert",
             .narrow_kernel => "control: GLM prompt 128-member items on the 64-member down kernel",
             .none => if (wide) switch (self.kind) {
-                .down => "cuda exl3 tf_exl3_prompt_down_glm_h halves of 128-member items",
-                .b16 => "cuda exl3 tf_exl3_prompt_down_glm_h_b16 halves of 128-member items, bf16 slots",
-                .gu => if (self.act == 0) "cuda exl3 tf_exl3_prompt_gu_glm_pc 128-member items, shared rotation, bf16" else "cuda exl3 tf_exl3_prompt_gu_glm_pc 128-member items, shared rotation, fp32",
+                .down => if (self.geometry.halves > 1) "cuda exl3 tf_exl3_prompt_down_glm_h halves of 128-member items" else "cuda exl3 tf_exl3_prompt_down_glm128 128-member items",
+                .b16 => if (self.geometry.halves > 1) "cuda exl3 tf_exl3_prompt_down_glm_h_b16 halves of 128-member items, bf16 slots" else "cuda exl3 tf_exl3_prompt_down_glm128_b16 128-member items, bf16 slots",
+                .gu => if (is_pc) (if (self.act == 0) "cuda exl3 tf_exl3_prompt_gu_glm_pc 128-member items, shared rotation, bf16" else "cuda exl3 tf_exl3_prompt_gu_glm_pc 128-member items, shared rotation, fp32") else if (self.shared) "cuda exl3 tf_exl3_prompt_gu_glm128 128-member items, shared rotation" else if (self.act == 0) "cuda exl3 tf_exl3_prompt_gu_glm128 128-member items, separate bf16" else "cuda exl3 tf_exl3_prompt_gu_glm128 128-member items, separate fp32",
             } else switch (self.kind) {
                 .down => "cuda exl3 tf_exl3_prompt_down_glm",
                 .b16 => "cuda exl3 tf_exl3_prompt_down_glm_b16 bf16 slots",
@@ -227,8 +228,8 @@ pub const Case = struct {
         const gu = self.kind == .gu;
         try cuda.launch.launch(f, .{
             .grid = .{ .x = @intCast(sh.n / (if (gu) @as(usize, 128) else 256)), .y = @intCast(if (gu) nitems else nitems * geo.halves) },
-            .block = .{ .x = if (gu) geo.threads else 256 },
-            .shared = if (gu) geo.shared else 0,
+            .block = .{ .x = if (gu) geo.threads else geo.down_threads },
+            .shared = if (gu) geo.shared else geo.down_shared,
         }, self.rig.s, &args);
     }
 
@@ -278,7 +279,7 @@ pub const Case = struct {
 pub const Group = struct {
     a: std.mem.Allocator,
     mod: cuda.Module,
-    entries: [13]Case,
+    entries: [19]Case,
 
     pub fn create(a: std.mem.Allocator, gpu: check_.Gpu, s: cuda.Stream, kernels: *std.ArrayList(g.Kernel)) !*Group {
         const self = try a.create(Group);
@@ -318,6 +319,21 @@ pub const Group = struct {
         // 11..12: TF_GLM_EXL3_BF16_SLOTS (narrow and pc half-item bf16 slot down kernels)
         self.entries[11] = .{ .rig = .{ .gpu = gpu, .s = s }, .kind = .b16, .f = p.down_glm_b16.?, .old = p.down };
         self.entries[12] = .{ .rig = .{ .gpu = gpu, .s = s }, .kind = .b16, .geometry = pc, .f = p.down_glm_h_b16.?, .old = p.down };
+        // 13..18: TF_EXL3_PROMPT_TILE=128 (gu shared/sep bf16/fp32, down128, down128_b16, last_member ctl)
+        const wide = cuda.exl3_experts.prompt.wide;
+        for (self.entries[13..19], 0..) |*x, i| {
+            const gu = i < 3 or i == 5;
+            x.* = .{
+                .rig = .{ .gpu = gpu, .s = s },
+                .kind = if (gu) .gu else if (i == 4) .b16 else .down,
+                .shared = i == 0,
+                .act = if (i == 2) 1 else 0,
+                .fault = if (i == 5) .last_member else .none,
+                .geometry = wide,
+                .f = if (gu) p.gateup_glm128.? else if (i == 4) p.down_glm128_b16.? else p.down_glm128.?,
+                .old = if (gu) p.gateup else p.down,
+            };
+        }
         errdefer for (&self.entries) |*x| x.deinit();
         for (&self.entries) |*x| try kernels.append(a, x.kernel());
         return self;
@@ -339,8 +355,8 @@ test "GLM prompt contract: every hook compiles without embedded CUDA images" {
     std.mem.doNotOptimizeAway(&Group.destroy);
     try std.testing.expectEqual(@as(usize, 69), kernel.spec.served.len);
     x.geometry = cuda.exl3_experts.prompt.pc;
-    const wide = x.kernel();
-    try std.testing.expectEqual(@as(usize, 134), wide.spec.served.len);
+    const pc_k = x.kernel();
+    try std.testing.expectEqual(@as(usize, 134), pc_k.spec.served.len);
     for (wide_shapes[0..128], 1..) |sh, r| try std.testing.expectEqual(r, sh.rows);
     x.kind = .down;
     try std.testing.expectEqualStrings("cuda exl3 tf_exl3_prompt_down_glm_h halves of 128-member items", x.kernel().spec.name);
@@ -348,6 +364,11 @@ test "GLM prompt contract: every hook compiles without embedded CUDA images" {
     const half_pc = x.kernel();
     try std.testing.expectEqual(c.Elem.bf16, half_pc.spec.out);
     try std.testing.expect(half_pc.spec.replaces != null and half_pc.vt.replaced != null);
+    x.geometry = cuda.exl3_experts.prompt.wide;
+    try std.testing.expectEqualStrings("cuda exl3 tf_exl3_prompt_down_glm128_b16 128-member items, bf16 slots", x.kernel().spec.name);
+    x.kind = .down;
+    try std.testing.expectEqualStrings("cuda exl3 tf_exl3_prompt_down_glm128 128-member items", x.kernel().spec.name);
     x.geometry = cuda.exl3_experts.prompt.narrow;
+    x.kind = .b16;
     try std.testing.expectEqual(c.Elem.bf16, x.kernel().spec.out);
 }

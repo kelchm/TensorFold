@@ -270,6 +270,8 @@ cold 64K prompts in 36.5 s and decode at 73.1 / 60.8 tok/s (code / chat, tempera
 The fork-only [MLA port](glm-prompt-mla.md) adds the default-off arithmetic switch
 `TF_GLM_ABSORB_MMA=1` and bit-preserving FP8 tile-load and fused sparse merge changes. Device qualification is pending.
 `TF_GLM_EXL3_BF16_SLOTS=1` (default off) keeps a uniform 4-bit EXL3 prompt chunk's MoE slot rows in bf16, as NVFP4 prompt chunks do; see [environment](../environment.md#glm-cuda-prompt-arithmetic).
+`TF_EXL3_PROMPT_TILE=128` (default 64) runs uniform 4-bit EXL3 prompt experts on 128-member items with 512-thread kernels (`tf_exl3_prompt_gu_glm128`, `tf_exl3_prompt_down_glm128[_b16]`), and composes with `TF_EXL3_PROMPT_GU=pc` so warp-specialized gate/up pairs with 128-member down; every output byte matches 64-member items.
+`TF_GLM_MM_WIDE=1` or `block` (default 0) runs 4-bit packed prompt matmuls on 4×2 warps of 32×32 tiles (`glm_mm4_128w[_ld]`, `glm_mm4_128wb[_ld]`) with the same bytes; see [environment](../environment.md).
 
 ## Prompt chunk size
 

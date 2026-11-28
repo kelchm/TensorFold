@@ -54,8 +54,8 @@ const reals = [_][:0]const u8{ "TF_GLM_DRAFT_CONFIDENCE", "TF_GLM_SHARED_DRAFT_C
 const ranks = [_][:0]const u8{ "TF_GLM_RANK", "TF_GLM_WORLD" };
 /// The window GLM may serve past config.json's: GLM's raisedCeiling reads it at the open, after these rows' check.
 const windows = [_][:0]const u8{"TF_GLM_CONTEXT_CEILING"};
-const words = [_][:0]const u8{ "TF_GLM_EXPERT_FORM", "TF_GLM_KDA_STEP_WARPS", "TF_EXL3_PROMPT_GU", "TF_GLM_REQUEST_STARTS" };
-const added = [_][:0]const u8{ "TF_GLM_INDEX_CUDA", "TF_GLM_INDEX_SPLIT", "TF_GLM_KV_HOST_GIB" };
+const words = [_][:0]const u8{ "TF_GLM_EXPERT_FORM", "TF_GLM_KDA_STEP_WARPS", "TF_EXL3_PROMPT_GU", "TF_GLM_REQUEST_STARTS", "TF_GLM_MM_WIDE" };
+const added = [_][:0]const u8{ "TF_GLM_INDEX_CUDA", "TF_GLM_INDEX_SPLIT", "TF_GLM_KV_HOST_GIB", "TF_EXL3_PROMPT_TILE" };
 
 /// The row by name without `rule`, so a missing row fails an assertion instead of panicking.
 fn row(name: []const u8) !e.Rule {
@@ -98,7 +98,7 @@ test "GLM strict env: every GLM reader's name is a glm row, and the glm scope ho
     for (ranks) |name| try t.expectEqual(e.Kind.u32, (try row(name)).kind);
     var n: usize = 0;
     for (e.rules) |r| if (r.scope == .glm) {
-        try t.expect(std.mem.startsWith(u8, r.name, "TF_GLM_") or std.mem.eql(u8, r.name, "TF_EXL3_PROMPT_GU"));
+        try t.expect(std.mem.startsWith(u8, r.name, "TF_GLM_") or std.mem.startsWith(u8, r.name, "TF_EXL3_PROMPT_"));
         n += 1;
     };
     try t.expectEqual(switches.len + counts.len + reals.len + windows.len + words.len + added.len + ranks.len, n);
@@ -140,6 +140,33 @@ test "GLM strict env: EXL3 prompt gate/up accepts 0 or pc and refuses other word
         try check(name, raw, true);
     }
     for ([_][]const u8{ "1", "PC", "wide", "plain" }) |raw| try check(name, raw, false);
+}
+
+test "GLM strict env: EXL3 prompt tile accepts 64 or 128 and refuses other values" {
+    const name = "TF_EXL3_PROMPT_TILE";
+    const exl3 = @import("cuda_exl3.zig");
+    try t.expectEqual(e.Kind.u32, (try row(name)).kind);
+    for ([_]?[]const u8{ null, "", " ", " \t\r\n", "64" }) |raw| {
+        try t.expectEqual(@as(usize, 64), exl3.promptTile(raw));
+        if (raw) |v| try check(name, v, true);
+    }
+    try t.expectEqual(@as(usize, 128), exl3.promptTile("128"));
+    try check(name, "128", true);
+    for ([_][]const u8{ "0", "1", "96", "256", "+128", " 128", "128 ", "wide" }) |raw| try check(name, raw, false);
+}
+
+test "GLM strict env: wide 4-bit prompt matmul accepts 0, 1 or block and refuses other words" {
+    const name = "TF_GLM_MM_WIDE";
+    try t.expectEqualSlices([]const u8, &.{ "0", "1", "block" }, (try row(name)).words);
+    for ([_]?[]const u8{ null, "", " ", " \t\r\n", "0", " 0 " }) |raw| {
+        try t.expectEqual(@as(usize, 0), try e.value(usize, name, raw, 0));
+        if (raw) |v| try check(name, v, true);
+    }
+    try t.expectEqual(@as(usize, 1), try e.value(usize, name, "1", 0));
+    try check(name, "1", true);
+    try t.expectEqual(@as(usize, 2), try e.value(usize, name, " block\t", 0));
+    try check(name, " block\t", true);
+    for ([_][]const u8{ "2", "BLOCK", "warp", "wide", "true" }) |raw| try check(name, raw, false);
 }
 
 test "GLM strict env: KDA step warps accept auto, 8, 4 or 2 and refuse other words" {

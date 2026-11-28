@@ -10,11 +10,17 @@ const Stream = @import("stream.zig").Stream;
 pub const tile = 64;
 /// TF_EXL3_PROMPT_GU's GLM gate/up: tf_exl3_prompt_gu_glm, or pc (tf_exl3_prompt_gu_glm_pc, shared rotation only).
 pub const Gu = enum { plain, pc };
-/// A launch's geometry: route tile, gate/up threads and opt-in shared bytes, down blocks per item (halves).
-pub const Geometry = struct { tile: usize, threads: u32, shared: u32 = 0, halves: usize = 1 };
+/// A launch's geometry: route tile, gate/up and down block threads and opt-in shared bytes, down blocks per item.
+pub const Geometry = struct { tile: usize, threads: u32, shared: u32 = 0, down_threads: u32 = 256, down_shared: u32 = 0, halves: usize = 1 };
 pub const narrow: Geometry = .{ .tile = tile, .threads = 256 };
-/// pc: 128-member items, 640 threads, PSMEM bytes (exl3_prompt_glm_pc.cuh); down takes each 64-member half.
+/// tsmem_bytes<8, 128>(): three stages of 256 rows of 40 halves and 16 tiles of two k steps' words (4 KiB).
+pub const wide_shared: u32 = 3 * (256 * 40 * 2 + 4096);
+/// TF_EXL3_PROMPT_TILE=128: 128-member items on 512-thread gate/up and down kernels in opt-in dynamic shared.
+pub const wide: Geometry = .{ .tile = 2 * tile, .threads = 512, .shared = wide_shared, .down_threads = 512, .down_shared = wide_shared };
+/// pc: 128-member items, 640-thread gate/up (PSMEM bytes); down takes each 64-member half.
 pub const pc: Geometry = .{ .tile = 2 * tile, .threads = 640, .shared = 96832, .halves = 2 };
+/// pc + TF_EXL3_PROMPT_TILE=128: 640-thread gate/up composed with 512-thread 128-member down (one block per item).
+pub const pc_wide: Geometry = .{ .tile = 2 * tile, .threads = 640, .shared = 96832, .down_threads = 512, .down_shared = wide_shared };
 /// b16: write routed slot rows as bf16 (runGlm 4-bit GLM kernels only; common run refuses b16).
 pub const Scratch = struct { xg: u64, xu: u64, xd: u64, rows: usize, slots: usize, b16: bool = false };
 /// A group's verified half-bit width: its own field, else uniform_k2; 0 when unverified or the two disagree.
@@ -92,10 +98,16 @@ pub const Kernels = struct {
     gateup_glm_pc: ?Function = null, // TF_EXL3_PROMPT_GU=pc, and the half-item down kernel
     down_glm_h: ?Function = null,
     down_glm_h_b16: ?Function = null,
+    gateup_glm128: ?Function = null, // TF_EXL3_PROMPT_TILE=128: 512-thread 128-member kernels
+    down_glm128: ?Function = null,
+    down_glm128_b16: ?Function = null,
     gu: Gu = .plain,
+    tile: usize = tile, // TF_EXL3_PROMPT_TILE: runGlm's item members, 64 or 128 (the same bytes)
     pub fn resolve(mod: Module) !Kernels {
-        const wide = try mod.function("tf_exl3_prompt_gu_glm_pc");
-        try wide.allowDynamicShared(pc.shared);
+        const gu_pc = try mod.function("tf_exl3_prompt_gu_glm_pc");
+        try gu_pc.allowDynamicShared(pc.shared);
+        const w128 = [3]Function{ try mod.function("tf_exl3_prompt_gu_glm128"), try mod.function("tf_exl3_prompt_down_glm128"), try mod.function("tf_exl3_prompt_down_glm128_b16") };
+        for (w128) |f| try f.allowDynamicShared(wide.shared);
         return .{
             .rotate = try mod.function("tf_exl3_prompt_rotate"),
             .gateup = try mod.function("tf_exl3_prompt_gu"),
@@ -107,12 +119,15 @@ pub const Kernels = struct {
             .gateup_glm = try mod.function("tf_exl3_prompt_gu_glm"),
             .down_glm = try mod.function("tf_exl3_prompt_down_glm"),
             .down_glm_b16 = try mod.function("tf_exl3_prompt_down_glm_b16"),
-            .gateup_glm_pc = wide,
+            .gateup_glm_pc = gu_pc,
             .down_glm_h = try mod.function("tf_exl3_prompt_down_glm_h"),
             .down_glm_h_b16 = try mod.function("tf_exl3_prompt_down_glm_h_b16"),
+            .gateup_glm128 = w128[0],
+            .down_glm128 = w128[1],
+            .down_glm128_b16 = w128[2],
         };
     }
-    /// GLM opts into ahead-staged 4-bit prompt kernels (and TF_EXL3_PROMPT_GU=pc); 3-bit and mixed keep common kernels.
+    /// GLM opts into ahead-staged 4-bit prompt kernels (pc and/or tile=128); 3-bit and mixed keep common kernels.
     pub fn runGlm(k: Kernels, e: *const ex.Experts, router: grouped.Router, s: Stream, l: ex.Layer, x: u64, stride: usize, picks: u64, rows: usize, sc: Scratch, p: grouped.Plan, y: u64, skip: ?usize) !void {
         const w = widths(l);
         if (w.gu != 8 or w.d != 8) {
@@ -120,13 +135,21 @@ pub const Kernels = struct {
             return k.run(e, router, s, l, x, stride, picks, rows, sc, p, y, skip);
         }
         if (y % @as(u64, if (sc.b16) 8 else 16) != 0 or sc.xd % 8 != 0) return error.Exl3Shape;
+        if (k.tile != tile and k.tile != wide.tile) return error.Exl3Shape;
         var tuned = k;
-        const wide = k.gu == .pc and l.shared_input; // separate gate and up rotations keep tf_exl3_prompt_gu_glm
-        tuned.gateup = (if (wide) k.gateup_glm_pc else k.gateup_glm) orelse return error.Exl3Shape;
-        tuned.down = (if (wide) (if (sc.b16) k.down_glm_h_b16 else k.down_glm_h) else (if (sc.b16) k.down_glm_b16 else k.down_glm)) orelse return error.Exl3Shape;
+        const use_wide = k.tile == wide.tile;
+        const use_pc = k.gu == .pc and l.shared_input; // separate gate and up rotations keep non-pc kernels
+        const g: Geometry = if (use_pc) (if (use_wide) pc_wide else pc) else if (use_wide) wide else narrow;
+        tuned.gateup = (if (use_pc) k.gateup_glm_pc else if (use_wide) k.gateup_glm128 else k.gateup_glm) orelse return error.Exl3Shape;
+        tuned.down = (if (use_wide)
+            (if (sc.b16) k.down_glm128_b16 else k.down_glm128)
+        else if (use_pc)
+            (if (sc.b16) k.down_glm_h_b16 else k.down_glm_h)
+        else
+            (if (sc.b16) k.down_glm_b16 else k.down_glm)) orelse return error.Exl3Shape;
         var plain = sc;
         plain.b16 = false; // run/runAt refuses b16: only the GLM down kernels chosen here write bf16
-        try tuned.runAt(e, router, s, l, x, stride, picks, rows, plain, p, y, skip, if (wide) pc else narrow);
+        try tuned.runAt(e, router, s, l, x, stride, picks, rows, plain, p, y, skip, g);
     }
     /// `skip` is the shared expert's id, equal to the routed count; its output slot stays owned by the caller.
     pub fn run(k: Kernels, e: *const ex.Experts, router: grouped.Router, s: Stream, l: ex.Layer, x: u64, stride: usize, picks: u64, rows: usize, sc: Scratch, p: grouped.Plan, y: u64, skip: ?usize) !void {
@@ -160,7 +183,7 @@ pub const Kernels = struct {
         }
         const dn = .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, y, i(l.width), i(l.dims), skip_id };
         if (built(w.d)) {
-            try go(if (w.d == 6) k.down_k6 else k.down, s, .{ l.dims / 256, items * g.halves, 1 }, 256, 0, dn);
+            try go(if (w.d == 6) k.down_k6 else k.down, s, .{ l.dims / 256, items * g.halves, 1 }, g.down_threads, g.down_shared, dn);
         } else for (k.down_m, mixed_widths) |f, k2| {
             if (l.mixed_d & @as(u32, 1) << k2 != 0) try go(f, s, .{ l.dims / 256, items, 1 }, 256, 0, dn ++ .{l.down_k2});
         }

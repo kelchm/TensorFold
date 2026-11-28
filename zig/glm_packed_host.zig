@@ -32,7 +32,7 @@ test "glm packed: every loaded matmul bucket and tiler has a measured resource r
     _ = try record("glm_mm_reduce");
 }
 
-test "glm packed: two-stage, strided and fast4 prompt geometry has measured 13.3 receipts and stays pending earlier" {
+test "glm packed: two-stage, strided, fast4 and wide prompt geometry has measured 13.3 receipts and stays pending earlier" {
     inline for (.{ "glm_mm4_128s2", "glm_mm6_128s2", "glm_mm8_128s2", "glm_mm4_128s2_ld", "glm_mm6_128s2_ld", "glm_mm8_128s2_ld" }, 0..) |symbol, i| {
         const bits: u8 = @intCast(4 + 2 * (i % 3));
         const r = try record(symbol);
@@ -51,6 +51,19 @@ test "glm packed: two-stage, strided and fast4 prompt geometry has measured 13.3
         try t.expectEqual(glm.mm.sharedBytesStages(4, 128, 2), r.launch.dynamic);
         try t.expectEqual(@as(u32, 256), r.launch.threads);
         try t.expectEqualStrings(if (symbol[0] == 't') "contract_controls" else "glm_mm", r.launch.image);
+        try t.expectEqual(registry.none, registry.usageFor(r, .{ .major = 13, .minor = 0 }));
+        try t.expectEqual(registry.none, registry.usageFor(r, .{ .major = 13, .minor = 2 }));
+        var measured = r;
+        measured.usage = registry.usageFor(r, .{ .major = 13, .minor = 3 });
+        for (measured.usage) |u| try t.expect(u.regs > 0);
+        try t.expectEqual(@as(usize, 0), try registry.checkCuda(t.allocator, &.{measured}, false));
+    }
+    for ([_][]const u8{ "glm_mm4_128w", "glm_mm4_128w_ld", "tf_ctl_glm_mm4_128w_swap", "glm_mm4_128wb", "glm_mm4_128wb_ld", "tf_ctl_glm_mm4_128wb_swap" }, 0..) |symbol, i| { // TF_GLM_MM_WIDE
+        const r = try record(symbol);
+        try t.expectEqual(glm.mm.promptShared(4, if (i < 3) .warp else .block), r.launch.dynamic);
+        try t.expectEqual(@as(u32, 256), r.launch.threads);
+        try t.expectEqualStrings(if (symbol[0] == 't') "contract_controls" else "glm_mm", r.launch.image);
+        try t.expect(r.launch.opt_in and r.later_pending);
         try t.expectEqual(registry.none, registry.usageFor(r, .{ .major = 13, .minor = 0 }));
         try t.expectEqual(registry.none, registry.usageFor(r, .{ .major = 13, .minor = 2 }));
         var measured = r;

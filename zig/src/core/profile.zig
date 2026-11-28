@@ -49,10 +49,12 @@ pub const Switch = enum {
     TF_GLM_SHARED_SIDE,
     TF_GLM_SHARED_SLOT,
     TF_GLM_MM_FAST4,
+    TF_GLM_MM_WIDE,
     TF_GLM_DENSE_PRUNE,
     TF_GLM_HC_FUSE,
     TF_GLM_ROUTER_FUSE,
     TF_EXL3_PROMPT_GU,
+    TF_EXL3_PROMPT_TILE,
     TF_GLM_ABSORB_MMA,
     TF_GLM_EXL3_BF16_SLOTS,
     TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS,
@@ -124,6 +126,10 @@ pub const Entry = struct {
     scopes: ?[]const Scope = null,
     /// When present, these exact values alone differ from the family default; otherwise use syntax.
     report_values: ?[]const []const u8 = null,
+    /// When present, digit-first decimal u32 values that differ from the family default (matching `.kind = .u32`).
+    report_u32: ?[]const u32 = null,
+    /// Characters trimmed from `raw` before comparing against `report_values` or `report_u32` (matching env rules).
+    trim: []const u8 = "",
     redact: bool = false,
     families: []const []const u8,
     backend: []const u8 = "cuda",
@@ -153,8 +159,16 @@ pub const Entry = struct {
     }
 
     pub fn differs(e: Entry, raw: []const u8) bool {
+        if (e.report_u32) |nums| {
+            const text = if (e.trim.len > 0) std.mem.trim(u8, raw, e.trim) else raw;
+            if (text.len == 0 or text[0] < '0' or text[0] > '9') return false;
+            const n = std.fmt.parseInt(u32, text, 10) catch return false;
+            for (nums) |v| if (n == v) return true;
+            return false;
+        }
         if (e.report_values) |values| {
-            for (values) |v| if (std.mem.eql(u8, raw, v)) return true;
+            const text = if (e.trim.len > 0) std.mem.trim(u8, raw, e.trim) else raw;
+            for (values) |v| if (std.mem.eql(u8, text, v)) return true;
             return false;
         }
         return different(e.syntax, raw);
@@ -216,17 +230,19 @@ pub const entries = [_]Entry{
     .{ .id = .TF_GLM_PROMPT_STEPS, .families = glm, .class = .identical, .report_values = &.{"0"}, .effect = "Exact 0 runs rank 0's prompt passes whole, not in chunks", .evidence = "#2370" },
     .{ .id = .TF_GLM_MULTI_PREFILL, .families = glm, .class = .identical, .syntax = .one, .effect = "Batch fresh short text prompts up to 512 tokens in one pass beside stepped fills", .evidence = "Batched prompt pass parity with stepped fills" },
     .{ .id = .TF_GLM_SHARED, .families = glm, .class = .identical, .report_values = &.{"0"}, .effect = "Exact 0 runs each of rank 0's windows in its own forward", .evidence = "#2370" },
-    .{ .id = .TF_GLM_KDA_STEP_WARPS, .families = glm, .class = .identical, .report_values = &.{ "8", "4", "2" }, .effect = "Warps a KDA decode step block takes; unset or auto by the window's rows", .evidence = "MiaAI-Lab engine patches 0084, 0085; each warp keeps its rows and arithmetic; 4- and 2-warp steps" },
+    .{ .id = .TF_GLM_KDA_STEP_WARPS, .families = glm, .class = .identical, .report_values = &.{ "8", "4", "2" }, .trim = " \t", .effect = "Warps a KDA decode step block takes; unset or auto by the window's rows", .evidence = "MiaAI-Lab engine patches 0084, 0085; each warp keeps its rows and arithmetic; 4- and 2-warp steps" },
     .{ .id = .TF_GLM_HC_SPLIT, .families = glm, .class = .identical, .report_values = &.{"0"}, .effect = "A decode window's hc_finish with Sinkhorn beside the collapse; 0 the one-warp schedule", .evidence = "MiaAI-Lab engine patches 0086, 0090; byte replacement of tf_glm_hc_finish" },
     .{ .id = .TF_GLM_HC_PART, .families = glm, .class = .identical, .report_values = &.{"0"}, .effect = "hc_pre's dots over more blocks for decode windows to 16 rows; 0 tf_glm_hc_partial8", .evidence = "MiaAI-Lab engine patches 0089, 0090; tf_glm_hc_partial8's bytes" },
     .{ .id = .TF_GLM_KDA_SEGS, .families = glm, .class = .identical, .report_values = &.{"0"}, .effect = "Batch a shared decode window's KDA row copies and three-kernel chains into one launch per kernel; 0 per-segment", .evidence = "MiaAI-Lab engine patches 0075, 0088; byte replacement of per-segment KDA copies and chains" },
     .{ .id = .TF_GLM_SHARED_SIDE, .families = glm, .class = .identical, .report_values = &.{"0"}, .effect = "A decode window's MoE shared expert on its own stream beside the router and routed experts; 0 inline", .evidence = "MiaAI-Lab engine patches 0006, 0010; same kernels on same inputs, joined before combine" },
     .{ .id = .TF_GLM_SHARED_SLOT, .families = glm, .class = .identical, .syntax = .one, .effect = "A prompt shared expert's down projection writes straight into its MoE slot (no sy copy or tf_glm_put_slot)", .evidence = "default 0; byte replacement of glm_mm* fp32 then tf_glm_put_slot into slot 8" },
     .{ .id = .TF_GLM_MM_FAST4, .families = glm, .class = .identical, .syntax = .one, .effect = "Decode 4-bit packed prompt weight pairs by BF16 subtraction (glm_mm4_128s2f, glm_mm4_128s2f_ld)", .evidence = "default 0; exact BF16 pairs identical to bpairs<4>, byte replacement of glm_mm4_128s2" },
+    .{ .id = .TF_GLM_MM_WIDE, .families = glm, .class = .identical, .report_values = &.{ "1", "block" }, .trim = " \t", .effect = "4-bit packed prompt matmuls on 32 x 32 warp tiles (glm_mm4_128w, glm_mm4_128wb and _ld); 0 keeps 64 x 16", .evidence = "default 0; byte replacement of glm_mm4_128s2; 5-SM nvcc 13.3 receipts and GB10 byte parity" },
     .{ .id = .TF_GLM_DENSE_PRUNE, .families = glm, .class = .identical, .report_values = &.{"0"}, .effect = "Stop a prompt chunk's dense attention at the dense limit (sparse writes every row from 2,051 on); 0 computes every row densely", .evidence = "default 1; same head block, chunks and blocks on kept rows, every output byte unchanged" },
     .{ .id = .TF_GLM_HC_FUSE, .families = glm, .class = .identical, .syntax = .one, .effect = "Prompt hc_post (64 rows or more) writes the next site's hc_pre partials from the streams it wrote (tf_glm_hc_post_partial{,_own})", .evidence = "default 0; byte replacement of tf_glm_hc_post{,_own} then tf_glm_hc_partial" },
     .{ .id = .TF_GLM_ROUTER_FUSE, .families = glm, .class = .identical, .syntax = .one, .effect = "Add a prompt router's 8 K slices in registers inside one launch (tf_glm_router_fused, at least 144 tiles)", .evidence = "default 0; byte replacement of tf_glm_router_tile then tf_glm_slice_sum" },
-    .{ .id = .TF_EXL3_PROMPT_GU, .families = glm, .class = .identical, .report_values = &.{"pc"}, .effect = "EXL3 prompt gate/up on 128-member items: decoder warps decode each weight tile once for 16 MMA warps", .evidence = "default 0; byte replacement of tf_exl3_prompt_gu_glm and tf_exl3_prompt_down on 64-member items" },
+    .{ .id = .TF_EXL3_PROMPT_GU, .families = glm, .class = .identical, .report_values = &.{"pc"}, .trim = " \t", .effect = "EXL3 prompt gate/up on 128-member items: decoder warps decode each weight tile once for 16 MMA warps", .evidence = "default 0; byte replacement of tf_exl3_prompt_gu_glm and tf_exl3_prompt_down on 64-member items" },
+    .{ .id = .TF_EXL3_PROMPT_TILE, .families = glm, .class = .identical, .report_u32 = &.{128}, .effect = "EXL3 prompt MoE items of 128 members on 512-thread kernels (and 128-member down under TF_EXL3_PROMPT_GU=pc)", .evidence = "default 64; byte replacement of the 64-member GLM prompt kernels; 5-SM nvcc 13.3 receipts and GB10 byte parity" },
     .{ .id = .TF_GLM_ABSORB_MMA, .families = &.{"glm5_next"}, .class = .arithmetic, .syntax = .one, .effect = "Prompt MLA absorb/expand on tensor cores with a different FP32 accumulation order", .evidence = "MiaAI-Lab engine patch 0041; default-off; device qualification pending" },
     .{ .id = .TF_GLM_EXL3_BF16_SLOTS, .families = &.{"glm5_next"}, .class = .arithmetic, .syntax = .one, .effect = "EXL3 prompt MoE slot rows rounded to bf16 before the combine, as NVFP4 prompt chunks are", .evidence = "default-off; byte replacement of the fp32 slot kernel then bf16 rounding; device qualification pending" },
     .{ .id = .TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS, .families = cuda_cache, .class = .identical, .syntax = .one, .effect = "A new prompt state that fits only by evicting another conversation's is not kept", .evidence = "#2346" },

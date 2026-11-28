@@ -272,9 +272,26 @@ test "stable profile: the EXL3 prompt gate/up kernel registers as identical, onl
     try t.expectEqual(p.Class.identical, e.class);
     try t.expect(e.applies("glm5_next", "cuda") and e.applies("glm_moe_dsa", "cuda") and !e.applies("qwen3_5", "cuda") and !e.applies("glm5_next", "metal"));
     try t.expect(p.resolve(.stable, .TF_EXL3_PROMPT_GU, null) == null);
-    try t.expect(e.differs("pc"));
+    try t.expect(e.differs("pc") and e.differs(" pc\t"));
     for ([_][]const u8{ "0", "" }) |raw| try t.expect(!e.differs(raw));
     try t.expectEqual(p.Switch.TF_EXL3_PROMPT_GU, p.registered("TF_EXL3_PROMPT_GU").?);
+}
+
+test "stable profile: EXL3 prompt tile 128 and wide 4-bit prompt matmul register as identical" {
+    const tile = p.entry(.TF_EXL3_PROMPT_TILE);
+    try t.expectEqual(p.Class.identical, tile.class);
+    try t.expect(tile.applies("glm5_next", "cuda") and tile.applies("glm_moe_dsa", "cuda") and !tile.applies("qwen3_5", "cuda") and !tile.applies("glm5_next", "metal"));
+    try t.expect(p.resolve(.stable, .TF_EXL3_PROMPT_TILE, null) == null);
+    try t.expect(tile.differs("128") and tile.differs("0128"));
+    for ([_][]const u8{ "64", "064", "", "+128", " 128 ", " 128\t" }) |raw| try t.expect(!tile.differs(raw));
+    try t.expectEqual(p.Switch.TF_EXL3_PROMPT_TILE, p.registered("TF_EXL3_PROMPT_TILE").?);
+    const wide = p.entry(.TF_GLM_MM_WIDE);
+    try t.expectEqual(p.Class.identical, wide.class);
+    try t.expect(wide.applies("glm5_next", "cuda") and wide.applies("glm_moe_dsa", "cuda") and !wide.applies("qwen3_5", "cuda") and !wide.applies("glm5_next", "metal"));
+    try t.expect(p.resolve(.stable, .TF_GLM_MM_WIDE, null) == null);
+    try t.expect(wide.differs("1") and wide.differs(" 1 ") and wide.differs("block") and wide.differs(" block\t"));
+    for ([_][]const u8{ "0", " 0 ", "", "BLOCK" }) |raw| try t.expect(!wide.differs(raw));
+    try t.expectEqual(p.Switch.TF_GLM_MM_WIDE, p.registered("TF_GLM_MM_WIDE").?);
 }
 
 test "stable profile: GLM request starts reports exact 1 and marks as arithmetic opt-ins" {

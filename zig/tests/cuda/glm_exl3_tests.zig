@@ -290,10 +290,19 @@ pub fn run_(gpu: Gpu) !void {
             }
         }
     };
-    // TF_EXL3_PROMPT_GU=pc: every slot row's bytes match ahead-staged kernels (separate rotations stay on 64-member)
+    // TF_EXL3_PROMPT_GU=pc and TF_EXL3_PROMPT_TILE=128 (alone and composed): every slot row matches ahead-staged bytes
     {
         var pc = k;
         pc.prompt.gu = .pc;
+        var wide = k;
+        wide.prompt.tile = cuda.exl3_experts.prompt.wide.tile;
+        var pc_wide = pc;
+        pc_wide.prompt.tile = cuda.exl3_experts.prompt.wide.tile;
+        const modes = [_]struct { name: []const u8, kk: *const glm.exl3.Kernels }{
+            .{ .name = "TF_EXL3_PROMPT_GU=pc", .kk = &pc },
+            .{ .name = "TF_EXL3_PROMPT_TILE=128", .kk = &wide },
+            .{ .name = "TF_EXL3_PROMPT_GU=pc+TILE=128", .kk = &pc_wide },
+        };
         for ([_]bool{ true, false }) |one| {
             const s = try weights(&r, one, .{ 8, 8, 8 });
             for ([_]usize{ 1, 40, 200, 1000, glm.exl3.chunk_rows + 6 }) |rows| {
@@ -301,26 +310,32 @@ pub fn run_(gpu: Gpu) !void {
                 const pk = try picks(&r, rows);
                 const n = rows * slots * D * 4;
                 const plain = try r.back((try run(&r, &k, &ek, s, x, pk, rows, true)).ey, n);
-                const got = try r.back((try run(&r, &pc, &ek, s, x, pk, rows, true)).ey, n);
-                try check.expect(std.mem.eql(u8, plain, got), "glm-exl3 TF_EXL3_PROMPT_GU=pc: {d} rows, {s} match ahead-staged bytes", .{ rows, if (one) "one rotation" else "a rotation an expert" });
+                for (modes) |m| {
+                    const got = try r.back((try run(&r, m.kk, &ek, s, x, pk, rows, true)).ey, n);
+                    try check.expect(std.mem.eql(u8, plain, got), "glm-exl3 {s}: {d} rows, {s} match ahead-staged bytes", .{ m.name, rows, if (one) "one rotation" else "a rotation an expert" });
+                }
             }
         }
     }
-    // TF_GLM_EXL3_BF16_SLOTS: routed slots match fp32 rounded to bf16 (plain and pc); shared slot stays untouched
+    // TF_GLM_EXL3_BF16_SLOTS: routed slots match fp32 rounded to bf16 (plain, pc, tile=128, pc+tile=128)
     {
         var pc = k;
         pc.prompt.gu = .pc;
+        var wide = k;
+        wide.prompt.tile = cuda.exl3_experts.prompt.wide.tile;
+        var pc_wide = pc;
+        pc_wide.prompt.tile = cuda.exl3_experts.prompt.wide.tile;
         const s = try weights(&r, true, .{ 8, 8, 8 });
         for ([_]usize{ 40, glm.exl3.chunk_rows + 6 }) |rows| {
             const x = try r.bfs(rows * D, 1.0);
             const pk = try picks(&r, rows);
-            const wide = try r.back((try runMode(&r, &k, &ek, s, x, pk, rows, true, false, false, null)).ey, rows * slots * D * 4);
-            for ([_]*const glm.exl3.Kernels{ &k, &pc }) |kk| {
+            const full = try r.back((try runMode(&r, &k, &ek, s, x, pk, rows, true, false, false, null)).ey, rows * slots * D * 4);
+            for ([_]*const glm.exl3.Kernels{ &k, &pc, &wide, &pc_wide }) |kk| {
                 const half = try r.back((try runMode(&r, kk, &ek, s, x, pk, rows, true, true, false, null)).ey, rows * slots * D * 2);
                 for (0..rows) |row| for (0..slots) |j| for (0..D) |c| {
                     const i = (row * slots + j) * D + c;
                     const got = std.mem.readInt(u16, half[i * 2 ..][0..2], .little);
-                    const want: u16 = if (j == slots - 1) 0xffff else core.bf16_round.bits(@bitCast(std.mem.readInt(u32, wide[i * 4 ..][0..4], .little)));
+                    const want: u16 = if (j == slots - 1) 0xffff else core.bf16_round.bits(@bitCast(std.mem.readInt(u32, full[i * 4 ..][0..4], .little)));
                     try check.expect(got == want, "glm-exl3 bf16 slots: row {d} slot {d} column {d} is the fp32 value rounded", .{ row, j, c });
                 };
             }

@@ -234,6 +234,14 @@ pub fn promptGu(raw: ?[]const u8) common.prompt.Gu {
 pub fn promptGuSet() common.prompt.Gu {
     return @fromBackingInt(@intCast(@import("sys").environment.read(u32, "TF_EXL3_PROMPT_GU", 0) catch 0));
 }
+/// TF_EXL3_PROMPT_TILE (GLM scope, checked at startup): 64 or unset keeps 64-member items, 128 runs 128-member items.
+pub fn promptTile(raw: ?[]const u8) usize {
+    return @import("sys").environment.value(u32, "TF_EXL3_PROMPT_TILE", raw, common.prompt.tile) catch common.prompt.tile;
+}
+/// promptTile of the process environment.
+pub fn promptTileSet() usize {
+    return @import("sys").environment.read(u32, "TF_EXL3_PROMPT_TILE", common.prompt.tile) catch common.prompt.tile;
+}
 pub const Scratch = struct { picks: u64, xg: u64, xu: u64, z: u64 };
 pub const top_k = 8;
 /// Rows a call to the common experts takes: each call reads every expert's weights, so a prompt pass needs few calls.

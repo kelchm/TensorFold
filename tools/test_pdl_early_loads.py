@@ -48,9 +48,15 @@ class Scan(unittest.TestCase):
             self.check(dump(121, f"glm_mm{bits}_128s2_ld", COPY, "ACQBULK"), 0)
         self.check(dump(121, "glm_mm4_128s2f", COPY, "ACQBULK"), 0)
         self.check(dump(121, "glm_mm4_128s2f_ld", COPY, "ACQBULK"), 0)
+        for suffix in ("128w", "128w_ld", "128wb", "128wb_ld"):
+            self.check(dump(121, f"glm_mm4_{suffix}", COPY, "ACQBULK"), 0)
 
     def test_copies_elsewhere_fail(self):
         self.check(dump(121, "glm_mm_reduce", COPY, "ACQBULK"), 1)
+        self.check(dump(121, "glm_mm4_128b", COPY, "ACQBULK"), 1)
+        self.check(dump(121, "glm_mm4_128ww", COPY, "ACQBULK"), 1)
+        self.check(dump(121, "glm_mm6_128w", COPY, "ACQBULK"), 1)
+        self.check(dump(121, "glm_mm4_64wb_ld", COPY, "ACQBULK"), 1)
 
     def test_plain_only_kernels_skipped(self):
         self.check(dump(121, "tf_qmmf_shared64", COPY, "LDG.E R4, desc[UR4][R2.64]"), 0, 0)

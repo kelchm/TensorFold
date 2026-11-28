@@ -779,7 +779,9 @@ nonfinite inputs, untouched skipped slots, and constant-weight FP64 accumulator 
 Planted controls drop the last active member (narrow and `pc`), pass the active expert id as `skip`, or hand 128-member
 items to the 64-member down kernel. `tf_exl3_prompt_down_glm_b16` and `tf_exl3_prompt_down_glm_h_b16`
 (`TF_GLM_EXL3_BF16_SLOTS=1`) register as byte replacements of `tf_exl3_prompt_down` rounded on the host with
-`__float2bfloat16_rn`'s rule (NaN as `0x7fff`).
+`__float2bfloat16_rn`'s rule (NaN as `0x7fff`). `TF_EXL3_PROMPT_TILE=128`'s 512-thread 128-member forms
+(`tf_exl3_prompt_gu_glm128`, `tf_exl3_prompt_down_glm128`, and `_b16`, 73,728 bytes opt-in dynamic shared) register the
+same way over 1..128 members and multi-item shapes with a dropped-last-member control; 5-SM compile receipts are pending.
 
 GLM's opt-in prompt MLA tensor-core GEMMs (`tf_glm_latent_mma_kn`, `tf_glm_latent_mma_nk`, `TF_GLM_ABSORB_MMA=1`)
 register in `contract_glm_mma.zig` against independent FP64 head projections (`glm_mla_ref.zig`), alongside SIMT
@@ -787,8 +789,10 @@ entries on the same fixtures, with accumulator stress distinguishing FP16/BF16 s
 and next-head weight controls (`tf_ctl_glm_mma_kn`, `tf_ctl_glm_mma_nk`) that fail gate 3.
 
 GLM's packed two-stage prompt projections (`glm_mm{4,6,8}_128s2`), 4-bit BF16-subtraction decode (`glm_mm4_128s2f`,
-`TF_GLM_MM_FAST4=1`), and strided shared-slot writers (`glm_mm16_rows_ld`, `glm_mm{4,6,8}_128s2_ld`, `glm_mm4_128s2f_ld`,
-`TF_GLM_SHARED_SLOT=1`) register in `contract_glm_mm.zig` and `contract_glm_mm_slot.zig` as byte replacements of their
-three-stage / `tf_glm_put_slot` parents over served TP=1 and TP=2 shapes, tile edges, and nonfinite plants. Planted
-controls drop the last prompt row, swap each 4-bit B pair's halves (`tf_ctl_glm_mm4_128s2f_swap`), stride a slot short,
-or write into slot 7.
+`TF_GLM_MM_FAST4=1`), 32×32 warp-tiled 4-bit prompts (`glm_mm4_128w`, `glm_mm4_128wb`, `TF_GLM_MM_WIDE=1|block`), and
+strided shared-slot writers (`glm_mm16_rows_ld`, `glm_mm{4,6,8}_128s2_ld`, `glm_mm4_128s2f_ld`, `glm_mm4_128w_ld`,
+`glm_mm4_128wb_ld`, `TF_GLM_SHARED_SLOT=1`) register in `contract_glm_mm.zig` and `contract_glm_mm_slot.zig` as byte
+replacements of their three-stage / `tf_glm_put_slot` parents over served TP=1 and TP=2 shapes, tile edges, and
+nonfinite plants. Planted controls drop the last prompt row, swap each 4-bit B pair's halves
+(`tf_ctl_glm_mm4_128s2f_swap`, `tf_ctl_glm_mm4_128w_swap`, `tf_ctl_glm_mm4_128wb_swap`), stride a slot short, or write
+into slot 7; 5-SM compile receipts for `_128w`/`_128wb` and their controls are pending.
