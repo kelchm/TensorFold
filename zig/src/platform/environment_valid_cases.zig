@@ -343,4 +343,13 @@ pub const valid = [_]Case{
     .{ .name = "TF_DSV41_SESSION_STAGING_MIB", .raw = "128", .n = 128 },
     .{ .name = "TF_DSV41_SESSION_STAGING_MIB", .raw = "4294967295", .n = std.math.maxInt(u32) },
     .{ .name = "TF_INKLING2_EXL3_DIR", .raw = "packs/inkling2", .n = 0 },
+    .{ .name = "TF_LEARN_MIN_TOKENS", .raw = "0", .n = 0 },
+    .{ .name = "TF_LEARN_MIN_TOKENS", .raw = "8192", .n = 8192 },
+    .{ .name = "TF_LEARN_MIN_TOKENS", .raw = "4294967295", .n = std.math.maxInt(u32) },
+    .{ .name = "TF_LEARN_MIN_NEW_TOKENS", .raw = "0", .n = 0 },
+    .{ .name = "TF_LEARN_MIN_NEW_TOKENS", .raw = "8192", .n = 8192 },
+    .{ .name = "TF_LEARN_MIN_NEW_TOKENS", .raw = "4294967295", .n = std.math.maxInt(u32) },
+    .{ .name = "TF_LEARN_MIN_TURNS", .raw = "0", .n = 0 },
+    .{ .name = "TF_LEARN_MIN_TURNS", .raw = "4", .n = 4 },
+    .{ .name = "TF_LEARN_MIN_TURNS", .raw = "4294967295", .n = std.math.maxInt(u32) },
 };

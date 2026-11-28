@@ -9,6 +9,7 @@ pub const chain = @import("rows_chain.zig");
 pub const file = @import("rows_file.zig");
 pub const write = @import("rows_write.zig");
 pub const read = @import("rows_read.zig");
+pub const Cadence = @import("rows_cadence.zig").Cadence;
 const dirs = @import("lanes").learned_dirs;
 const Admission = @import("lanes").learned_disk.Admission;
 const Allocator = std.mem.Allocator;
@@ -78,6 +79,9 @@ pub const Options = struct {
     longest: u32 = 0, // the longest state the host keeps: the permit takes one whole, within the RAM store's budget
     slots: ?usize = null, // --checkpoint-slots: the RAM store's states at most, beside this one (null: the family's)
     mark_starts: bool = false, // match planned disk states by usable position while keying blocks on executed starts
+    min_tokens: ?u32 = null, // TF_LEARN_MIN_TOKENS override (null: read env, default 0)
+    min_new_tokens: ?u32 = null, // TF_LEARN_MIN_NEW_TOKENS override (null: read env, default 0)
+    min_turns: ?u32 = null, // TF_LEARN_MIN_TURNS override (null: read env, default 0)
 };
 
 /// The store under `o`, the RAM store's disk: `o.slots` bounds what it keeps in RAM.
@@ -128,13 +132,16 @@ pub const Rows = struct {
     next_job: u64 = 0,
     waiting: ?*pc.Entry = null, // the newest save refused room; while it is next, step waits for a reap
     failures: write.Failures = .{},
+    cadence: Cadence = .{},
     fetch: ?*@import("rows_prefetch.zig").Prefetch = null, // states read ahead for queued requests (a lane host's)
 
     /// The store under `o.root` for `o.identity` (made 0700 when missing); its files are read, unreferenced blocks go.
     pub fn open(gpa: Allocator, family: pc.Snapshots, o: Options) !*Rows {
+        const cadence = try Cadence.resolve(o.min_tokens, o.min_new_tokens, o.min_turns);
         const r = try init(gpa, family, o);
         errdefer r.deinit();
-        try makePath(gpa, r.dir);
+        r.cadence = cadence;
+        try file.makePath(gpa, r.dir);
         var dropped: @import("rows_dropped.zig").Dropped = .{};
         defer dropped.flush(); // said even when the open fails part way
         try r.scan(&dropped);
@@ -166,6 +173,7 @@ pub const Rows = struct {
         write.stop(r, write.nowNs());
         if (r.fetch) |f| f.destroy();
         if (r.job) |j| write.abort(r, j);
+        r.cadence.deinit(r.gpa);
         for (r.queue.items) |q| r.gpa.free(q.starts);
         for (r.states.items) |*s| freeState(r.gpa, s);
         r.states.deinit(r.gpa);
@@ -422,6 +430,7 @@ pub const Rows = struct {
     pub fn forgetAll(r: *Rows) u64 {
         write.fence(r);
         if (r.job) |j| write.abort(r, j);
+        r.cadence.clear(r.gpa);
         for (r.queue.items) |q| r.gpa.free(q.starts);
         r.queue.clearRetainingCapacity();
         const before = r.held();
@@ -511,10 +520,10 @@ pub const Rows = struct {
     pub fn stamp(r: *const Rows) void {
         var path_buf: [1100]u8 = undefined;
         const clock_path = std.fmt.bufPrintSentinel(&path_buf, "{s}/clock", .{r.root}, 0) catch return;
-        const now = readWord(clock_path) +| 1;
-        writeWord(clock_path, now);
+        const now = file.readWord(clock_path) +| 1;
+        file.writeWord(clock_path, now);
         var used: [1100]u8 = undefined;
-        writeWord(std.fmt.bufPrintSentinel(&used, "{s}/used", .{r.dir}, 0) catch return, now);
+        file.writeWord(std.fmt.bufPrintSentinel(&used, "{s}/used", .{r.dir}, 0) catch return, now);
     }
 };
 
@@ -559,40 +568,6 @@ pub fn unlinkName(dir: []const u8, n: anytype, ext: []const u8) void {
     var buf: [1200]u8 = undefined;
     const p = file.path(&buf, dir, &chain.hex(n), ext, false) catch return;
     _ = platform.c.unlink(p);
-}
-
-fn readWord(p: [:0]const u8) u64 {
-    const fd = platform.c.open(p, .{ .ACCMODE = .RDONLY }, @as(platform.c.mode_t, 0));
-    if (fd < 0) return 0;
-    defer _ = platform.c.close(fd);
-    var w: u64 = 0;
-    return if (platform.c.pread(fd, std.mem.asBytes(&w), 8, 0) == 8) w else 0;
-}
-
-fn writeWord(p: [:0]const u8, w: u64) void {
-    var buf: [1200]u8 = undefined;
-    const part = std.fmt.bufPrintSentinel(&buf, "{s}.part", .{p}, 0) catch return;
-    const fd = platform.c.open(part, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .NOFOLLOW = true }, @as(platform.c.mode_t, 0o600));
-    if (fd < 0) return;
-    defer _ = platform.c.close(fd);
-    if (platform.c.write(fd, std.mem.asBytes(&w), 8) != 8) {
-        _ = platform.c.unlink(part);
-        return;
-    }
-    _ = platform.c.rename(part, p);
-}
-
-/// `dir` and its parents, 0700.
-fn makePath(gpa: Allocator, dir: [:0]const u8) !void {
-    const tmp = try gpa.dupeSentinel(u8, dir, 0);
-    defer gpa.free(tmp);
-    for (tmp[1..], 1..) |ch, i| if (ch == '/') {
-        tmp[i] = 0;
-        _ = platform.c.mkdir(tmp.ptr, 0o700);
-        tmp[i] = '/';
-    };
-    const rc = platform.c.mkdir(tmp.ptr, 0o700);
-    if (rc != 0 and platform.c.errno(rc) != .EXIST) return error.RowsDir;
 }
 
 test {

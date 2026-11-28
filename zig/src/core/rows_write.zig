@@ -27,7 +27,7 @@ pub const Failures = struct {
 };
 
 pub fn queued(r: *Rows, e: *pc.Entry, starts: []const u32) void {
-    if (r.stopped or !store.images.diskEligible(e)) return;
+    if (r.stopped or !store.images.diskEligible(e) or r.cadence.belowFloor(e.at)) return;
     sync.queued(r, e, starts);
     if (r.img.transient) |mutable| if (mutable(r.family.ptr, e.saved)) preserve(r, e, true);
 }
@@ -64,6 +64,7 @@ fn blocked(r: *const Rows) bool {
 /// A spill copies the entry before RAM releases it, without waiting for filesystem work or a byte permit.
 pub fn evicted(r: *Rows, e: *pc.Entry) void {
     if (r.spill == .off) return;
+    r.cadence.promote(r, e);
     preserve(r, e, false);
 }
 
@@ -143,6 +144,7 @@ pub fn stop(r: *Rows, deadline: i128) void {
 
 /// A spill-enabled close also drains RAM, newest first; completed saves keep their cap space over older entries.
 pub fn drain(r: *Rows, deadline: i128) usize {
+    if (!r.stopped) r.cadence.flushToQueue(r);
     const previous = r.flush_clock;
     defer r.flush_clock = previous;
     if (r.spill != .off) {

@@ -49,4 +49,7 @@ pub const rules = [_]Rule{
     .{ .name = "TF_GLM_ABSORB_MMA", .scope = .glm, .kind = .flag, .forms = "0 or 1" },
     .{ .name = "TF_GLM_EXL3_BF16_SLOTS", .scope = .glm, .kind = .flag, .forms = "0 or 1" },
     .{ .name = "TF_GLM_REQUEST_STARTS", .scope = .glm, .kind = .word, .words = &.{ "0", "1", "marks" }, .forms = "0, 1, or marks (unset or blank: off)" },
+    .{ .name = "TF_LEARN_MIN_TOKENS", .scope = .common, .kind = .u32, .first_digit = true, .forms = "a whole token count from 0 to 4294967295 (0 or unset: persist every keep)" },
+    .{ .name = "TF_LEARN_MIN_NEW_TOKENS", .scope = .common, .kind = .u32, .first_digit = true, .forms = "a whole token delta from 0 to 4294967295 (0 or unset: persist every keep)" },
+    .{ .name = "TF_LEARN_MIN_TURNS", .scope = .common, .kind = .u32, .first_digit = true, .forms = "a whole turn count from 0 to 4294967295 (0 or unset: persist every keep)" },
 };

@@ -145,6 +145,14 @@ pub const Worker = struct {
         return false;
     }
 
+    /// Snapshot pointers to in-flight jobs that can still publish (engine thread alone frees jobs in `take`).
+    pub fn active(w: *Worker, out: *[max_jobs]?*const Job) void {
+        w.lock();
+        defer w.mutex.unlock();
+        const generation = w.generation.load(.acquire);
+        for (w.slots, out) |s, *dst| dst.* = if (s) |j| (if (j.generation == generation and !lost(j)) j else null) else null;
+    }
+
     pub fn wanted(w: *Worker, stem: chain.Stem) bool {
         w.lock();
         defer w.mutex.unlock();

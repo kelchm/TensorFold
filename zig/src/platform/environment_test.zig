@@ -93,7 +93,11 @@ test "environment: range, enum, whitespace and native prompt geometry refusals a
         .{ "GLM_POOL_TOKENS", "4294967232" },          .{ "GLM_POOL_TOKENS", "2k" },
         .{ "GLM_POOL_TOKENS", "+2000000" },            .{ "GLM_POOL_TOKENS", "-1" },
         .{ "GLM_POOL_TOKENS", "1e6" },                 .{ "GLM_POOL_TOKENS", "lots" },
-        .{ "TF_MTP_BITS", "8" },
+        .{ "TF_MTP_BITS", "8" },                       .{ "TF_LEARN_MIN_TOKENS", "+8192" },
+        .{ "TF_LEARN_MIN_TOKENS", " 8192" },           .{ "TF_LEARN_MIN_TOKENS", "4294967296" },
+        .{ "TF_LEARN_MIN_NEW_TOKENS", "+8192" },       .{ "TF_LEARN_MIN_NEW_TOKENS", " 8192" },
+        .{ "TF_LEARN_MIN_NEW_TOKENS", "4294967296" },  .{ "TF_LEARN_MIN_TURNS", "+4" },
+        .{ "TF_LEARN_MIN_TURNS", "4 " },               .{ "TF_LEARN_MIN_TURNS", "4294967296" },
     }) |c| try t.expectError(error.InvalidEnvironment, e.parse(c[0], c[1]));
     try t.expectEqual(@as(?u64, null), try e.parse("TF_CUDA_DEVICE", "   "));
     try t.expectEqual(@as(?u64, 0), try e.parse("TF_Q27_COPY_ROWS", "+0"));

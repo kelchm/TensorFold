@@ -43,7 +43,10 @@ pub const Job = struct {
 
 /// A newly kept entry joins the queue (the RAM store calls this on every new keep), with its persisted chunk starts.
 pub fn queued(r: *Rows, e: *pc.Entry, starts: []const u32) void {
+    if (r.cadence.belowFloor(e.at)) return;
     const own = rows_store.startsFor(r, r.gpa, e.saved, starts, e.at) catch |err| return refusedQueue(r, e.at, err);
+    const mutable = if (r.img.transient) |f| f(r.family.ptr, e.saved) else false;
+    if (!mutable and !r.cadence.admit(r, e, own, starts)) return;
     r.queue.append(r.gpa, .{ .entry = e, .starts = own }) catch |err| {
         r.gpa.free(own);
         refusedQueue(r, e.at, err);
@@ -57,6 +60,7 @@ fn refusedQueue(r: *Rows, at: u32, err: anyerror) void {
 
 /// An entry leaving the RAM store leaves the queue, and its write is given up if under way.
 pub fn dropped(r: *Rows, e: *pc.Entry) void {
+    r.cadence.dropped(r.gpa, e);
     for (r.queue.items, 0..) |q, i| if (q.entry == e) {
         r.gpa.free(q.starts);
         _ = r.queue.orderedRemove(i);
@@ -104,6 +108,7 @@ pub fn step(r: *Rows) bool {
 
 /// Write until nothing waits or `deadline_ns` (monotonic) passes; the states left unwritten.
 pub fn drain(r: *Rows, deadline_ns: i128) usize {
+    r.cadence.flushToQueue(r);
     while (pending(r) and nowNs() < deadline_ns) _ = step(r);
     const left = r.queue.items.len + @intFromBool(r.job != null);
     if (left > 0) pc.note("imprint: the stop's deadline passed with {d} kept states unwritten", .{left});

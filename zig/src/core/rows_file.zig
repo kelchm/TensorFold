@@ -437,3 +437,37 @@ test "a file shortened after open stops its payload or metadata read with RowsRe
         try std.testing.expectError(error.RowsRead, meta(&o, a));
     }
 }
+
+pub fn readWord(p: [:0]const u8) u64 {
+    const fd = platform.c.open(p, .{ .ACCMODE = .RDONLY }, @as(platform.c.mode_t, 0));
+    if (fd < 0) return 0;
+    defer _ = platform.c.close(fd);
+    var w: u64 = 0;
+    return if (platform.c.pread(fd, std.mem.asBytes(&w), 8, 0) == 8) w else 0;
+}
+
+pub fn writeWord(p: [:0]const u8, w: u64) void {
+    var buf: [1200]u8 = undefined;
+    const part = std.fmt.bufPrintSentinel(&buf, "{s}.part", .{p}, 0) catch return;
+    const fd = platform.c.open(part, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .NOFOLLOW = true }, @as(platform.c.mode_t, 0o600));
+    if (fd < 0) return;
+    defer _ = platform.c.close(fd);
+    if (platform.c.write(fd, std.mem.asBytes(&w), 8) != 8) {
+        _ = platform.c.unlink(part);
+        return;
+    }
+    _ = platform.c.rename(part, p);
+}
+
+/// `dir` and its parents, 0700.
+pub fn makePath(gpa: std.mem.Allocator, dir: [:0]const u8) !void {
+    const tmp = try gpa.dupeSentinel(u8, dir, 0);
+    defer gpa.free(tmp);
+    for (tmp[1..], 1..) |ch, i| if (ch == '/') {
+        tmp[i] = 0;
+        _ = platform.c.mkdir(tmp.ptr, 0o700);
+        tmp[i] = '/';
+    };
+    const rc = platform.c.mkdir(tmp.ptr, 0o700);
+    if (rc != 0 and platform.c.errno(rc) != .EXIST) return error.RowsDir;
+}
