@@ -43,6 +43,7 @@ pub const Weights = struct {
     norm: glue.Norm = .{ .bf16 = 0 },
     head: projection.Proj = .{ .bf16 = 0 }, // [share.vocab][dims]: bf16, or MXFP8 for the lane
     mtp: ?Mtp = null,
+    draft: ?q4.Q4 = null, // 4-bit draft head from lm_head (shared by MTP and DFlash2, even when the checkpoint has no MTP layer)
     buffers: std.ArrayList(cuda.DeviceBuffer) = .empty,
     named: std.ArrayList(Named) = .empty,
 
@@ -552,7 +553,12 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: c
     w.norm = try L.norm("norm.weight", .{}, "norm");
     const vocab: formats.Part = .{ .rel = "lm_head", .rows = .{ share.vocab.lo, share.vocab.hi } };
     w.head = try formats.cut(&L, &head_ck, &.{"lm_head"}, &.{vocab}, &.{ .bf16, .mxfp8 }, "head", .{});
-    if (with_mtp and c.mtp > 0) w.mtp = try @import("cuda_mtp_load.zig").load(&L, &head_ck);
+    if (with_mtp and c.mtp > 0) {
+        w.mtp = try @import("cuda_mtp_load.zig").load(&L, &head_ck);
+        w.draft = w.mtp.?.draft;
+    } else if (with_mtp) {
+        w.draft = try @import("cuda_mtp_load.zig").draft(&L, &head_ck);
+    }
     return w;
 }
 
