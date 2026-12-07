@@ -196,6 +196,15 @@ pub const Forward = struct {
         try glue.hcPostPre(f.set(), f.stream, b.x, b.gathered, b.post, b.comb, hc.fn_w, hc.base, hc.scale, norm, b.normed, b.xs, b.post, b.comb, b.hcpart, c.eps, c.hc_eps, c.sinkhorn, rows, c.hidden, c.hc);
     }
 
+    fn postPreCombine(f: *const Forward, r: Rank, m: moe.Layer, hc: weights.Hc, norm: glue.Norm, rows: usize) !void {
+        const stamp = prof_mod.span(f.prof, f.stream, .glue);
+        defer stamp.end();
+        const c = &r.w.config;
+        const b = r.b;
+        const y_f32 = !(b.prefill and m.exl3 == null);
+        try glue.hcPostPreCombine(f.set(), f.stream, b.x, b.moe.ey, y_f32, b.moe.sy, b.moe.wts, m.top_k + 1, b.post, b.comb, hc.fn_w, hc.base, hc.scale, norm, b.normed, b.xs, b.post, b.comb, b.hcpart, c.eps, c.hc_eps, c.sinkhorn, rows, c.hidden, c.hc);
+    }
+
     fn post(f: *const Forward, r: Rank, rows: usize) !void {
         const stamp = prof_mod.span(f.prof, f.stream, .glue);
         defer stamp.end();
@@ -454,6 +463,7 @@ pub const Forward = struct {
             try f.resolve(R);
             if (f.prof) |p| p.mark(f.stream, .gather_a);
             prof_mod.context(f.prof, j, null, .ffn);
+            const fuse_moe_hc = fuse_hc and j + 1 < layers.len and layers[j].ffn == .moe;
             for (f.ranks) |r| {
                 const l = r.w.layers[j];
                 if (fuse_hc) {
@@ -462,12 +472,22 @@ pub const Forward = struct {
                     try f.post(r, R);
                     try f.pre(r, l.ffn_hc, l.post_norm, R);
                 }
-                try f.ffn(r, l, R, slot(r, R));
+                if (fuse_moe_hc) {
+                    const stamp = prof_mod.span(f.prof, f.stream, .ffn);
+                    defer stamp.end();
+                    const m = l.ffn.moe;
+                    try moe.body(f.moeKernels(), f.stream, m, r.b.moe, r.b.normed, c.hidden, R, r.b.prefill);
+                    try moe.fillShared(f.moeKernels(), f.stream, m, r.b.moe, r.b.normed, c.hidden, 0, R);
+                } else {
+                    try f.ffn(r, l, R, slot(r, R));
+                }
             }
             if (f.prof) |p| p.mark(f.stream, if (layers[j].ffn == .dense) .dense else .shared); // MoE: its fill
             if (pf) |p| try p.fork(f.stream, j, .n);
             try f.resolve(R);
-            if (fuse_hc and j + 1 < layers.len) {
+            if (fuse_moe_hc) {
+                try f.postPreCombine(f.ranks[0], layers[j].ffn.moe, layers[j + 1].attn_hc, layers[j + 1].in_norm, R);
+            } else if (fuse_hc and j + 1 < layers.len) {
                 try f.postPre(f.ranks[0], layers[j + 1].attn_hc, layers[j + 1].in_norm, R);
             } else {
                 for (f.ranks) |r| try f.post(r, R);

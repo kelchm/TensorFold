@@ -33,6 +33,7 @@ pub const Kernels = struct {
     rank_sum: cuda.Function,
     hc_post: cuda.Function,
     hc_post_partial: cuda.Function,
+    hc_post_partial_combine: cuda.Function,
     combine: cuda.Function,
     combine_shared: cuda.Function,
     slice_sum: cuda.Function,
@@ -264,7 +265,22 @@ pub fn hcPostPre(set: Set, stream: cuda.Stream, x: u64, g: u64, prev_post: u64, 
     if (d != 4096 or s != 4) return error.HcShape;
     var a: cuda.Args = .{};
     inline for (.{ x, x, g, prev_post, prev_comb, fn_w, part, i64of(d), i64of(rows) }) |v| a.add(v);
-    try cuda_pdl.launch(set.glue.hc_post_partial, .{ .grid = .{ .x = cdiv(rows, 4), .y = 4 }, .block = .{ .x = 128 } }, stream, &a);
+    try cuda_pdl.launch(set.glue.hc_post_partial, .{ .grid = .{ .x = 4, .y = cdiv(rows, 4) }, .block = .{ .x = 128 } }, stream, &a);
+    const f, const w = switch (norm) {
+        .bf16 => |p| .{ set.glue.hc_finish, p },
+        .f32 => |p| .{ set.glue.hc_finish_f32w, p },
+    };
+    var b: cuda.Args = .{};
+    inline for (.{ x, part, base, scale, w, out, xs, post, comb, eps, hc_eps, @as(c_int, hc_blocks), cint(iters) }) |v| b.add(v);
+    try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, stream, &b);
+}
+
+/// Fused combineShared + hc_post + hc_pre for TP=1 MoE prefill: computes branch in registers from ey + sy + wts.
+pub fn hcPostPreCombine(set: Set, stream: cuda.Stream, x: u64, ey: u64, y_f32: bool, sy: u64, wts: u64, slots: usize, prev_post: u64, prev_comb: u64, fn_w: u64, base: u64, scale: u64, norm: Norm, out: u64, xs: u64, post: u64, comb: u64, part: u64, eps: f32, hc_eps: f32, iters: usize, rows: usize, d: usize, s: usize) !void {
+    if (d != 4096 or s != 4) return error.HcShape;
+    var a: cuda.Args = .{};
+    inline for (.{ x, x, ey, @as(c_int, @intFromBool(y_f32)), sy, wts, cint(slots), prev_post, prev_comb, fn_w, part, i64of(d), i64of(rows) }) |v| a.add(v);
+    try cuda_pdl.launch(set.glue.hc_post_partial_combine, .{ .grid = .{ .x = 4, .y = cdiv(rows, 4) }, .block = .{ .x = 128 } }, stream, &a);
     const f, const w = switch (norm) {
         .bf16 => |p| .{ set.glue.hc_finish, p },
         .f32 => |p| .{ set.glue.hc_finish_f32w, p },
