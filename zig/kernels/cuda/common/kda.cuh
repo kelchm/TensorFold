@@ -256,6 +256,95 @@ __device__ __forceinline__ void prep_kernel_body(
     }
 }
 
+// Prefill tiled prep (BT=64 rows/block, 128 threads = 1 channel/thread): loads cw/dt_bias once per 64 rows,
+// keeps 4-tap conv sliding window in registers (4x fewer P reads), coalesced float4 q/k stores. Bit-identical!
+template <int BT = 64>
+__device__ __forceinline__ void prep_tile_kernel_body(
+        int H, int rows, const __nv_bfloat16* __restrict__ P, int p_stride, int b_off,
+        const __nv_bfloat16* __restrict__ A, int a_stride, const __nv_bfloat16* __restrict__ cs,
+        const float* __restrict__ cw, const float* __restrict__ a_log, const float* __restrict__ dt_bias,
+        float lower, float* __restrict__ q_out, float* __restrict__ k_save, __nv_bfloat16* __restrict__ v_save,
+        float* __restrict__ g_save, float* __restrict__ b_save) {
+    const int C = 3 * H * DK;
+    const int r0 = blockIdx.x * BT;
+    const int r1 = r0 + BT < rows ? r0 + BT : rows;
+    const int h = blockIdx.y;
+    const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+    __shared__ __align__(16) float qs[DK], ks[DK];
+    const int cq = h * DK + t;
+    const int ck = H * DK + cq;
+    const int cv = 2 * H * DK + cq;
+    const float4 wq4 = *reinterpret_cast<const float4*>(cw + (size_t)cq * TAPS);
+    const float4 wk4 = *reinterpret_cast<const float4*>(cw + (size_t)ck * TAPS);
+    const float4 wv4 = *reinterpret_cast<const float4*>(cw + (size_t)cv * TAPS);
+    const float decay_rate = expf(a_log[h]);
+    const float dtb = dt_bias[h * DK + t];
+    float pq[3], pk[3], pv[3];
+#pragma unroll
+    for (int tap = 0; tap < 3; ++tap) {
+        const int at = r0 + tap;
+        if (at < 3) {
+            pq[tap] = __bfloat162float(cs[(size_t)at * C + cq]);
+            pk[tap] = __bfloat162float(cs[(size_t)at * C + ck]);
+            pv[tap] = __bfloat162float(cs[(size_t)at * C + cv]);
+        } else {
+            const size_t pr = (size_t)(at - 3) * p_stride;
+            pq[tap] = __bfloat162float(P[pr + cq]);
+            pk[tap] = __bfloat162float(P[pr + ck]);
+            pv[tap] = __bfloat162float(P[pr + cv]);
+        }
+    }
+    for (int r = r0; r < r1; ++r) {
+        const size_t pr = (size_t)r * p_stride;
+        const size_t base = ((size_t)r * H + h) * DK;
+        const float nq = __bfloat162float(P[pr + cq]);
+        const float nk = __bfloat162float(P[pr + ck]);
+        const float nv = __bfloat162float(P[pr + cv]);
+        float acc_q = 0.0f;
+        acc_q = acc_q + wq4.x * pq[0];
+        acc_q = acc_q + wq4.y * pq[1];
+        acc_q = acc_q + wq4.z * pq[2];
+        acc_q = acc_q + wq4.w * nq;
+        float acc_k = 0.0f;
+        acc_k = acc_k + wk4.x * pk[0];
+        acc_k = acc_k + wk4.y * pk[1];
+        acc_k = acc_k + wk4.z * pk[2];
+        acc_k = acc_k + wk4.w * nk;
+        float acc_v = 0.0f;
+        acc_v = acc_v + wv4.x * pv[0];
+        acc_v = acc_v + wv4.y * pv[1];
+        acc_v = acc_v + wv4.z * pv[2];
+        acc_v = acc_v + wv4.w * nv;
+        pq[0] = pq[1]; pq[1] = pq[2]; pq[2] = nq;
+        pk[0] = pk[1]; pk[1] = pk[2]; pk[2] = nk;
+        pv[0] = pv[1]; pv[1] = pv[2]; pv[2] = nv;
+        qs[t] = bf(acc_q / (1.0f + expf(-acc_q)));
+        ks[t] = bf(acc_k / (1.0f + expf(-acc_k)));
+        v_save[base + t] = __float2bfloat16_rn(bf(acc_v / (1.0f + expf(-acc_v))));
+        const float a = __bfloat162float(A[(size_t)r * a_stride + h * DK + t]) + dtb;
+        g_save[base + t] = expf(lower * sigmoidf_(decay_rate * a));
+        if (t == 0) b_save[r * H + h] = bf(sigmoidf_(__bfloat162float(P[pr + b_off + h])));
+        __syncthreads();
+        if (warp < 2) {
+            const float* x = warp == 0 ? qs : ks;
+            const float4 v4 = *reinterpret_cast<const float4*>(x + lane * 4);
+            float ss = ((v4.x * v4.x + v4.y * v4.y) + v4.z * v4.z) + v4.w * v4.w;
+            ss = warp_sum(ss);
+            const float inv = 1.0f / sqrtf(ss + 1e-6f);
+            float4 out4;
+            if (warp == 0) {
+                const float sc = 1.0f / sqrtf((float)DK);
+                out4 = make_float4((v4.x * inv) * sc, (v4.y * inv) * sc, (v4.z * inv) * sc, (v4.w * inv) * sc);
+                *reinterpret_cast<float4*>(q_out + base + lane * 4) = out4;
+            } else {
+                out4 = make_float4(v4.x * inv, v4.y * inv, v4.z * inv, v4.w * inv);
+                *reinterpret_cast<float4*>(k_save + base + lane * 4) = out4;
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // warp_sum of x[0..3] at once: lane l gets x[l >> 3]'s sum, warp_sum's lane pairs and bits, 6 shuffles not 20.
 __device__ __forceinline__ float warp_sum4(const float (&x)[4], int lane) {
     const bool hi = lane & 16, mid = lane & 8;

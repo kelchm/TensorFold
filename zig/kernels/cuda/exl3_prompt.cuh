@@ -242,8 +242,11 @@ __device__ __forceinline__ void tgateup(const half* __restrict__ Xg, const half*
             }
             fwht128(v, lane);
             half* o = xd + (size_t)p * N + n;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) o[j] = __float2half_rn(v[j] * HAD_SCALE);
+            uint2 packed;
+            __half2* h2 = reinterpret_cast<__half2*>(&packed);
+            h2[0] = __floats2half2_rn(v[0] * HAD_SCALE, v[1] * HAD_SCALE);
+            h2[1] = __floats2half2_rn(v[2] * HAD_SCALE, v[3] * HAD_SCALE);
+            *reinterpret_cast<uint2*>(o) = packed;
         }
     }
 }

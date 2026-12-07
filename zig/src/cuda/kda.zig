@@ -22,6 +22,7 @@ pub const Kernels = struct {
     replay: cuda.Function,
     replay_layers: cuda.Function,
     prep: cuda.Function,
+    prep_tile: ?cuda.Function = null,
     step: cuda.Function,
     step_wide: ?cuda.Function = null,
     step_lazy: ?cuda.Function = null,
@@ -33,6 +34,7 @@ pub const Kernels = struct {
         var k: Kernels = undefined;
         inline for (.{ "chain", "replay", "replay_layers", "prep", "step", "out" }) |name| @field(k, name) = try m.function("tf_glm_kda_" ++ name);
         k.step_wide = loadOptional(m, "tf_glm_kda_step_wide");
+        k.prep_tile = loadOptional(m, "tf_glm_kda_prep_tile");
         k.step_lazy = loadOptional(m, "tf_glm_kda_step_lazy");
         k.out_save = loadOptional(m, "tf_glm_kda_out_save");
         k.pdl = false;
@@ -146,18 +148,33 @@ pub fn chain(ks: *const Kernels, stream: cuda.Stream, c: Chain, rows: usize, s: 
     const h: c_int = @intCast(c.heads);
     if (wide) |w| {
         const pdl = ks.pdl and rows < wide_rows; // a prompt chunk's chain launches plain: dependent, its first token comes later
-        var a: cuda.Args = .{};
-        a.add(h);
-        a.add(c.p);
-        a.add(@as(c_int, @intCast(c.p_stride)));
-        a.add(@as(c_int, @intCast(c.b_off)));
-        a.add(c.a);
-        a.add(@as(c_int, @intCast(c.a_stride)));
-        for ([_]u64{ c.conv_state, c.conv_w, c.a_log, c.dt_bias }) |v| a.add(v);
-        a.add(c.lower);
-        for ([_]u64{ w.q, s.k, s.v, s.g, s.b }) |v| a.add(v);
         const grid: cuda.launch.Dim3 = .{ .x = @intCast(rows), .y = @intCast(c.heads) };
-        try cuda.launch.launch(ks.prep, .{ .grid = grid, .block = .{ .x = 512 }, .pdl = pdl }, stream, &a);
+        if (rows >= wide_rows and ks.prep_tile != null) {
+            var a: cuda.Args = .{};
+            a.add(h);
+            a.add(@as(c_int, @intCast(rows)));
+            a.add(c.p);
+            a.add(@as(c_int, @intCast(c.p_stride)));
+            a.add(@as(c_int, @intCast(c.b_off)));
+            a.add(c.a);
+            a.add(@as(c_int, @intCast(c.a_stride)));
+            for ([_]u64{ c.conv_state, c.conv_w, c.a_log, c.dt_bias }) |v| a.add(v);
+            a.add(c.lower);
+            for ([_]u64{ w.q, s.k, s.v, s.g, s.b }) |v| a.add(v);
+            try cuda.launch.launch(ks.prep_tile.?, .{ .grid = .{ .x = @intCast((rows + 63) / 64), .y = @intCast(c.heads) }, .block = .{ .x = 128 }, .pdl = pdl }, stream, &a);
+        } else {
+            var a: cuda.Args = .{};
+            a.add(h);
+            a.add(c.p);
+            a.add(@as(c_int, @intCast(c.p_stride)));
+            a.add(@as(c_int, @intCast(c.b_off)));
+            a.add(c.a);
+            a.add(@as(c_int, @intCast(c.a_stride)));
+            for ([_]u64{ c.conv_state, c.conv_w, c.a_log, c.dt_bias }) |v| a.add(v);
+            a.add(c.lower);
+            for ([_]u64{ w.q, s.k, s.v, s.g, s.b }) |v| a.add(v);
+            try cuda.launch.launch(ks.prep, .{ .grid = grid, .block = .{ .x = 512 }, .pdl = pdl }, stream, &a);
+        }
         var b: cuda.Args = .{};
         b.add(h);
         for ([_]u64{ c.state_in, w.q, s.k, s.v, s.g, s.b }) |v| b.add(v);

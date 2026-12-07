@@ -43,6 +43,17 @@ extern "C" __global__ void __launch_bounds__(512) tf_glm_kda_prep(
         H, P, p_stride, b_off, A, a_stride, cs, cw, a_log, dt_bias, lower, q_out, k_save, v_save, g_save, b_save);
 }
 
+extern "C" __global__ void __launch_bounds__(128) tf_glm_kda_prep_tile(
+        int H, int rows, const __nv_bfloat16* __restrict__ P, int p_stride, int b_off, const __nv_bfloat16* __restrict__ A,
+        int a_stride, const __nv_bfloat16* __restrict__ cs, const float* __restrict__ cw,
+        const float* __restrict__ a_log, const float* __restrict__ dt_bias, float lower, float* __restrict__ q_out,
+        float* __restrict__ k_save, __nv_bfloat16* __restrict__ v_save, float* __restrict__ g_save,
+        float* __restrict__ b_save) {
+    glm_pdl::enter();
+    prep_tile_kernel_body<64>(
+        H, rows, P, p_stride, b_off, A, a_stride, cs, cw, a_log, dt_bias, lower, q_out, k_save, v_save, g_save, b_save);
+}
+
 extern "C" __global__ void __launch_bounds__(256) tf_glm_kda_step(
         int H, const float* __restrict__ state_in, const float* __restrict__ q_in, const float* __restrict__ k_save,
         const __nv_bfloat16* __restrict__ v_save, const float* __restrict__ g_save, const float* __restrict__ b_save,
