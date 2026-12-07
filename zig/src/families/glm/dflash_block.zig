@@ -198,6 +198,8 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool, nch: usize) !void {
         break :blk dr.a;
     };
     try glue.rmsnorm(set(e), e.stream, src_x, D, dr.norm, dr.hn, D, dr.xs, df.EPS, m_out, D);
+    // Run hproj before the 341 MB draft head matmul while dr.hn is still hot in GB10's L2.
+    if (rank0) try linB(dr, e, dr.hn, dr.hproj, dr.g, m_out, true);
     const head = e.w.draft.?;
     var r0: usize = 0;
     while (r0 < m_out) : (r0 += 128) {
@@ -222,5 +224,4 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool, nch: usize) !void {
         try go(dr.k.top16_merge, .{ .x = @intCast(m_out) }, 256, e, &b);
     }
     try gather(e, dr.gtk, nw * 4);
-    if (rank0) try linB(dr, e, dr.hn, dr.hproj, dr.g, m_out, true);
 }

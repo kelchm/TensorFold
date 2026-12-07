@@ -9,7 +9,7 @@
 namespace glm_index {
 
 constexpr int T = 256, WARPS = T / 32, PER = 8, CHUNK = T * PER;  // threads, warps, scores a thread a step, a step
-constexpr int CAP_MAX = 4096, NS = 512;                           // candidates in shared memory, sample runs of 8
+constexpr int CAP_MAX = 4096, NS = 128;                           // candidates in shared memory, sample runs of 8
 
 struct Smem {
   uint32_t key[CAP_MAX];  // candidates' order keys, in pool order
@@ -104,6 +104,15 @@ __device__ __forceinline__ void hist_clear(Smem& sm) {
   __syncthreads();
 }
 
+// Warp-aggregated histogram increment (collapses same-bin lanes before atomicAdd, bit-identical).
+__device__ __forceinline__ void hist_add(int* hist, int bin, bool active) {
+  const unsigned mask = __ballot_sync(0xffffffffu, active);
+  if (!active) return;
+  const unsigned same = __match_any_sync(mask, bin);
+  const int leader = __ffs(same) - 1;
+  if ((threadIdx.x & 31) == leader) atomicAdd(&hist[bin], __popc(same));
+}
+
 // sparse._select_rows over src's n elements: the K best's pools ascending into out, ties to the lower pool.
 template <class Src>
 __device__ void select(Smem& sm, const Src& src, int K, int64_t* __restrict__ out, int& phase) {
@@ -112,9 +121,12 @@ __device__ void select(Smem& sm, const Src& src, int K, int64_t* __restrict__ ou
   for (int p = 0; p < 4; ++p) {
     hist_clear(sm);
     const int sh = 24 - 8 * p;
-    for (int i = threadIdx.x; i < src.n; i += T) {
-      const uint32_t u = src.key(i);
-      if ((u & fixed) == prefix) atomicAdd(&sm.hist[(u >> sh) & 0xFFu], 1);
+    for (int i0 = 0; i0 < src.n; i0 += T) {
+      const int i = i0 + threadIdx.x;
+      const bool in_bounds = i < src.n;
+      const uint32_t u = in_bounds ? src.key(i) : 0u;
+      const bool hit = in_bounds && ((u & fixed) == prefix);
+      hist_add(sm.hist, (int)((u >> sh) & 0xFFu), hit);
     }
     __syncthreads();
     radix_step(sm, need, prefix, fixed, p, phase);
@@ -158,10 +170,13 @@ __device__ uint32_t sample_floor(Smem& sm, const float* row, int NP, int TARGET,
   for (int p = 0; p < 2; ++p) {
     hist_clear(sm);
     const int sh = 24 - 8 * p;
-    for (int s = threadIdx.x; s < NS * 8; s += T) {
-      const int64_t j = (int64_t)(s / 8) * NP / NS / 8 * 8 + s % 8;
-      const uint32_t u = order_key(j < NP ? row[j] : 0.0f);
-      if ((u & fixed) == prefix) atomicAdd(&sm.hist[(u >> sh) & 0xFFu], 1);
+    for (int s0 = 0; s0 < NS * 8; s0 += T) {
+      const int s = s0 + threadIdx.x;
+      const bool in_bounds = s < NS * 8;
+      const int64_t j = in_bounds ? ((int64_t)(s / 8) * NP / NS / 8 * 8 + s % 8) : 0;
+      const uint32_t u = in_bounds ? order_key(j < NP ? row[j] : 0.0f) : 0u;
+      const bool hit = in_bounds && ((u & fixed) == prefix);
+      hist_add(sm.hist, (int)((u >> sh) & 0xFFu), hit);
     }
     __syncthreads();
     radix_step(sm, need, prefix, fixed, p, phase);
@@ -184,8 +199,23 @@ extern "C" __global__ void __launch_bounds__(glm_index::T)
   int64_t* out = OUT + r * K;
   const int NP = (int)min(np, max(vis, (int64_t)K));
   int phase = 0;
-  if (NP <= CAP) {
-    select(sm, Row{row, NP}, K, out, phase);
+  if (NP <= CAP_MAX) {
+    // Load entire row once into SMEM and run radix select purely in SMEM (1x global read, bit-identical).
+    const Row src{row, NP};
+    for (int c0 = 0; c0 < NP; c0 += CHUNK) {
+      const int i0 = c0 + (int)threadIdx.x * PER;
+      uint32_t u[PER];
+      src.keys(i0, u);
+#pragma unroll
+      for (int j = 0; j < PER; ++j) {
+        if (i0 + j < NP) {
+          sm.key[i0 + j] = u[j];
+          sm.idx[i0 + j] = i0 + j;
+        }
+      }
+    }
+    __syncthreads();
+    select(sm, Cand{&sm, NP}, K, out, phase);
     if (PATH != nullptr && threadIdx.x == 0) PATH[r] = 0;
     return;
   }

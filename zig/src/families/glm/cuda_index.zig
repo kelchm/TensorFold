@@ -38,9 +38,19 @@ pub const Mode = enum {
     }
 };
 
+/// glm_index_scores' dynamic loop and grid: targets ~96 CTAs (2 CTAs/SM on 48-SM GB10) for small-row decode while keeping score_tiles=16 at prefill.
+pub fn scoresPlan(rows: usize, nb: usize) struct { gx: u32, gy: u32, loop: usize } {
+    const gx = cdiv(rows, score_rows);
+    const target_y = cdiv(96, gx);
+    const loop = std.math.clamp(cdiv(nb, target_y), 1, score_tiles);
+    const gy = @max(1, cdiv(nb, loop));
+    return .{ .gx = @intCast(gx), .gy = @intCast(gy), .loop = loop };
+}
+
 /// glm_index_scores' grid: rows in CTAs of 8, the `nb` pool blocks in runs of score_tiles.
 pub fn scoresGrid(rows: usize, nb: usize) [2]u32 {
-    return .{ @intCast(cdiv(rows, score_rows)), @intCast(@max(1, cdiv(nb, score_tiles))) };
+    const p = scoresPlan(rows, nb);
+    return .{ p.gx, p.gy };
 }
 
 /// The candidates a row of the pools kernel keeps and the floor's target (speed only; the pools are the same).
@@ -71,7 +81,13 @@ pub const Kernels = struct {
         k.module.unload();
     }
 
-    /// Whether `rows` rows over `np` pools with this key cache layout go through the kernels.
+    /// Whether `rows` rows over `np` pools with this key cache layout go through tiled `tf_glm_index_scores` (R >= 2).
+    pub fn takesScores(k: *const Kernels, rows: usize, np: usize, pk: u64, ps: u64) bool {
+        _ = k;
+        return rows >= 2 and np >= topk and pk % 16 == 0 and ps % 16 == 0;
+    }
+
+    /// Whether `rows` rows over `np` pools with this key cache layout go through the pools kernel (R >= 64).
     pub fn takes(k: *const Kernels, rows: usize, np: usize, pk: u64, ps: u64) bool {
         _ = k;
         return rows >= rows_from and np >= topk and pk % 16 == 0 and ps % 16 == 0;
@@ -79,10 +95,10 @@ pub const Kernels = struct {
 
     /// tf_glm_scores' launch for `rows` rows at `at` into out [rows][np]; the first `nb` 64-pool blocks are written.
     pub fn scores(k: *const Kernels, s: cuda.Stream, qi: u64, wts: u64, w_stride: usize, pk: u64, out: u64, at: u64, rows: usize, np: usize, nb: usize, scale: f32, wscale: f32, heads: usize, pt: u64, ps: u64) !void {
-        const g = scoresGrid(rows, nb);
+        const plan = scoresPlan(rows, nb);
         var a: cuda.Args = .{};
-        inline for (.{ qi, wts, @as(i64, @intCast(w_stride)), pk, out, at, @as(i64, @intCast(rows)), @as(i64, @intCast(np)), @as(i64, @intCast(nb)), scale, wscale, @as(i64, @intCast(heads)), @as(c_int, score_tiles), pt, @as(i64, @intCast(ps)) }) |v| a.add(v);
-        try cuda_pdl.launch(k.scores_fn, .{ .grid = .{ .x = g[0], .y = g[1] }, .block = .{ .x = threads } }, s, &a);
+        inline for (.{ qi, wts, @as(i64, @intCast(w_stride)), pk, out, at, @as(i64, @intCast(rows)), @as(i64, @intCast(np)), @as(i64, @intCast(nb)), scale, wscale, @as(i64, @intCast(heads)), @as(c_int, @intCast(plan.loop)), pt, @as(i64, @intCast(ps)) }) |v| a.add(v);
+        try cuda_pdl.launch(k.scores_fn, .{ .grid = .{ .x = plan.gx, .y = plan.gy }, .block = .{ .x = threads } }, s, &a);
     }
 
     /// tf_glm_select_rows' launch: each row's 512 best pools of scores [rows][np] ascending into out [rows][512] int64.

@@ -149,9 +149,10 @@ fn chunks(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, 
     // On 48-SM GB10, rows * nch in [14..23] (e.g. R=4..5 sparse decode with 4 chunks) spills chunks_16 (64 CTAs)
     // into a partial 2nd wave; chunks_32 (32 CTAs) fits in 1 wave and saves ~0.8 ms/round.
     const eff_hb = if (!use_64 and paged8 and heads == 64 and hb == heads_tile and rows * nch >= 14) heads_tile_wide else hb;
+    const use_sp_kt16 = !use_64 and paged8 and sparse and (eff_hb == heads_tile or eff_hb == heads_tile_wide);
     const f = if (use_64) set.glue.chunks_64_fp8_paged else switch (eff_hb) {
-        heads_tile => if (!kv8) set.glue.chunks_16 else if (paged8) set.glue.chunks_16_fp8_paged else set.glue.chunks_16_fp8,
-        heads_tile_wide => if (!kv8) set.glue.chunks_32 else if (paged8) set.glue.chunks_32_fp8_paged else set.glue.chunks_32_fp8,
+        heads_tile => if (!kv8) set.glue.chunks_16 else if (use_sp_kt16) set.glue.chunks_16_fp8_paged_sp else if (paged8) set.glue.chunks_16_fp8_paged else set.glue.chunks_16_fp8,
+        heads_tile_wide => if (!kv8) set.glue.chunks_32 else if (use_sp_kt16) set.glue.chunks_32_fp8_paged_sp else if (paged8) set.glue.chunks_32_fp8_paged else set.glue.chunks_32_fp8,
         else => return error.HeadBlock,
     };
     var a: cuda.Args = .{};
@@ -166,7 +167,12 @@ fn chunks(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, 
     if (use_64) {
         return cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = @intCast(nch) }, .block = .{ .x = 512 }, .shared = glue.chunks64_fp8_smem }, stream, &a);
     }
-    const shared = if (kv8) (if (eff_hb == heads_tile_wide) glue.chunksSmemFp8(heads_tile_wide) else glue.chunksSmemFp8(heads_tile)) else (if (eff_hb == heads_tile_wide) glue.chunksSmem(heads_tile_wide) else glue.chunksSmem(heads_tile));
+    const shared = if (use_sp_kt16)
+        (if (eff_hb == heads_tile_wide) glue.chunksSmemFp8Kt16(heads_tile_wide) else glue.chunksSmemFp8Kt16(heads_tile))
+    else if (kv8)
+        (if (eff_hb == heads_tile_wide) glue.chunksSmemFp8(heads_tile_wide) else glue.chunksSmemFp8(heads_tile))
+    else
+        (if (eff_hb == heads_tile_wide) glue.chunksSmem(heads_tile_wide) else glue.chunksSmem(heads_tile));
     try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = cdiv(heads, eff_hb), .z = @intCast(nch) }, .block = .{ .x = 256 }, .shared = shared }, stream, &a);
 }
 

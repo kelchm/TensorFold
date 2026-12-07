@@ -59,6 +59,20 @@ extern "C" __global__ void __launch_bounds__(256)
   glm_attn::chunks_wide<32, true, 0, false, true>(qa, reinterpret_cast<const __nv_bfloat16*>(lc), pos, tok, cnt,
                                                  po, pm, pl, rows, heads, w, scale, sparse, pt, pstep, scales);
 }
+extern "C" __global__ void __launch_bounds__(256)
+    tf_glm_chunks_16_fp8_paged_sp(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales, const int* pos,
+                                  const int* tok, const int* cnt, float* po, float* pm, float* pl, int64_t rows,
+                                  int64_t heads, int64_t w, float scale, int sparse, const int* pt, int64_t pstep) {
+  glm_pdl::enter();
+  glm_attn::chunks_fp8_paged_kt16<16>(qa, lc, scales, pos, tok, cnt, po, pm, pl, rows, heads, w, scale, sparse, pt, pstep);
+}
+extern "C" __global__ void __launch_bounds__(256)
+    tf_glm_chunks_32_fp8_paged_sp(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales, const int* pos,
+                                  const int* tok, const int* cnt, float* po, float* pm, float* pl, int64_t rows,
+                                  int64_t heads, int64_t w, float scale, int sparse, const int* pt, int64_t pstep) {
+  glm_pdl::enter();
+  glm_attn::chunks_fp8_paged_kt16<32>(qa, lc, scales, pos, tok, cnt, po, pm, pl, rows, heads, w, scale, sparse, pt, pstep);
+}
 extern "C" __global__ void __launch_bounds__(512)
     tf_glm_chunks_64_fp8_paged(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales, const int* pos,
                                const int* tok, const int* cnt, float* po, float* pm, float* pl, int64_t rows,

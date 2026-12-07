@@ -237,6 +237,7 @@ extern "C" __global__ void __launch_bounds__(256) df_attn(const __nv_bfloat16* q
 }
 
 // df_attn split over nch (1..CH) key chunks (running max, sum, fp32 output), merged by df_attn_merge.
+// SMEM-tiled K/V sharing across all BLOCK=8 warps (8x fewer global K/V loads, bit-exact for start+7 < WIN).
 extern "C" __global__ void __launch_bounds__(256) df_attn_part(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kb,
         const __nv_bfloat16* __restrict__ vb, const uint64_t* __restrict__ rings, const long long* __restrict__ starts,
         const long long* __restrict__ froms, int layer, float scale, float* __restrict__ pm, float* __restrict__ pl,
@@ -245,13 +246,18 @@ extern "C" __global__ void __launch_bounds__(256) df_attn_part(const __nv_bfloat
     const int s = blockIdx.x, kh = blockIdx.y, c = blockIdx.z;
     const int j = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r = s * BLOCK + j;
-    const long long start = starts[s], p = start + j;
-    long long lo = p - (WIN - 1);
-    if (lo < froms[s]) lo = froms[s];
-    if (lo < 0) lo = 0;
-    const long long n_ctx = start > lo ? start - lo : 0;
+    const long long start = starts[s], from = froms[s];
+    long long lo_min = start - (WIN - 1);
+    if (lo_min < from) lo_min = from;
+    if (lo_min < 0) lo_min = 0;
+    long long lo_j = start + j - (WIN - 1);
+    if (lo_j < from) lo_j = from;
+    if (lo_j < 0) lo_j = 0;
+    const long long n_ctx = start > lo_min ? start - lo_min : 0;
     const long long T = n_ctx + BLOCK, L = (T + nch - 1) / nch;
     const long long n0 = (long long)c * L, n1 = n0 + L < T ? n0 + L : T;
+    __shared__ __align__(16) __nv_bfloat16 ks[BLOCK][HD];
+    __shared__ __align__(16) __nv_bfloat16 vs[BLOCK][HD];
     float qv[4][4], m[4], l[4], acc[4][4];
     for (int h = 0; h < 4; ++h) {
         const uint2 qv2 = *reinterpret_cast<const uint2*>(q + (long long)r * QH * HD + (kh * 4 + h) * HD + lane * 4);
@@ -265,36 +271,50 @@ extern "C" __global__ void __launch_bounds__(256) df_attn_part(const __nv_bfloat
     }
     const __nv_bfloat16* K = ringK(rings[s], layer);
     const __nv_bfloat16* V = ringV(rings[s], layer);
-    for (long long n = n0; n < n1; ++n) {
-        const __nv_bfloat16 *kr, *vr;
-        if (n < n_ctx) {
-            const int slot = (int)((lo + n) % WIN);
-            kr = K + (long long)slot * KVW + kh * HD + lane * 4;
-            vr = V + (long long)slot * KVW + kh * HD + lane * 4;
-        } else {
-            const long long rb = (long long)s * BLOCK + (n - n_ctx);
-            kr = kb + rb * KVW + kh * HD + lane * 4;
-            vr = vb + rb * KVW + kh * HD + lane * 4;
+    for (long long nb = n0; nb < n1; nb += BLOCK) {
+        const int cnt = (int)((n1 - nb) < BLOCK ? (n1 - nb) : BLOCK);
+        if (j < cnt) {
+            const long long n = nb + j;
+            const __nv_bfloat16 *kr, *vr;
+            if (n < n_ctx) {
+                const int slot = (int)((lo_min + n) % WIN);
+                kr = K + (long long)slot * KVW + kh * HD + lane * 4;
+                vr = V + (long long)slot * KVW + kh * HD + lane * 4;
+            } else {
+                const long long rb = (long long)s * BLOCK + (n - n_ctx);
+                kr = kb + rb * KVW + kh * HD + lane * 4;
+                vr = vb + rb * KVW + kh * HD + lane * 4;
+            }
+            *reinterpret_cast<uint2*>(&ks[j][lane * 4]) = __ldg(reinterpret_cast<const uint2*>(kr));
+            *reinterpret_cast<uint2*>(&vs[j][lane * 4]) = __ldg(reinterpret_cast<const uint2*>(vr));
         }
-        const uint2 kv2 = __ldg(reinterpret_cast<const uint2*>(kr));
-        const uint2 vv2 = __ldg(reinterpret_cast<const uint2*>(vr));
-        const __nv_bfloat16* kp = reinterpret_cast<const __nv_bfloat16*>(&kv2);
-        const __nv_bfloat16* vp = reinterpret_cast<const __nv_bfloat16*>(&vv2);
-        float kf[4], vf[4];
+        __syncthreads();
+        for (int t = 0; t < cnt; ++t) {
+            const long long kpos = lo_min + nb + t;
+            if (kpos < lo_j) continue;
+            const uint2 kv2 = *reinterpret_cast<const uint2*>(&ks[t][lane * 4]);
+            const uint2 vv2 = *reinterpret_cast<const uint2*>(&vs[t][lane * 4]);
+            const __nv_bfloat16* kp = reinterpret_cast<const __nv_bfloat16*>(&kv2);
+            const __nv_bfloat16* vp = reinterpret_cast<const __nv_bfloat16*>(&vv2);
+            float kf[4], vf[4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            kf[i] = bf(kp[i]);
-            vf[i] = bf(vp[i]);
+            for (int i = 0; i < 4; ++i) {
+                kf[i] = bf(kp[i]);
+                vf[i] = bf(vp[i]);
+            }
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                float d = qv[h][0] * kf[0] + qv[h][1] * kf[1] + qv[h][2] * kf[2] + qv[h][3] * kf[3];
+                for (int off = 16; off > 0; off >>= 1) d += __shfl_xor_sync(0xffffffffu, d, off);
+                const float mn = fmaxf(m[h], d);
+                const float corr = __expf(m[h] - mn), pe = __expf(d - mn);
+                l[h] = l[h] * corr + pe;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) acc[h][i] = acc[h][i] * corr + pe * vf[i];
+                m[h] = mn;
+            }
         }
-        for (int h = 0; h < 4; ++h) {
-            float d = qv[h][0] * kf[0] + qv[h][1] * kf[1] + qv[h][2] * kf[2] + qv[h][3] * kf[3];
-            for (int off = 16; off > 0; off >>= 1) d += __shfl_xor_sync(0xffffffffu, d, off);
-            const float mn = fmaxf(m[h], d);
-            const float corr = __expf(m[h] - mn), pe = __expf(d - mn);
-            l[h] = l[h] * corr + pe;
-            for (int i = 0; i < 4; ++i) acc[h][i] = acc[h][i] * corr + pe * vf[i];
-            m[h] = mn;
-        }
+        __syncthreads();
     }
     for (int h = 0; h < 4; ++h) {
         const long long at = ((long long)r * QH + kh * 4 + h) * CH + c;

@@ -63,12 +63,13 @@ pub fn bytes(n: usize, k: usize) [3]usize {
     return .{ p * k / 2, k / 64 * p * 2, k / 64 * p * 2 };
 }
 
-/// qmm.split_k: K slices fixed by the weight's shape (capped at 4 to avoid 8-CTA cluster stalls on GB10).
+/// qmm.split_k: keep sk=1 when tiles >= 64 (avoids GB10 cluster stalls on l.qkv/l.o/l.down/dr.fc); keep split-K for narrow tiles < 64 (a_proj/m_proj/kv).
 pub fn splitK(n: usize, k: usize) usize {
     const tiles = (n + 63) / 64;
+    if (tiles >= 64) return 1;
     const groups = k / 64;
     var sk: usize = 1;
-    while (sk < 4 and tiles * sk < 192 and groups % (sk * 2) == 0 and groups / (sk * 2) >= 8) sk *= 2;
+    while (sk < 4 and tiles * sk < 128 and groups % (sk * 2) == 0 and groups / (sk * 2) >= 8) sk *= 2;
     return sk;
 }
 

@@ -299,22 +299,29 @@ __device__ void chunks_64_fp8_paged(const __nv_bfloat16* qa, const unsigned char
     const int col16 = t & 31;
     const int64_t ki = first + key;
     const bool ok = sparse ? ki < n : ki <= limit;
-    const int64_t src = ok ? (sparse ? (int64_t)tok[r * w + ki] : ki) : 0;
-    const unsigned char* code_base = codes8;
-    int64_t code_row = src;
-    float row_scale = 0.0f;
-    if (sparse) {
-      const int s = ok ? (int)src : 0;
-      const int64_t page = ok ? (int64_t)pt[s >> 9] * pstep : 0;
-      const int row = s & (CH - 1);
-      code_base = codes8 + page;
-      code_row = row;
-      if (col16 == 0) row_scale = ok ? *reinterpret_cast<const float*>(reinterpret_cast<const unsigned char*>(scales) + page + row * 4) : 0.0f;
-    } else {
-      if (col16 == 0) row_scale = ok ? scales8[src] : 0.0f;
+    int64_t page = 0;
+    int code_row = 0;
+    if (col16 == 0) {
+      if (ok) {
+        const int64_t src = sparse ? (int64_t)tok[r * w + ki] : ki;
+        if (sparse) {
+          const int s = (int)src;
+          page = (int64_t)pt[s >> 9] * pstep;
+          code_row = s & (CH - 1);
+          ksc[key] = *reinterpret_cast<const float*>(reinterpret_cast<const unsigned char*>(scales) + page + code_row * 4);
+        } else {
+          code_row = (int)src;
+          ksc[key] = scales8[src];
+        }
+      } else {
+        ksc[key] = 0.0f;
+      }
     }
-    cp16(kv8 + key * KW + col16 * 16, code_base + code_row * LW + col16 * 16, ok);
-    if (col16 == 0) ksc[key] = row_scale;
+    const unsigned p_lo = __shfl_sync(0xffffffffu, (unsigned)(page & 0xffffffffu), 0);
+    const unsigned p_hi = __shfl_sync(0xffffffffu, (unsigned)((uint64_t)page >> 32), 0);
+    page = (int64_t)(((uint64_t)p_hi << 32) | p_lo);
+    code_row = __shfl_sync(0xffffffffu, code_row, 0);
+    cp16(kv8 + key * KW + col16 * 16, codes8 + page + (int64_t)code_row * LW + col16 * 16, ok);
     commit();
   };
   auto dequant_kv = [&]() {
@@ -480,6 +487,271 @@ __device__ void chunks_64_fp8_paged(const __nv_bfloat16* qa, const unsigned char
     }
 }
 
+// Async KT=16 packed-FP8 paged small-row MLA (256 threads):
+// HB=16 -> 44,352 B SMEM (2 CTAs/SM on GB10!), HB=32 -> 59,712 B SMEM; all 8 warps active in QK^T & PV, 16B cp.async FP8.
+template <int HB>
+constexpr int chunks_fp8_kt16_smem() {
+  static_assert(HB == 16 || HB == 32);
+  constexpr int QKP_FLOATS = (HB == 16) ? (3 * 16 * 16) : (32 * 16);
+  return (HB * LW + 16 * LW) * 2 + 16 * LW + (QKP_FLOATS + HB * 2 + HB * 2 + 16) * 4;
+}
+
+template <int HB>
+__device__ void chunks_fp8_paged_kt16(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales,
+                                      const int* pos, const int* tok, const int* cnt, float* po, float* pm, float* pl,
+                                      int64_t rows, int64_t heads, int64_t w, float scale, int sparse,
+                                      const int* pt, int64_t pstep) {
+  static_assert(HB == 16 || HB == 32);
+  constexpr int KT16 = 16, MT = HB / 16, KW = LW;
+  constexpr int QKP_FLOATS = (HB == 16) ? (3 * 16 * 16) : (32 * 16);
+  extern __shared__ __align__(16) unsigned char smem[];
+  __nv_bfloat16* qs = reinterpret_cast<__nv_bfloat16*>(smem);
+  __nv_bfloat16* kvs = qs + HB * KW;
+  unsigned char* kv8 = reinterpret_cast<unsigned char*>(kvs + KT16 * KW);
+  float* qkp = reinterpret_cast<float*>(kv8 + KT16 * KW);
+  __nv_bfloat16* ps = reinterpret_cast<__nv_bfloat16*>(qkp);
+  float* red = qkp + QKP_FLOATS;
+  float* stat = red + HB * 2;
+  float* ksc = stat + HB * 2;
+
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5, g = lane >> 2, q = lane & 3;
+  // QK^T mapping:
+  // HB=16 (MT=1): 8 warps = 2 key-tiles (kg = warp & 1) x 4 K-splits (ks = warp >> 1, 128 cols each)
+  // HB=32 (MT=2): 8 warps = 2 key-tiles (kg = warp & 1) x 2 head-tiles (hh = (warp>>1)&1) x 2 K-splits (ks = warp>>2, 256 cols)
+  const int kg = warp & 1;
+  const int hh = (HB == 16) ? 0 : ((warp >> 1) & 1);
+  const int ks = (HB == 16) ? (warp >> 1) : (warp >> 2);
+  constexpr int K_SPLITS = (HB == 16) ? 4 : 2;
+  constexpr int K_CHUNK = KW / K_SPLITS;
+  const int64_t r = blockIdx.x, h0 = (int64_t)blockIdx.y * HB, c = blockIdx.z;
+  const int64_t n = sparse ? cnt[r] : 0, limit = sparse ? 0 : (int64_t)pos[0] + r;
+  const int64_t start = c * CH;
+  const bool live = sparse ? start < n : start <= limit;
+  const unsigned char* codes8 = lc;
+  const float* scales8 = scales;
+  if (!sparse && live) {
+    const int64_t page = (int64_t)pt[c] * pstep;
+    codes8 += page - start * LW;
+    scales8 = reinterpret_cast<const float*>(reinterpret_cast<const unsigned char*>(scales) + page) - start;
+  }
+  auto narrow16 = [](int row, int u) { return row * KT16 + ((u ^ (row & 1)) << 3); };
+  auto prefetch_kv8 = [&](int tile) {
+    const int64_t first = start + tile * KT16;
+    const int base_key = warp * 2;
+#pragma unroll
+    for (int dk = 0; dk < 2; ++dk) {
+      const int key = base_key + dk;
+      const int64_t ki = first + key;
+      const bool ok = sparse ? ki < n : ki <= limit;
+      int64_t page = 0;
+      int code_row = 0;
+      if (lane == 0) {
+        if (ok) {
+          const int64_t src = sparse ? (int64_t)tok[r * w + ki] : ki;
+          if (sparse) {
+            const int s = (int)src;
+            page = (int64_t)pt[s >> 9] * pstep;
+            code_row = s & (CH - 1);
+            ksc[key] = *reinterpret_cast<const float*>(reinterpret_cast<const unsigned char*>(scales) + page + code_row * 4);
+          } else {
+            code_row = (int)src;
+            ksc[key] = scales8[src];
+          }
+        } else {
+          ksc[key] = 0.0f;
+        }
+      }
+      const unsigned p_lo = __shfl_sync(0xffffffffu, (unsigned)(page & 0xffffffffu), 0);
+      const unsigned p_hi = __shfl_sync(0xffffffffu, (unsigned)((uint64_t)page >> 32), 0);
+      page = (int64_t)(((uint64_t)p_hi << 32) | p_lo);
+      code_row = __shfl_sync(0xffffffffu, code_row, 0);
+      cp16(kv8 + key * KW + lane * 16, codes8 + page + (int64_t)code_row * LW + lane * 16, ok);
+    }
+    commit();
+  };
+  auto dequant_kv = [&]() {
+    const int base_key = warp * 2;
+#pragma unroll
+    for (int dk = 0; dk < 2; ++dk) {
+      const int key = base_key + dk;
+      const float row_scale = ksc[key];
+      const uint4 raw4 = *reinterpret_cast<const uint4*>(kv8 + key * KW + lane * 16);
+      const uint32_t words[4] = {raw4.x, raw4.y, raw4.z, raw4.w};
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        uint4 out_vec;
+        __nv_bfloat162* out2 = reinterpret_cast<__nv_bfloat162*>(&out_vec);
+        const uint32_t w0 = words[half * 2], w1 = words[half * 2 + 1];
+        const uint16_t pairs[4] = {
+            static_cast<uint16_t>(w0 & 0xffffu), static_cast<uint16_t>(w0 >> 16),
+            static_cast<uint16_t>(w1 & 0xffffu), static_cast<uint16_t>(w1 >> 16),
+        };
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+          const float2 v = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(pairs[p], __NV_E4M3)));
+          out2[p] = __floats2bfloat162_rn(__fmul_rn(v.x, row_scale), __fmul_rn(v.y, row_scale));
+        }
+        *reinterpret_cast<uint4*>(kvs + wide(key, lane * 2 + half)) = out_vec;
+      }
+    }
+  };
+  float m[MT][2], l[MT][2], o[MT][8][4];
+#pragma unroll
+  for (int i = 0; i < MT; ++i)
+#pragma unroll
+    for (int e = 0; e < 2; ++e) m[i][e] = -INFINITY, l[i][e] = 0.0f;
+#pragma unroll
+  for (int i = 0; i < MT; ++i)
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) o[i][j][e] = 0.0f;
+  const int64_t end_k = sparse ? n : (limit + 1);
+  const int64_t chunk_end = (sparse && blockIdx.z + 1 == gridDim.z) ? end_k : min(start + (int64_t)CH, end_k);
+  const int tiles_live = live ? (int)((chunk_end - start + KT16 - 1) / KT16) : 0;
+  if (tiles_live > 0) {
+    for (int idx = t; idx < HB * (KW / 8); idx += 256) {
+      const int hd = idx / (KW / 8), u = idx % (KW / 8);
+      const bool ok = h0 + hd < heads;
+      cp16(qs + wide<KW>(hd, u), qa + (r * heads + (ok ? h0 + hd : 0)) * KW + u * 8, ok);
+    }
+    commit();
+    prefetch_kv8(0);
+    wait<0>();
+    __syncwarp();
+    dequant_kv();
+  }
+  for (int tile = 0; tile < tiles_live; ++tile) {
+    __syncthreads();
+    if (tile + 1 < tiles_live) prefetch_kv8(tile + 1);
+    const int64_t first = start + tile * KT16;
+    const int h16 = hh * 16;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const int k_start = ks * K_CHUNK;
+#pragma unroll 4
+    for (int kk = 0; kk < K_CHUNK; kk += 32) {
+      const int k_at = k_start + kk;
+      uint32_t a0[4], a1[4], b[4];
+      ldm4<false>(a0, qs + wide<KW>(h16 + (lane & 15), (k_at >> 3) + (lane >> 4)));
+      ldm4<false>(a1, qs + wide<KW>(h16 + (lane & 15), ((k_at + 16) >> 3) + (lane >> 4)));
+      ldm4<false>(b, kvs + wide<KW>(kg * 8 + (lane & 7), (k_at >> 3) + (lane >> 3)));
+      glm_router::mma16816(acc, a0, b);
+      glm_router::mma16816(acc, a1, b + 2);
+    }
+    if constexpr (HB == 16) {
+      const int col = kg * 8 + q * 2;
+      if (ks > 0) {
+        float* dstp = qkp + (ks - 1) * 256;
+        dstp[g * KT16 + col] = acc[0];
+        dstp[g * KT16 + col + 1] = acc[1];
+        dstp[(8 + g) * KT16 + col] = acc[2];
+        dstp[(8 + g) * KT16 + col + 1] = acc[3];
+      }
+    } else {
+      if (ks == 1) {
+        const int col = kg * 8 + q * 2;
+        qkp[(h16 + g) * KT16 + col] = acc[0];
+        qkp[(h16 + g) * KT16 + col + 1] = acc[1];
+        qkp[(h16 + 8 + g) * KT16 + col] = acc[2];
+        qkp[(h16 + 8 + g) * KT16 + col + 1] = acc[3];
+      }
+    }
+    __syncthreads();
+    float sc[4];
+    if (ks == 0) {
+      const int col = kg * 8 + q * 2;
+      if constexpr (HB == 16) {
+#pragma unroll
+        for (int kp = 1; kp < 4; ++kp) {
+          const float* srcp = qkp + (kp - 1) * 256;
+          acc[0] += srcp[g * KT16 + col];
+          acc[1] += srcp[g * KT16 + col + 1];
+          acc[2] += srcp[(8 + g) * KT16 + col];
+          acc[3] += srcp[(8 + g) * KT16 + col + 1];
+        }
+      } else {
+        acc[0] += qkp[(h16 + g) * KT16 + col];
+        acc[1] += qkp[(h16 + g) * KT16 + col + 1];
+        acc[2] += qkp[(h16 + 8 + g) * KT16 + col];
+        acc[3] += qkp[(h16 + 8 + g) * KT16 + col + 1];
+      }
+      for (int e = 0; e < 2; ++e) {
+        const int64_t ki = first + kg * 8 + q * 2 + e;
+        const bool ok = sparse ? ki < n : ki <= limit;
+        sc[e] = ok ? __fmul_rn(acc[e], scale) : -INFINITY;
+        sc[e + 2] = ok ? __fmul_rn(acc[e + 2], scale) : -INFINITY;
+      }
+      for (int hf = 0; hf < 2; ++hf) {
+        const float mx = quad_max(fmaxf(sc[hf * 2], sc[hf * 2 + 1]));
+        if (q == 0) red[(h16 + hf * 8 + g) * 2 + kg] = mx;
+      }
+    }
+    __syncthreads();
+    if (t < HB) stat[t] = fmaxf(red[t * 2], red[t * 2 + 1]);
+    __syncthreads();
+    float alpha[MT][2];
+    for (int i = 0; i < MT; ++i)
+      for (int hf = 0; hf < 2; ++hf) {
+        const int hr = i * 16 + hf * 8 + g;
+        const float tm = stat[hr];
+        const bool active = tm != -INFINITY;
+        const float nm = active ? fmaxf(m[i][hf], tm) : m[i][hf];
+        alpha[i][hf] = active ? (m[i][hf] == -INFINITY ? 0.0f : glm_triton::exp_approx(m[i][hf] - nm)) : 1.0f;
+        if (ks == 0 && i == hh) {
+          float p[2];
+          for (int e = 0; e < 2; ++e) {
+            const int64_t ki = first + kg * 8 + q * 2 + e;
+            const bool ok = sparse ? ki < n : ki <= limit;
+            p[e] = active && ok ? glm_triton::exp_approx(sc[hf * 2 + e] - nm) : 0.0f;
+          }
+          const int col = kg * 8 + q * 2;
+          *reinterpret_cast<__nv_bfloat162*>(ps + narrow16(hr, col >> 3) + (col & 7)) = __floats2bfloat162_rn(p[0], p[1]);
+          const float s = quad_sum(p[0] + p[1]);
+          if (q == 0) red[hr * 2 + kg] = s;
+        }
+        m[i][hf] = nm;
+      }
+    __syncthreads();
+    if (t < HB) stat[HB + t] = red[t * 2] + red[t * 2 + 1];
+    for (int i = 0; i < MT; ++i)
+      for (int j = 0; j < 8; ++j)
+        for (int e = 0; e < 4; ++e) o[i][j][e] = __fmul_rn(o[i][j][e], alpha[i][e / 2]);
+    // PV: all 8 warps active! Each warp covers 64 cols (8 tiles of 8 cols) across all MT head-tiles.
+    {
+      uint32_t a[MT][4];
+      for (int i = 0; i < MT; ++i) ldm4<false>(a[i], ps + narrow16(i * 16 + (lane & 15), (lane >> 4)));
+#pragma unroll
+      for (int j = 0; j < 8; j += 2) {
+        uint32_t b[4];
+        ldm4<true>(b, kvs + wide<KW>(lane & 15, ((warp * 64 + j * 8) >> 3) + (lane >> 4)));
+        for (int i = 0; i < MT; ++i) {
+          glm_router::mma16816(o[i][j], a[i], b);
+          glm_router::mma16816(o[i][j + 1], a[i], b + 2);
+        }
+      }
+    }
+    __syncthreads();
+    for (int i = 0; i < MT; ++i)
+      for (int hf = 0; hf < 2; ++hf) l[i][hf] = __fmaf_rn(l[i][hf], alpha[i][hf], stat[HB + i * 16 + hf * 8 + g]);
+    if (tile + 1 < tiles_live) {
+      wait<0>();
+      __syncwarp();
+      dequant_kv();
+    }
+  }
+  for (int i = 0; i < MT; ++i)
+    for (int e = 0; e < 4; ++e) {
+      const int64_t hd = h0 + i * 16 + g + (e / 2) * 8;
+      if (hd >= heads) continue;
+      const int64_t base = (c * rows + r) * heads + hd;
+      for (int j = 0; j < 8; ++j) po[base * LW + warp * 64 + j * 8 + q * 2 + e % 2] = o[i][j][e];
+      if (warp == 0 && q == 0 && e % 2 == 0) {
+        pm[base] = m[i][e / 2];
+        pl[base] = l[i][e / 2];
+      }
+    }
+}
+
 // Single-pass 64-head FP8 paged MLA for prefill (rows >= 64): loops over ALL keys for row r, writes BF16 directly
 // to ol (eliminates FP32 po partials, tf_glm_merge, and repeated qa reads), with overlapped cp.async FP8 prefetch.
 __device__ void chunks_64_fp8_paged_direct(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales,
@@ -511,13 +783,23 @@ __device__ void chunks_64_fp8_paged_direct(const __nv_bfloat16* qa, const unsign
     const int col16 = t & 31;
     const int64_t ki = first + key;
     const bool ok = ki < n;
-    const int s = ok ? (sparse ? tok[r * w + ki] : (int)ki) : 0;
-    const int64_t page = ok ? (int64_t)pt[s >> 9] * pstep : 0;
-    const int row = s & (CH - 1);
-    cp16(kv8 + key * KW + col16 * 16, lc + page + (int64_t)row * LW + col16 * 16, ok);
+    int64_t page = 0;
+    int row = 0;
     if (col16 == 0) {
-      ksc[key] = ok ? *reinterpret_cast<const float*>(reinterpret_cast<const unsigned char*>(scales) + page + row * 4) : 0.0f;
+      if (ok) {
+        const int s = sparse ? tok[r * w + ki] : (int)ki;
+        page = (int64_t)pt[s >> 9] * pstep;
+        row = s & (CH - 1);
+        ksc[key] = *reinterpret_cast<const float*>(reinterpret_cast<const unsigned char*>(scales) + page + row * 4);
+      } else {
+        ksc[key] = 0.0f;
+      }
     }
+    const unsigned p_lo = __shfl_sync(0xffffffffu, (unsigned)(page & 0xffffffffu), 0);
+    const unsigned p_hi = __shfl_sync(0xffffffffu, (unsigned)((uint64_t)page >> 32), 0);
+    page = (int64_t)(((uint64_t)p_hi << 32) | p_lo);
+    row = __shfl_sync(0xffffffffu, row, 0);
+    cp16(kv8 + key * KW + col16 * 16, lc + page + (int64_t)row * LW + col16 * 16, ok);
     commit();
   };
   auto dequant_kv = [&]() {
