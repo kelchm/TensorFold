@@ -67,11 +67,29 @@ pub fn mixer(f: *const fw.Forward, r: fw.Rank, l: weights.Layer, li: usize, di: 
                 v.p = st.proj + li * st.proj_layer * 2; // the window's rows stay with the layer until its commit
                 try f.d.check(f.d.api.cuMemcpyDtoDAsync_v2(v.p, b.kproj + g.row0 * w * 2, g.rows * w * 2, f.stream.handle), "cuMemcpyDtoDAsync");
                 const kv = li * fw.window_rows * st.heads * kda.dk;
-                v.saves.k = st.save_k + kv * 4;
-                v.saves.v = st.save_v + kv * 2;
-                v.saves.g = st.save_g + kv * 4;
-                v.saves.b = st.save_b + li * fw.window_rows * st.heads * 4;
-                try kda_block.chainRows(&f.m.kda, f.stream, k, v, g.rows, conv, st.recAt(cur, li), f.kda_wide);
+                const sk = st.save_k + kv * 4;
+                const sv = st.save_v + kv * 2;
+                const sg = st.save_g + kv * 4;
+                const sb = st.save_b + li * fw.window_rows * st.heads * 4;
+                if (f.kda_wide and f.m.kda.lazyReady()) {
+                    if (st.deferred_keep > 0) {
+                        const lz: kda.Lazy = .{ .prev_k = sk, .prev_v = sv, .prev_g = sg, .prev_b = sb, .prev_rows = st.deferred_keep };
+                        try kda_block.chainRowsLazy(&f.m.kda, f.stream, k, v, g.rows, conv, st.recAt(cur, li), lz);
+                        st.cur[li] = 1 - cur;
+                    } else {
+                        v.saves.k = sk;
+                        v.saves.v = sv;
+                        v.saves.g = sg;
+                        v.saves.b = sb;
+                        try kda_block.chainRowsLazy(&f.m.kda, f.stream, k, v, g.rows, conv, st.recAt(cur, li), null);
+                    }
+                } else {
+                    v.saves.k = sk;
+                    v.saves.v = sv;
+                    v.saves.g = sg;
+                    v.saves.b = sb;
+                    try kda_block.chainRows(&f.m.kda, f.stream, k, v, g.rows, conv, st.recAt(cur, li), f.kda_wide);
+                }
             }
             if (out) |o| try kda_block.fill(f.set(), f.stream, k, s, 0, rows, o);
         },

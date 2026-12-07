@@ -399,6 +399,7 @@ pub const State = struct {
     capacity: usize,
     pos: usize = 0,
     pending: usize = 0, // rows of the last forward, until its commit
+    deferred_keep: usize = 0, // kept KDA rows awaiting lazy materialization on next verify or flush
     prompt: bool = false, // whether that forward was a prompt chunk
     pos_dev: u64, // i32
     conv: u64, // bf16 [kda layers][3][3 heads 128]
@@ -525,6 +526,7 @@ pub const State = struct {
         try d.check(d.api.cuMemsetD8Async(st.rec, 0, 2 * st.kda_layers * st.rec_layer, stream.handle), "cuMemsetD8Async");
         @memset(st.cur, 0);
         st.pending = 0;
+        st.deferred_keep = 0;
         st.setBases(0, 0);
         try st.setPos(stream, 0);
         try st.setMtpLen(stream, 0);
@@ -535,6 +537,7 @@ pub const State = struct {
         @memcpy(st.cur, cur);
         st.setBases(bases[0], bases[1]);
         st.pending = 0;
+        st.deferred_keep = 0;
         st.prompt = false;
         try st.setPos(stream, pos);
         try st.setMtpLen(stream, mtp_len);
@@ -596,5 +599,29 @@ pub const State = struct {
 
     pub fn recAt(st: *const State, copy: u1, li: usize) u64 {
         return st.rec + (@as(usize, copy) * st.kda_layers + li) * st.rec_layer;
+    }
+
+    /// Materialize any deferred decode KDA commit into the opposite ping-pong buffer and flip `cur`.
+    pub fn flushDeferred(st: *State, ks: *const kda.Kernels, stream: cuda.Stream) !void {
+        const keep = st.deferred_keep;
+        if (keep == 0) return;
+        if (st.kda_layers > 0) {
+            const cur = st.cur[0];
+            for (st.cur) |x| if (x != cur) return error.KdaLayersOutOfStep;
+            const h = st.heads;
+            try kda.replayLayers(ks, stream, .{
+                .state_in = st.recAt(cur, 0),
+                .state_stride = st.rec_layer / 4,
+                .k = st.save_k,
+                .v = st.save_v,
+                .g = st.save_g,
+                .b = st.save_b,
+                .kv_stride = window_rows * h * kda.dk,
+                .b_stride = window_rows * h,
+                .state_out = st.recAt(1 - cur, 0),
+            }, keep, h, st.kda_layers);
+            for (st.cur) |*x| x.* = 1 - x.*;
+        }
+        st.deferred_keep = 0;
     }
 };

@@ -214,17 +214,37 @@ pub const Forward = struct {
                 var s = b.kda;
                 s.p = if (b.prefill) b.kproj else st.proj + li * st.proj_layer * 2;
                 s.saves.state_out = st.recAt(1 - cur, li);
-                if (!b.prefill) { // a window's saved rows stay with the layer until its commit
-                    const kv = li * window_rows * st.heads * kda.dk;
-                    s.saves.k = st.save_k + kv * 4;
-                    s.saves.v = st.save_v + kv * 2;
-                    s.saves.g = st.save_g + kv * 4;
-                    s.saves.b = st.save_b + li * window_rows * st.heads * 4;
-                }
                 const conv = st.conv + li * 3 * st.conv_c * 2;
-                try kda_block.bodyProfile(f.set(), &f.m.kda, f.stream, k, s, b.normed, c.hidden, rows, conv, st.recAt(cur, li), !b.prefill and f.kda_wide, b.prefill, f.prof, if (f.prefetch()) |p| .{ .l2 = p, .layer = l.index } else null);
+                const o_site: ?l2pf_mod.At = if (f.prefetch()) |p| .{ .l2 = p, .layer = l.index } else null;
+                if (!b.prefill and f.kda_wide and f.m.kda.lazyReady()) {
+                    const kv = li * window_rows * st.heads * kda.dk;
+                    const sk = st.save_k + kv * 4;
+                    const sv = st.save_v + kv * 2;
+                    const sg = st.save_g + kv * 4;
+                    const sb = st.save_b + li * window_rows * st.heads * 4;
+                    if (st.deferred_keep > 0) {
+                        const lz: kda.Lazy = .{ .prev_k = sk, .prev_v = sv, .prev_g = sg, .prev_b = sb, .prev_rows = st.deferred_keep };
+                        try kda_block.bodyProfileLazy(f.set(), &f.m.kda, f.stream, k, s, b.normed, c.hidden, rows, conv, st.recAt(cur, li), lz, f.prof, o_site);
+                        st.cur[li] = 1 - cur;
+                    } else {
+                        s.saves.k = sk;
+                        s.saves.v = sv;
+                        s.saves.g = sg;
+                        s.saves.b = sb;
+                        try kda_block.bodyProfileLazy(f.set(), &f.m.kda, f.stream, k, s, b.normed, c.hidden, rows, conv, st.recAt(cur, li), null, f.prof, o_site);
+                    }
+                } else {
+                    if (!b.prefill) { // a window's saved rows stay with the layer until its commit
+                        const kv = li * window_rows * st.heads * kda.dk;
+                        s.saves.k = st.save_k + kv * 4;
+                        s.saves.v = st.save_v + kv * 2;
+                        s.saves.g = st.save_g + kv * 4;
+                        s.saves.b = st.save_b + li * window_rows * st.heads * 4;
+                    }
+                    try kda_block.bodyProfile(f.set(), &f.m.kda, f.stream, k, s, b.normed, c.hidden, rows, conv, st.recAt(cur, li), !b.prefill and f.kda_wide, b.prefill, f.prof, o_site);
+                    if (b.prefill) st.cur[li] = 1 - cur; // a prompt chunk keeps every row: the layer commits now
+                }
                 if (out) |o| try kda_block.fill(f.set(), f.stream, k, s, 0, rows, o);
-                if (b.prefill) st.cur[li] = 1 - cur; // a prompt chunk keeps every row: the layer commits now
             },
             .mla => |a| {
                 const k: dsa_block.Kernels = .{ .set = f.set(), .ops = f.m.ops(), .prof = f.prof, .split = f.indexSplit(r) };
@@ -375,13 +395,18 @@ pub const Forward = struct {
     /// forward.forward of `ids`: logits in b.logits; a prompt chunk's KDA layers committed, a window's at `commit`.
     pub fn run(f: *const Forward, ids: []const i32) !void {
         const R = ids.len;
+        const lazy_decode = f.kda_wide and f.m.kda.lazyReady();
         for (f.ranks) |r| {
             if (R == 0 or R > r.b.rows) return error.BadWindow;
             if (r.segs.len == 0) {
+                if (r.b.prefill or !lazy_decode) try r.st.flushDeferred(&f.m.kda, f.stream);
                 try r.st.ready(f.stream, R);
                 r.st.pending = R;
                 r.st.prompt = r.b.prefill;
-            } else try shared.begin(r, R, f.stream);
+            } else {
+                if (r.b.prefill or !lazy_decode) for (r.segs) |g| try g.st.flushDeferred(&f.m.kda, f.stream);
+                try shared.begin(r, R, f.stream);
+            }
             try cuda.copy_source.enqueue(f.d, r.b.ids, std.mem.sliceAsBytes(ids), f.stream);
         }
         const c = &f.ranks[0].w.config;
@@ -394,6 +419,13 @@ pub const Forward = struct {
         const pieces = if (f.pieces) |p| (if (f.ranks[0].b.prefill and f.ranks[0].w.share.world > 1) ranges(R, p.count, &cut) else 0) else 0;
         // overlap.Overlap.begin: pieced with two pieces or more, and split takes a chunk of one piece too
         if (pieces > 1 or (pieces == 1 and f.splits(R))) try f.pieced(f.pieces.?, R, cut[0..pieces]) else try f.whole(R);
+        if (lazy_decode) for (f.ranks) |r| if (!r.b.prefill) {
+            if (r.segs.len == 0) {
+                r.st.deferred_keep = 0;
+            } else for (r.segs) |g| {
+                g.st.deferred_keep = 0;
+            }
+        };
         try f.finish(R);
         if (f.prof) |p| p.mark(f.stream, .head);
     }
@@ -536,21 +568,25 @@ pub const Forward = struct {
             if (!st.prompt and st.kda_layers > 0) {
                 const cur = st.cur[0];
                 for (st.cur) |x| if (x != cur) return error.KdaLayersOutOfStep;
-                if (keep < st.pending) {
-                    const h = st.heads;
-                    try kda.replayLayers(&f.m.kda, f.stream, .{
-                        .state_in = st.recAt(cur, 0),
-                        .state_stride = st.rec_layer / 4,
-                        .k = st.save_k,
-                        .v = st.save_v,
-                        .g = st.save_g,
-                        .b = st.save_b,
-                        .kv_stride = window_rows * h * kda.dk,
-                        .b_stride = window_rows * h,
-                        .state_out = st.recAt(1 - cur, 0),
-                    }, keep, h, st.kda_layers);
+                if (f.kda_wide and f.m.kda.lazyReady()) {
+                    st.deferred_keep = keep;
+                } else {
+                    if (keep < st.pending) {
+                        const h = st.heads;
+                        try kda.replayLayers(&f.m.kda, f.stream, .{
+                            .state_in = st.recAt(cur, 0),
+                            .state_stride = st.rec_layer / 4,
+                            .k = st.save_k,
+                            .v = st.save_v,
+                            .g = st.save_g,
+                            .b = st.save_b,
+                            .kv_stride = window_rows * h * kda.dk,
+                            .b_stride = window_rows * h,
+                            .state_out = st.recAt(1 - cur, 0),
+                        }, keep, h, st.kda_layers);
+                    }
+                    for (st.cur) |*x| x.* = 1 - x.*;
                 }
-                for (st.cur) |*x| x.* = 1 - x.*;
                 if (st.kda_layers > 0) try glue.convShift(f.set(), f.stream, st.conv, st.proj, keep, st.proj_layer, st.proj_row, st.kda_layers, st.conv_c);
             }
             st.pending = 0;

@@ -59,9 +59,33 @@ extern "C" __global__ void __launch_bounds__(512) tf_glm_kda_step_wide(
     step_kernel_body<16, 16, true>(H, state_in, q_in, k_save, v_save, g_save, b_save, rows, y_out, state_out);
 }
 
+extern "C" __global__ void __launch_bounds__(512) tf_glm_kda_step_lazy(
+        int H, const float* __restrict__ state_in,
+        const float* __restrict__ prev_k, const __nv_bfloat16* __restrict__ prev_v,
+        const float* __restrict__ prev_g, const float* __restrict__ prev_b, int prev_rows,
+        const float* __restrict__ q_in, const float* __restrict__ k_save,
+        const __nv_bfloat16* __restrict__ v_save, const float* __restrict__ g_save, const float* __restrict__ b_save,
+        int rows, __nv_bfloat16* __restrict__ y_out, float* __restrict__ state_out) {
+    glm_pdl::enter();
+    step_lazy_kernel_body<16, 16, true>(
+        H, state_in, prev_k, prev_v, prev_g, prev_b, prev_rows,
+        q_in, k_save, v_save, g_save, b_save, rows, y_out, state_out);
+}
+
 extern "C" __global__ void __launch_bounds__(128) tf_glm_kda_out(
         int H, const __nv_bfloat16* __restrict__ y_in, const __nv_bfloat16* __restrict__ G, int g_stride,
         const __nv_bfloat16* __restrict__ norm_w, float eps, __nv_bfloat16* __restrict__ out) {
     glm_pdl::enter();
     out_kernel_body(H, y_in, G, g_stride, norm_w, eps, out);
+}
+
+extern "C" __global__ void __launch_bounds__(128) tf_glm_kda_out_save(
+        int H, const __nv_bfloat16* __restrict__ y_in, const __nv_bfloat16* __restrict__ G, int g_stride,
+        const __nv_bfloat16* __restrict__ norm_w, float eps, __nv_bfloat16* __restrict__ out,
+        const float* __restrict__ k_src, const __nv_bfloat16* __restrict__ v_src,
+        const float* __restrict__ g_src, const float* __restrict__ b_src,
+        float* __restrict__ k_dst, __nv_bfloat16* __restrict__ v_dst,
+        float* __restrict__ g_dst, float* __restrict__ b_dst) {
+    glm_pdl::enter();
+    out_save_kernel_body(H, y_in, G, g_stride, norm_w, eps, out, k_src, v_src, g_src, b_src, k_dst, v_dst, g_dst, b_dst);
 }

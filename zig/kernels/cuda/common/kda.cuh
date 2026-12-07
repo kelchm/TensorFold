@@ -368,6 +368,108 @@ __device__ __forceinline__ void step_kernel_body(
     }
 }
 
+// Lazy-commit decode step: replay previous round's kept rows from state_in, materialize the committed state to
+// state_out, then advance the new verify window in registers without writing speculative end-of-window state.
+template <int WARPS, int TR, bool SWAP = false>
+__device__ __forceinline__ void step_lazy_kernel_body(
+        int H, const float* __restrict__ state_in,
+        const float* __restrict__ prev_k, const __nv_bfloat16* __restrict__ prev_v,
+        const float* __restrict__ prev_g, const float* __restrict__ prev_b, int prev_rows,
+        const float* __restrict__ q_in, const float* __restrict__ k_save,
+        const __nv_bfloat16* __restrict__ v_save, const float* __restrict__ g_save, const float* __restrict__ b_save,
+        int rows, __nv_bfloat16* __restrict__ y_out, float* __restrict__ state_out) {
+    constexpr int NT = WARPS * 32, VR = WARPS * 4;
+    const int h = SWAP ? blockIdx.y : blockIdx.x;
+    const int part = SWAP ? blockIdx.x : blockIdx.y;
+    const int v0 = part * VR;
+    const int lw = threadIdx.x >> 5, lane = threadIdx.x & 31, warp = part * WARPS + lw;
+    __shared__ __align__(16) float kt[TR][DK];
+    __shared__ __align__(16) float qt[TR][DK];
+    __shared__ __align__(16) float gt[TR][DK];
+    __shared__ __align__(16) float vt[TR][VR];
+    __shared__ __align__(16) __nv_bfloat16 yt[TR][VR];
+    __shared__ float bt[TR];
+    float s[4][4];
+    const size_t sbase = (size_t)h * DV * DK;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float4 sv = *reinterpret_cast<const float4*>(state_in + sbase + (size_t)(warp * 4 + j) * DK + lane * 4);
+        s[j][0] = sv.x; s[j][1] = sv.y; s[j][2] = sv.z; s[j][3] = sv.w;
+    }
+    for (int r0 = 0; r0 < prev_rows; r0 += TR) {
+        const int n = prev_rows - r0 < TR ? prev_rows - r0 : TR;
+        __syncthreads();
+        for (int x = threadIdx.x; x < n * (DK / 4); x += NT) {
+            const int rr = x / (DK / 4), c4 = x % (DK / 4);
+            const size_t base = ((size_t)(r0 + rr) * H + h) * DK + c4 * 4;
+            reinterpret_cast<float4*>(kt[rr])[c4] = *reinterpret_cast<const float4*>(prev_k + base);
+            reinterpret_cast<float4*>(gt[rr])[c4] = *reinterpret_cast<const float4*>(prev_g + base);
+        }
+        for (int x = threadIdx.x; x < n * VR; x += NT) {
+            const int rr = x / VR, c = x % VR;
+            vt[rr][c] = __bfloat162float(prev_v[((size_t)(r0 + rr) * H + h) * DV + v0 + c]);
+        }
+        if (threadIdx.x < n) bt[threadIdx.x] = prev_b[(r0 + threadIdx.x) * H + h];
+        __syncthreads();
+        for (int rr = 0; rr < n; ++rr) {
+            const float4 k4 = reinterpret_cast<const float4*>(kt[rr])[lane];
+            const float4 g4 = reinterpret_cast<const float4*>(gt[rr])[lane];
+            const float4 v4 = reinterpret_cast<const float4*>(vt[rr])[lw];
+            float kk[4] = {k4.x, k4.y, k4.z, k4.w};
+            float gg[4] = {g4.x, g4.y, g4.z, g4.w}, vv[4] = {v4.x, v4.y, v4.z, v4.w};
+            update4(s, kk, gg, vv, bt[rr], lane);
+        }
+    }
+    if (state_out != nullptr && prev_rows > 0) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            *reinterpret_cast<float4*>(state_out + sbase + (size_t)(warp * 4 + j) * DK + lane * 4) =
+                make_float4(s[j][0], s[j][1], s[j][2], s[j][3]);
+    }
+    for (int r0 = 0; r0 < rows; r0 += TR) {
+        const int n = rows - r0 < TR ? rows - r0 : TR;
+        __syncthreads();
+        for (int x = threadIdx.x; x < n * (DK / 4); x += NT) {
+            const int rr = x / (DK / 4), c4 = x % (DK / 4);
+            const size_t base = ((size_t)(r0 + rr) * H + h) * DK + c4 * 4;
+            reinterpret_cast<float4*>(kt[rr])[c4] = *reinterpret_cast<const float4*>(k_save + base);
+            reinterpret_cast<float4*>(qt[rr])[c4] = *reinterpret_cast<const float4*>(q_in + base);
+            reinterpret_cast<float4*>(gt[rr])[c4] = *reinterpret_cast<const float4*>(g_save + base);
+        }
+        for (int x = threadIdx.x; x < n * VR; x += NT) {
+            const int rr = x / VR, c = x % VR;
+            vt[rr][c] = __bfloat162float(v_save[((size_t)(r0 + rr) * H + h) * DV + v0 + c]);
+        }
+        if (threadIdx.x < n) bt[threadIdx.x] = b_save[(r0 + threadIdx.x) * H + h];
+        __syncthreads();
+        for (int rr = 0; rr < n; ++rr) {
+            const float4 k4 = reinterpret_cast<const float4*>(kt[rr])[lane];
+            const float4 q4 = reinterpret_cast<const float4*>(qt[rr])[lane];
+            const float4 g4 = reinterpret_cast<const float4*>(gt[rr])[lane];
+            const float4 v4 = reinterpret_cast<const float4*>(vt[rr])[lw];
+            float kk[4] = {k4.x, k4.y, k4.z, k4.w}, qq[4] = {q4.x, q4.y, q4.z, q4.w};
+            float gg[4] = {g4.x, g4.y, g4.z, g4.w}, vv[4] = {v4.x, v4.y, v4.z, v4.w};
+            update4(s, kk, gg, vv, bt[rr], lane);
+            float part_o[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float o = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) o = o + s[j][i] * qq[i];
+                part_o[j] = o;
+            }
+            const float o = warp_sum4(part_o, lane);
+            if ((lane & 7) == 0) yt[rr][lw * 4 + (lane >> 3)] = __float2bfloat16_rn(o);
+        }
+        __syncthreads();
+        for (int x = threadIdx.x; x < n * (VR / 4); x += NT) {
+            const int rr = x / (VR / 4), c4 = x % (VR / 4);
+            *reinterpret_cast<uint2*>(y_out + ((size_t)(r0 + rr) * H + h) * DV + v0 + c4 * 4) =
+                reinterpret_cast<const uint2*>(yt[rr])[c4];
+        }
+    }
+}
+
 // Block (row, head), 128 threads: the gated RMSNorm of the read-out.
 __device__ __forceinline__ void out_kernel_body(
         int H, const __nv_bfloat16* __restrict__ y_in, const __nv_bfloat16* __restrict__ G, int g_stride,
@@ -388,6 +490,23 @@ __device__ __forceinline__ void out_kernel_body(
     const float yw = __bfloat162float(norm_w[t]) * yn;
     const float gate = __bfloat162float(G[(size_t)r * g_stride + h * DV + t]);
     out[(size_t)r * H * DV + h * DV + t] = __float2bfloat16_rn(yw * sigmoidf_(gate));
+}
+
+// Gated RMSNorm plus L2-hot copy of the current window's saved k/v/g/b into the sequence's save slots.
+__device__ __forceinline__ void out_save_kernel_body(
+        int H, const __nv_bfloat16* __restrict__ y_in, const __nv_bfloat16* __restrict__ G, int g_stride,
+        const __nv_bfloat16* __restrict__ norm_w, float eps, __nv_bfloat16* __restrict__ out,
+        const float* __restrict__ k_src, const __nv_bfloat16* __restrict__ v_src,
+        const float* __restrict__ g_src, const float* __restrict__ b_src,
+        float* __restrict__ k_dst, __nv_bfloat16* __restrict__ v_dst,
+        float* __restrict__ g_dst, float* __restrict__ b_dst) {
+    out_kernel_body(H, y_in, G, g_stride, norm_w, eps, out);
+    const int r = blockIdx.x, h = blockIdx.y, t = threadIdx.x;
+    const size_t base = ((size_t)r * H + h) * DK;
+    k_dst[base + t] = k_src[base + t];
+    v_dst[base + t] = v_src[base + t];
+    g_dst[base + t] = g_src[base + t];
+    if (t == 0) b_dst[r * H + h] = b_src[r * H + h];
 }
 
 }  // namespace

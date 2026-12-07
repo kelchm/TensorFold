@@ -51,6 +51,7 @@ pub fn keepAs(e: anytype, id: u64) !void {
     if (e.snaps.contains(id)) return error.StateKept;
     if (e.cur.st.pending != 0 or e.cur.st.mtp_len > e.cur.st.pos + @import("cuda_state.zig").window_rows)
         return error.NotAtMark;
+    try e.cur.st.flushDeferred(&e.m.kda, e.stream);
     const pool = if (e.snap_pages) |*p| p else return error.NoSnapshotCache;
     const hold = holdOf(e);
     const head = if (e.mtp) e.cur.st.mtp_len else null;
