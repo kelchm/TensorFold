@@ -188,6 +188,14 @@ pub const Forward = struct {
         try glue.hcPre(f.set(), f.stream, b.x, hc.fn_w, hc.base, hc.scale, norm, b.normed, b.xs, b.post, b.comb, b.hcpart, c.eps, c.hc_eps, c.sinkhorn, rows, c.hidden, c.hc);
     }
 
+    fn postPre(f: *const Forward, r: Rank, hc: weights.Hc, norm: glue.Norm, rows: usize) !void {
+        const stamp = prof_mod.span(f.prof, f.stream, .glue);
+        defer stamp.end();
+        const c = &r.w.config;
+        const b = r.b;
+        try glue.hcPostPre(f.set(), f.stream, b.x, b.gathered, b.post, b.comb, hc.fn_w, hc.base, hc.scale, norm, b.normed, b.xs, b.post, b.comb, b.hcpart, c.eps, c.hc_eps, c.sinkhorn, rows, c.hidden, c.hc);
+    }
+
     fn post(f: *const Forward, r: Rank, rows: usize) !void {
         const stamp = prof_mod.span(f.prof, f.stream, .glue);
         defer stamp.end();
@@ -394,33 +402,47 @@ pub const Forward = struct {
     fn whole(f: *const Forward, R: usize) !void {
         const c = &f.ranks[0].w.config;
         const pf = f.prefetch();
+        const fuse_hc = f.ranks.len == 1 and f.ranks[0].w.share.world == 1 and R >= 64 and c.hidden == 4096 and c.hc == 4;
         var li: usize = 0;
         var di: usize = 0;
-        for (f.ranks[0].w.layers, 0..) |_, j| {
+        const layers = f.ranks[0].w.layers;
+        if (fuse_hc and layers.len > 0) {
+            prof_mod.context(f.prof, 0, null, .mixer);
+            try f.pre(f.ranks[0], layers[0].attn_hc, layers[0].in_norm, R);
+        }
+        for (layers, 0..) |_, j| {
             prof_mod.context(f.prof, j, null, .mixer);
             for (f.ranks) |r| {
                 const l = r.w.layers[j];
-                try f.pre(r, l.attn_hc, l.in_norm, R);
+                if (!fuse_hc) try f.pre(r, l.attn_hc, l.in_norm, R);
                 if (r.segs.len > 0) try shared.mixer(f, r, l, li, di, R, slot(r, R)) else try f.mixer(r, l, li, di, R, @min(latent.chunksFor(r.st.pos + R), r.b.nch), slot(r, R));
             }
-            if (f.prof) |p| p.mark(f.stream, if (f.ranks[0].w.layers[j].mixer == .kda) .kda else .mla);
+            if (f.prof) |p| p.mark(f.stream, if (layers[j].mixer == .kda) .kda else .mla);
             if (pf) |p| if (f.ranks[0].w.share.world > 1 or R <= 4) try p.fork(f.stream, j, .f);
             try f.resolve(R);
             if (f.prof) |p| p.mark(f.stream, .gather_a);
             prof_mod.context(f.prof, j, null, .ffn);
             for (f.ranks) |r| {
                 const l = r.w.layers[j];
-                try f.post(r, R);
-                try f.pre(r, l.ffn_hc, l.post_norm, R);
+                if (fuse_hc) {
+                    try f.postPre(r, l.ffn_hc, l.post_norm, R);
+                } else {
+                    try f.post(r, R);
+                    try f.pre(r, l.ffn_hc, l.post_norm, R);
+                }
                 try f.ffn(r, l, R, slot(r, R));
             }
-            if (f.prof) |p| p.mark(f.stream, if (f.ranks[0].w.layers[j].ffn == .dense) .dense else .shared); // MoE: its fill
+            if (f.prof) |p| p.mark(f.stream, if (layers[j].ffn == .dense) .dense else .shared); // MoE: its fill
             if (pf) |p| try p.fork(f.stream, j, .n);
             try f.resolve(R);
-            for (f.ranks) |r| try f.post(r, R);
+            if (fuse_hc and j + 1 < layers.len) {
+                try f.postPre(f.ranks[0], layers[j + 1].attn_hc, layers[j + 1].in_norm, R);
+            } else {
+                for (f.ranks) |r| try f.post(r, R);
+            }
             if (f.taps) |t| try t.at(f.stream, j, f.ranks[0].b.x, 0, R);
             if (f.prof) |p| p.mark(f.stream, .gather_b);
-            switch (f.ranks[0].w.layers[j].mixer) {
+            switch (layers[j].mixer) {
                 .kda => li += 1,
                 .mla => di += 1,
             }

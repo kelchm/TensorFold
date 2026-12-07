@@ -55,6 +55,26 @@ extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k8_m8(tf_
     tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 8, 8>(a, blockIdx.x, blockIdx.y, blockIdx.z, a.xdiv);
 }
 
+// Fused down-projection variants (sk==1): apply fwht128 + svh_d and write directly to y_out (skips z & down_slots_strided).
+extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k4_down(tf_exl3::GroupedDownArgs a) {
+    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 4, 16, tf_exl3::GroupedDownArgs, true>(a, blockIdx.x, blockIdx.y, blockIdx.z, a.xdiv);
+}
+extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k6_down(tf_exl3::GroupedDownArgs a) {
+    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 6, 16, tf_exl3::GroupedDownArgs, true>(a, blockIdx.x, blockIdx.y, blockIdx.z, a.xdiv);
+}
+extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k8_down(tf_exl3::GroupedDownArgs a) {
+    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 8, 16, tf_exl3::GroupedDownArgs, true>(a, blockIdx.x, blockIdx.y, blockIdx.z, a.xdiv);
+}
+extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k4_m8_down(tf_exl3::GroupedDownArgs a) {
+    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 4, 8, tf_exl3::GroupedDownArgs, true>(a, blockIdx.x, blockIdx.y, blockIdx.z, a.xdiv);
+}
+extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k6_m8_down(tf_exl3::GroupedDownArgs a) {
+    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 6, 8, tf_exl3::GroupedDownArgs, true>(a, blockIdx.x, blockIdx.y, blockIdx.z, a.xdiv);
+}
+extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k8_m8_down(tf_exl3::GroupedDownArgs a) {
+    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 8, 8, tf_exl3::GroupedDownArgs, true>(a, blockIdx.x, blockIdx.y, blockIdx.z, a.xdiv);
+}
+
 namespace tf_exl3 {
 
 // Grouping in one block: distinct experts (< E) in id order, members row * 32 + slot in row order, -1 after the last.
@@ -567,9 +587,13 @@ __device__ __forceinline__ void prompt_down(const half* __restrict__ Xd, const u
 #pragma unroll
                 for (int j = 0; j < 4; ++j) v[j] = Ed[(size_t)i * DN_ES + blk * 128 + 4 * lane + j];
                 fwht128(v, lane);
+                const half* sv = svh_d + (size_t)e * D + n;
                 float* o = y + (size_t)p * D + n;
-#pragma unroll
-                for (int j = 0; j < 4; ++j) o[j] = v[j] * HAD_SCALE * __half2float(svh_d[(size_t)e * D + n + j]);
+                *reinterpret_cast<float4*>(o) = make_float4(
+                    v[0] * HAD_SCALE * __half2float(sv[0]),
+                    v[1] * HAD_SCALE * __half2float(sv[1]),
+                    v[2] * HAD_SCALE * __half2float(sv[2]),
+                    v[3] * HAD_SCALE * __half2float(sv[3]));
             }
         }
     }

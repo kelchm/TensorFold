@@ -38,6 +38,24 @@ struct GroupedKArgs {
     int k, n, p, sk, maxm, slots, nexp_max, mats, ns, standard, skip, xdiv;
 };
 
+// Flat struct for fused down-projection decode kernels (sk==1): applies fwht128 + svh_d and writes y_out directly.
+struct GroupedDownArgs {
+    const half* x0;
+    const half* x1;
+    const long long* tp0;
+    const long long* tp1;
+    const int* k2_0;
+    const int* k2_1;
+    const int* uids;
+    const int* ucount;
+    const int* members;
+    float* z;
+    int k, n, p, sk, maxm, slots, nexp_max, mats, ns, standard, skip, xdiv;
+    const half* svh_d;
+    float* y_out;
+    int y_slot_stride, pad;
+};
+
 // How a warp reads its k tiles: main's loop, or a tile ahead (sm_120 up); SKIP and STALE are the contract's faults.
 enum Load : int { PLAIN = 0, AHEAD = 1, SKIP = 2, STALE = 3 };
 
@@ -154,7 +172,7 @@ __device__ __forceinline__ void warp_tiles(const uint32_t* T, int ntiles, int kt
 
 // Program (expert u, n block, split, member tile): MR members (16, or 8 for decode <=8 rows) times W_q over K, summed in warp order.
 // FIXED_K2: 0 for runtime dispatch from k2_0/k2_1; >0 for compile-time specialized width (fewer regs, higher occupancy).
-template <int CB, int NT, int W, int LOAD, int FIXED_K2 = 0, int MR = 16, typename ArgsT = GroupedArgs>
+template <int CB, int NT, int W, int LOAD, int FIXED_K2 = 0, int MR = 16, typename ArgsT = GroupedArgs, bool FUSE_DOWN = false>
 __device__ __forceinline__ void grouped_body(const ArgsT a, int u, int nblock, int zz, int xdiv_arg = 1) {
     if constexpr (FIXED_K2 > 0) {
         qmm_frag::grid_launch();
@@ -252,6 +270,68 @@ __device__ __forceinline__ void grouped_body(const ArgsT a, int u, int nblock, i
             red[warp][g][col + 1] = acc[i][h][1];
         }
     __syncthreads();
+    if constexpr (FUSE_DOWN) {
+        // Fused down epilogue (sk==1, mat==0): sum across W warps, fwht128, scale by svh_d, write float4 directly to y_out!
+        for (int row = warp; row < RED_R; row += W) {
+            const int p = rows_sh[row];
+            if (p < 0) break;
+            float v[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float s = red[0][row][lane * 4 + j];
+#pragma unroll
+                for (int w = 1; w < W; ++w) s += red[w][row][lane * 4 + j];
+                v[j] = s;
+            }
+            fwht128(v, lane);
+            const int rr = p / a.slots, s_idx = p % a.slots;
+            const int col = nt0 * 16 + lane * 4;
+            float* dst = a.y_out + ((size_t)rr * a.y_slot_stride + s_idx) * a.n + col;
+            const half* sv = a.svh_d + (size_t)e * a.n + col;
+            *reinterpret_cast<float4*>(dst) = make_float4(
+                v[0] * HAD_SCALE * __half2float(sv[0]),
+                v[1] * HAD_SCALE * __half2float(sv[1]),
+                v[2] * HAD_SCALE * __half2float(sv[2]),
+                v[3] * HAD_SCALE * __half2float(sv[3]));
+        }
+        if constexpr (MR == 16) {
+            if (has_hi) {
+                __syncthreads();
+#pragma unroll
+                for (int i = 0; i < NT; ++i)
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        const int col = i * 16 + h * 8 + 2 * t;
+                        red[warp][g][col] = acc[i][h][2];
+                        red[warp][g][col + 1] = acc[i][h][3];
+                    }
+                __syncthreads();
+                for (int row = warp; row < RED_R; row += W) {
+                    const int p = rows_sh[row + 8];
+                    if (p < 0) break;
+                    float v[4];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float s = red[0][row][lane * 4 + j];
+#pragma unroll
+                        for (int w = 1; w < W; ++w) s += red[w][row][lane * 4 + j];
+                        v[j] = s;
+                    }
+                    fwht128(v, lane);
+                    const int rr = p / a.slots, s_idx = p % a.slots;
+                    const int col = nt0 * 16 + lane * 4;
+                    float* dst = a.y_out + ((size_t)rr * a.y_slot_stride + s_idx) * a.n + col;
+                    const half* sv = a.svh_d + (size_t)e * a.n + col;
+                    *reinterpret_cast<float4*>(dst) = make_float4(
+                        v[0] * HAD_SCALE * __half2float(sv[0]),
+                        v[1] * HAD_SCALE * __half2float(sv[1]),
+                        v[2] * HAD_SCALE * __half2float(sv[2]),
+                        v[3] * HAD_SCALE * __half2float(sv[3]));
+                }
+            }
+        }
+        return;
+    }
     for (int idx = threadIdx.x; idx < RED_R * NT * 16; idx += W * 32) {
         const int row = idx / (NT * 16), col = idx % (NT * 16);
         const int r = rows_sh[row];

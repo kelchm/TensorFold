@@ -118,6 +118,12 @@ pub const Experts = struct {
     grouped_mcg_k4_m8: Function = undefined, // specialized mcg 2-bit with xdiv (MR=8, rows<=8)
     grouped_mcg_k6_m8: Function = undefined, // specialized mcg 3-bit with xdiv (MR=8, rows<=8)
     grouped_mcg_k8_m8: Function = undefined, // specialized mcg 4-bit with xdiv (MR=8, rows<=8)
+    grouped_mcg_k4_down: Function = undefined, // fused down epilogue (sk==1, MR=16)
+    grouped_mcg_k6_down: Function = undefined,
+    grouped_mcg_k8_down: Function = undefined,
+    grouped_mcg_k4_m8_down: Function = undefined, // fused down epilogue (sk==1, MR=8)
+    grouped_mcg_k6_m8_down: Function = undefined,
+    grouped_mcg_k8_m8_down: Function = undefined,
     gateup_sk_env: u32 = 0, // TF_EXL3_GATEUP_SK override (0: auto)
     pdl: bool = false, // dependent launches for specialized/strided EXL3 kernels
     group_strided: Function = undefined,
@@ -159,6 +165,12 @@ pub const Experts = struct {
         e.grouped_mcg_k4_m8 = try e.mod.function("tf_exl3_grouped_1_k4_m8");
         e.grouped_mcg_k6_m8 = try e.mod.function("tf_exl3_grouped_1_k6_m8");
         e.grouped_mcg_k8_m8 = try e.mod.function("tf_exl3_grouped_1_k8_m8");
+        e.grouped_mcg_k4_down = try e.mod.function("tf_exl3_grouped_1_k4_down");
+        e.grouped_mcg_k6_down = try e.mod.function("tf_exl3_grouped_1_k6_down");
+        e.grouped_mcg_k8_down = try e.mod.function("tf_exl3_grouped_1_k8_down");
+        e.grouped_mcg_k4_m8_down = try e.mod.function("tf_exl3_grouped_1_k4_m8_down");
+        e.grouped_mcg_k6_m8_down = try e.mod.function("tf_exl3_grouped_1_k6_m8_down");
+        e.grouped_mcg_k8_m8_down = try e.mod.function("tf_exl3_grouped_1_k8_m8_down");
         if (std.c.getenv("TF_EXL3_GATEUP_SK")) |raw| {
             const v = std.fmt.parseInt(u32, std.mem.span(raw), 10) catch 0;
             if (v == 1 or v == 2 or v == 4) e.gateup_sk_env = v;
@@ -306,6 +318,26 @@ pub const Experts = struct {
         dn.add(@as(i32, 0));
         dn.add(@as(i32, 0));
         dn.add(@as(i32, -1));
+        const fusedDownFn = struct {
+            fn f(ex: *const Experts, cb: Codebook, k2: u32, use_m8: bool) ?Function {
+                if (cb != .mcg) return null;
+                return switch (k2) {
+                    4 => if (use_m8) ex.grouped_mcg_k4_m8_down else ex.grouped_mcg_k4_down,
+                    6 => if (use_m8) ex.grouped_mcg_k6_m8_down else ex.grouped_mcg_k6_down,
+                    8 => if (use_m8) ex.grouped_mcg_k8_m8_down else ex.grouped_mcg_k8_down,
+                    else => null,
+                };
+            }
+        }.f;
+        const dn_fused = if (d_sk == 1) fusedDownFn(e, l.codebook, ws.d, m8) else null;
+        if (dn_fused) |f| {
+            dn.add(@as(i32, 1));
+            dn.add(l.svh_d);
+            dn.add(y_out);
+            dn.add(i32d(y_slot_stride));
+            dn.add(@as(i32, 0));
+            return launch_.launch(f, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / 128), .z = @intCast(mt) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = e.pdl }, s, &dn);
+        }
         if (dn_fixed) |f| {
             dn.add(@as(i32, 1));
             try launch_.launch(f, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / 128), .z = @intCast(d_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = e.pdl }, s, &dn);

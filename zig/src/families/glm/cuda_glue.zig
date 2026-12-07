@@ -32,7 +32,9 @@ pub const Kernels = struct {
     stream_mean: cuda.Function,
     rank_sum: cuda.Function,
     hc_post: cuda.Function,
+    hc_post_partial: cuda.Function,
     combine: cuda.Function,
+    combine_shared: cuda.Function,
     slice_sum: cuda.Function,
     top1: cuda.Function,
     top1_sums: cuda.Function,
@@ -221,6 +223,13 @@ pub fn combine(set: Set, stream: cuda.Stream, y: u64, y_f32: bool, wts: u64, out
     try rows8Launch(set.glue.combine, stream, &a, rows, d, .{ y, out });
 }
 
+/// glue.combine + shared slot read directly from sy (fp32 [rows][d]): skips tf_glm_put_slot copy.
+pub fn combineShared(set: Set, stream: cuda.Stream, y: u64, y_f32: bool, sy: u64, wts: u64, out: u64, rows: usize, d: usize, slots: usize) !void {
+    var a: cuda.Args = .{};
+    inline for (.{ y, @as(c_int, @intFromBool(y_f32)), sy, wts, out, i64of(d), cint(slots) }) |v| a.add(v);
+    try rows8Launch(set.glue.combine_shared, stream, &a, rows, d, .{ y, sy, out });
+}
+
 /// K blocks of the hyper-connection mixing dots (glue.HC_BLOCKS): fixed by the shape, like the router's slices.
 pub const hc_blocks = 16;
 
@@ -241,6 +250,21 @@ pub fn hcPre(set: Set, stream: cuda.Stream, x: u64, fn_w: u64, base: u64, scale:
         a.add(i64of(rows));
         try cuda_pdl.launch(set.glue.hc_partial, .{ .grid = .{ .x = cdiv(rows, 4), .y = hc_blocks }, .block = .{ .x = 128 } }, stream, &a);
     }
+    const f, const w = switch (norm) {
+        .bf16 => |p| .{ set.glue.hc_finish, p },
+        .f32 => |p| .{ set.glue.hc_finish_f32w, p },
+    };
+    var b: cuda.Args = .{};
+    inline for (.{ x, part, base, scale, w, out, xs, post, comb, eps, hc_eps, @as(c_int, hc_blocks), cint(iters) }) |v| b.add(v);
+    try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, stream, &b);
+}
+
+/// Fused hc_post + hc_pre for TP=1 prefill (world==1, S=4, D=4096): skips redundant global reads of x in hc_partial.
+pub fn hcPostPre(set: Set, stream: cuda.Stream, x: u64, g: u64, prev_post: u64, prev_comb: u64, fn_w: u64, base: u64, scale: u64, norm: Norm, out: u64, xs: u64, post: u64, comb: u64, part: u64, eps: f32, hc_eps: f32, iters: usize, rows: usize, d: usize, s: usize) !void {
+    if (d != 4096 or s != 4) return error.HcShape;
+    var a: cuda.Args = .{};
+    inline for (.{ x, x, g, prev_post, prev_comb, fn_w, part, i64of(d), i64of(rows) }) |v| a.add(v);
+    try cuda_pdl.launch(set.glue.hc_post_partial, .{ .grid = .{ .x = cdiv(rows, 4), .y = 4 }, .block = .{ .x = 128 } }, stream, &a);
     const f, const w = switch (norm) {
         .bf16 => |p| .{ set.glue.hc_finish, p },
         .f32 => |p| .{ set.glue.hc_finish_f32w, p },

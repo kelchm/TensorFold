@@ -244,3 +244,105 @@ extern "C" __global__ void __launch_bounds__(256)
   glm_pdl::enter();
   glm_hc::finish(x, part, base, scale, nw, out, xs, post, comb, eps, hc_eps, nb, iters);
 }
+
+// Fused hc_post + hc_partial for TP=1 prefill (world==1, S=4, D=4096, nb=16): writes xout and computes
+// all 4 K-blocks b = s*4 + blockIdx.y of 24 dots + sum-of-squares from shared memory (zero extra reads of x!).
+extern "C" __global__ void __launch_bounds__(128)
+    tf_glm_hc_post_partial(const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ xout,
+                           const float* __restrict__ g, const float* __restrict__ post, const float* __restrict__ comb,
+                           const __nv_bfloat16* __restrict__ fn, float* __restrict__ part, int64_t d, int64_t rows) {
+  glm_pdl::enter();
+  constexpr int R = 4, S = 4, NB = 16, KB = 1024;
+  const int64_t r0 = (int64_t)blockIdx.x * R, by = blockIdx.y;
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+  const int64_t c = (by * 128 + t) * 8;
+  const int c_dot = t & 15, m0 = (t >> 4) & 7;
+  const int64_t wide = S * d;
+
+  __shared__ __align__(16) __nv_bfloat16 xall[R][S][KB];  // 32 KiB
+  __shared__ float smem_ss[R][S][4];
+
+  for (int q = 0; q < R; ++q) {
+    const int64_t r = r0 + q;
+    if (r >= rows) break;
+    float branch[8];
+    glm_glue::ld8(g + r * d + c, branch);
+    float xv[S][8];
+#pragma unroll
+    for (int s = 0; s < S; ++s) glm_glue::ld8(x + r * S * d + s * d + c, xv[s]);
+#pragma unroll
+    for (int s = 0; s < S; ++s) {
+      const float* cm = comb + r * 16 + s;
+      const float c0 = cm[0], c1 = cm[4], c2 = cm[8], c3 = cm[12], p = post[r * 4 + s];
+      uint4 ou;
+      __nv_bfloat16* oh = reinterpret_cast<__nv_bfloat16*>(&ou);
+      float ss_loc = 0.0f;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        float m = __fmul_rn(xv[1][j], c1);
+        m = __fmaf_rn(xv[0][j], c0, m);
+        m = __fmaf_rn(xv[2][j], c2, m);
+        m = __fmaf_rn(xv[3][j], c3, m);
+        const __nv_bfloat16 ov = __float2bfloat16_rn(__fmaf_rn(rbf(branch[j]), p, m));
+        oh[j] = ov;
+        const float f = bf(ov);
+        ss_loc = __fmaf_rn(f, f, ss_loc);
+      }
+      *reinterpret_cast<uint4*>(xout + r * S * d + s * d + c) = ou;
+      *reinterpret_cast<uint4*>(xall[q][s] + t * 8) = ou;
+      for (int o = 16; o > 0; o >>= 1) ss_loc += __shfl_xor_sync(0xffffffffu, ss_loc, o);
+      if (lane == 0) smem_ss[q][s][warp] = ss_loc;
+    }
+  }
+  __syncthreads();
+  if (t < R * S) {
+    const int q = t >> 2, s = t & 3;
+    if (r0 + q < rows) {
+      part[((r0 + q) * NB + s * 4 + by) * 32 + 24] =
+          (smem_ss[q][s][0] + smem_ss[q][s][2]) + (smem_ss[q][s][1] + smem_ss[q][s][3]);
+    }
+  }
+  for (int s = 0; s < S; ++s) {
+    const int64_t b = s * 4 + by;
+    float acc[R][3] = {};
+    for (int step = 0; step < KB / 128; ++step) {
+      const int64_t base = b * KB + step * 128;
+      float xf[R][8];
+#pragma unroll
+      for (int q = 0; q < R; ++q) {
+        if (r0 + q < rows) {
+          const uint4 ux = *reinterpret_cast<const uint4*>(xall[q][s] + step * 128 + c_dot * 8);
+          const __nv_bfloat16* hx = reinterpret_cast<const __nv_bfloat16*>(&ux);
+#pragma unroll
+          for (int j = 0; j < 8; ++j) xf[q][j] = bf(hx[j]);
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < 3; ++i) {
+        const uint4 uw = __ldg(reinterpret_cast<const uint4*>(fn + (int64_t)(m0 + 8 * i) * wide + base + c_dot * 8));
+        const __nv_bfloat16* hw = reinterpret_cast<const __nv_bfloat16*>(&uw);
+        float wf[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) wf[j] = bf(hw[j]);
+#pragma unroll
+        for (int q = 0; q < R; ++q) {
+          float d0 = __fmul_rn(xf[q][1], wf[1]);
+          d0 = __fmaf_rn(xf[q][0], wf[0], d0);
+#pragma unroll
+          for (int j = 2; j < 8; ++j) d0 = __fmaf_rn(xf[q][j], wf[j], d0);
+          for (int o = 8; o > 0; o >>= 1) d0 = d0 + __shfl_xor_sync(0xffffffffu, d0, o);
+          acc[q][i] = acc[q][i] + d0;
+        }
+      }
+    }
+    for (int q = 0; q < R; ++q) {
+      if (r0 + q >= rows) break;
+      float* out = part + ((r0 + q) * NB + b) * 32;
+      if (c_dot == 0) {
+        out[m0] = acc[q][0];
+        out[m0 + 8] = acc[q][1];
+        out[m0 + 16] = acc[q][2];
+      }
+    }
+  }
+}
