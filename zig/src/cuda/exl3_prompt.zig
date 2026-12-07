@@ -79,10 +79,13 @@ pub const Kernels = struct {
     down_k6_m1: Function, // 3-bit down (128 cols/CTA, MT_W=1, TBK=64)
     down_k6_m1_atomic: Function, // 3-bit down column-grouped FP32 atomicAdd directly into sy (skips 8-slot ey)
     gateup_k4: Function, // 2-bit gate and up, gateup's arguments (49.2 KiB dynamic SMEM)
+    gateup_k4_shx: Function, // specialized 2-bit shared-X gate/up (K%64==0, act_mode=0, limit=0, optional contig Xd)
     down_k4: Function, // 2-bit down, down's arguments
     pub fn resolve(mod: Module) !Kernels {
         const gu_k4 = try mod.function("tf_exl3_prompt_gu_k4");
         try gu_k4.allowDynamicShared(49152);
+        const gu_k4_shx = try mod.function("tf_exl3_prompt_gu_k4_shx");
+        try gu_k4_shx.allowDynamicShared(49152);
         return .{
             .rotate = try mod.function("tf_exl3_prompt_rotate"),
             .gateup = try mod.function("tf_exl3_prompt_gu"),
@@ -92,6 +95,7 @@ pub const Kernels = struct {
             .down_k6_m1 = try mod.function("tf_exl3_prompt_down_k6_m1"),
             .down_k6_m1_atomic = try mod.function("tf_exl3_prompt_down_k6_m1_atomic"),
             .gateup_k4 = gu_k4,
+            .gateup_k4_shx = gu_k4_shx,
             .down_k4 = try mod.function("tf_exl3_prompt_down_k4"),
         };
     }
@@ -117,15 +121,22 @@ pub const Kernels = struct {
         }
         const items = grouped.maxItems(routed_pairs, route_count, tile);
         const gu_smem: u32 = if (w.gu == 4) 49152 else 0;
-        try goSmem(if (w.gu == 4) k.gateup_k4 else if (w.gu == 6) k.gateup_k6 else k.gateup, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id });
-        if (w.d == 6 and (l.width & 63) == 0) {
-            try go(k.down_k6_m1, s, .{ l.dims / 128, items, 1 }, 256, e.pdl, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, y, i(l.width), i(l.dims), skip_id });
+        const use_shx = w.gu == 4 and l.shared_input and (l.dims & 63) == 0 and l.limit == 0.0 and l.act_mode == 0;
+        const use_m1 = w.d == 6 and (l.width & 63) == 0;
+        const contig_xd: i32 = if (use_shx and use_m1) 1 else 0;
+        if (use_shx) {
+            try goSmem(k.gateup_k4_shx, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(sc.slots), skip_id, contig_xd });
+        } else {
+            try goSmem(if (w.gu == 4) k.gateup_k4 else if (w.gu == 6) k.gateup_k6 else k.gateup, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id });
+        }
+        if (use_m1) {
+            try go(k.down_k6_m1, s, .{ l.dims / 128, items, 1 }, 256, e.pdl, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, y, i(l.width), i(l.dims), skip_id, contig_xd });
         } else {
             try go(if (w.d == 4) k.down_k4 else if (w.d == 6) k.down_k6 else k.down, s, .{ l.dims / 256, items, 1 }, 256, e.pdl, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, y, i(l.width), i(l.dims), skip_id });
         }
     }
 
-    pub fn runAtomicSy(k: Kernels, e: *const ex.Experts, router: grouped.Router, s: Stream, l: ex.Layer, x: u64, stride: usize, picks: u64, wts: u64, rows: usize, sc: Scratch, p: grouped.Plan, sy: u64, skip: ?usize) !void {
+    pub fn runAtomicSy(k: Kernels, e: *const ex.Experts, router: grouped.Router, s: Stream, l: ex.Layer, x: u64, stride: usize, picks: u64, wts: u64, rows: usize, sc: Scratch, p: grouped.Plan, sy: u64, skip: ?usize, zero_sy: bool) !void {
         if (!canAtomicSy(l) or rows == 0 or rows > sc.rows or stride < l.dims or stride > std.math.maxInt(i32)) return error.Exl3Shape;
         _ = try bytes(l, rows, sc.slots);
         if (skip) |id| if (id != l.experts or l.experts == grouped.max_experts) return error.Exl3Shape;
@@ -145,11 +156,17 @@ pub const Kernels = struct {
         }
         const items = grouped.maxItems(routed_pairs, route_count, tile);
         const gu_smem: u32 = if (w.gu == 4) 49152 else 0;
-        try goSmem(if (w.gu == 4) k.gateup_k4 else if (w.gu == 6) k.gateup_k6 else k.gateup, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id });
+        const use_shx = w.gu == 4 and l.shared_input and (l.dims & 63) == 0 and l.limit == 0.0 and l.act_mode == 0;
+        const contig_xd: i32 = if (use_shx) 1 else 0;
+        if (use_shx) {
+            try goSmem(k.gateup_k4_shx, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(sc.slots), skip_id, contig_xd });
+        } else {
+            try goSmem(if (w.gu == 4) k.gateup_k4 else if (w.gu == 6) k.gateup_k6 else k.gateup, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id });
+        }
         const groups: usize = if (rows > 2048) 4 else if (rows > 1024) 2 else 1;
         const cb_per_g: usize = (l.dims / 128) / groups;
-        try s.d.check(s.d.api.cuMemsetD32Async(sy, 0, rows * l.dims, s.handle), "cuMemsetD32Async");
-        try go(k.down_k6_m1_atomic, s, .{ cb_per_g, items, groups }, 256, e.pdl, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, wts, sy, i(l.width), i(l.dims), i(sc.slots), i(cb_per_g), skip_id });
+        if (zero_sy) try s.d.check(s.d.api.cuMemsetD32Async(sy, 0, rows * l.dims, s.handle), "cuMemsetD32Async");
+        try go(k.down_k6_m1_atomic, s, .{ cb_per_g, items, groups }, 256, e.pdl, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, wts, sy, i(l.width), i(l.dims), i(sc.slots), i(cb_per_g), skip_id, contig_xd });
     }
 };
 

@@ -93,10 +93,15 @@ pub fn block(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, x
     try fill(k.set, stream, l, s, 0, rows, out);
 }
 
+/// forward.out_proj's fill for the DSA block: o_proj of rows lo..hi (s.vn) into out [hi - lo][dims] (fp32 if wide, else bf16).
+pub fn fillOut(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, lo: usize, hi: usize, out: u64, wide: bool) !void {
+    const w = l.heads * l.dv;
+    try projection.matmul(set, stream, l.o, s.vn + lo * w * 2, w, out, s.mm_part, hi - lo, l.dims, w, wide);
+}
+
 /// forward.out_proj's fill for the DSA block: o_proj of rows lo..hi (s.vn) into out [hi - lo][dims] fp32.
 pub fn fill(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, lo: usize, hi: usize, out: u64) !void {
-    const w = l.heads * l.dv;
-    try projection.matmul(set, stream, l.o, s.vn + lo * w * 2, w, out, s.mm_part, hi - lo, l.dims, w, true);
+    return fillOut(set, stream, l, s, lo, hi, out, true);
 }
 
 /// The block up to its out_proj (s.vn holds the expanded rows).

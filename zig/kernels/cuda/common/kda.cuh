@@ -847,6 +847,8 @@ __device__ __forceinline__ void step_wy16_out_kernel_body(
             const int d = tid - 128;
             const float g_mid = g_s[7][d], g_last = g_s[C - 1][d];
             const float e_mid = __expf(g_mid), e_lm = __expf(g_last - g_mid);
+            // Precompute __expf(g_last) once per channel (kills 64x redundant SFU expf in state update, bit-identical).
+            g_s[C - 1][d] = __expf(g_last);
 #pragma unroll
             for (int rr = 0; rr < C; ++rr) {
                 const float bv = b_s[rr];
@@ -942,8 +944,8 @@ __device__ __forceinline__ void step_wy16_out_kernel_body(
         }
 #pragma unroll
         for (int kt = 0; kt < 16; ++kt) {
-            const float g0 = __expf(g_s[C - 1][kt * 8 + 2 * t]);
-            const float g1 = __expf(g_s[C - 1][kt * 8 + 2 * t + 1]);
+            const float g0 = g_s[C - 1][kt * 8 + 2 * t];
+            const float g1 = g_s[C - 1][kt * 8 + 2 * t + 1];
             s[kt][0] *= g0; s[kt][1] *= g1;
             s[kt][2] *= g0; s[kt][3] *= g1;
             const int col = kt * 8 + g;

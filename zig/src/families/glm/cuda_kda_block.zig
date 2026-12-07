@@ -70,10 +70,15 @@ pub fn block(set: glue.Set, ks: *const kda.Kernels, stream: cuda.Stream, l: Laye
     try fill(set, stream, l, s, 0, rows, out);
 }
 
+/// forward.out_proj's fill for the KDA block: o_proj of rows lo..hi (s.saves.out) into out [hi - lo][dims] (fp32 if wide, else bf16).
+pub fn fillOut(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, lo: usize, hi: usize, out: u64, wide: bool) !void {
+    const n = l.heads * kda.dk;
+    try projection.matmul(set, stream, l.o, s.saves.out + lo * n * 2, n, out, s.mm_part, hi - lo, l.dims, n, wide);
+}
+
 /// forward.out_proj's fill for the KDA block: o_proj of rows lo..hi (s.saves.out) into out [hi - lo][dims] fp32.
 pub fn fill(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, lo: usize, hi: usize, out: u64) !void {
-    const n = l.heads * kda.dk;
-    try projection.matmul(set, stream, l.o, s.saves.out + lo * n * 2, n, out, s.mm_part, hi - lo, l.dims, n, true);
+    return fillOut(set, stream, l, s, lo, hi, out, true);
 }
 
 /// The block up to its out_proj: the projections, the chain, and a prompt chunk's conv window commit.

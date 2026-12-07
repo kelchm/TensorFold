@@ -35,6 +35,7 @@ pub const Kernels = struct {
     hc_post_partial: cuda.Function,
     hc_post_partial_combine: cuda.Function,
     hc_post_partial_mma: cuda.Function,
+    hc_post_partial_mma_bf16: cuda.Function,
     hc_post_partial_combine_mma: cuda.Function,
     combine: cuda.Function,
     combine_shared: cuda.Function,
@@ -51,6 +52,7 @@ pub const Kernels = struct {
     topk: cuda.Function,
     router_tile: cuda.Function,
     router_tile_sk1: cuda.Function,
+    router_wsk8: cuda.Function,
     hc_partial: cuda.Function,
     hc_partial8: cuda.Function,
     hc_partial_dec: cuda.Function,
@@ -85,6 +87,8 @@ pub const Kernels = struct {
     chunks_32_fp8: cuda.Function,
     chunks_16_fp8_paged: cuda.Function,
     chunks_32_fp8_paged: cuda.Function,
+    chunks_16_fp8_paged_sp: cuda.Function,
+    chunks_32_fp8_paged_sp: cuda.Function,
     chunks_64_fp8_paged: cuda.Function,
     chunks_64_fp8_paged_direct: cuda.Function,
     merge: cuda.Function,
@@ -101,6 +105,8 @@ pub const Kernels = struct {
         try k.chunks_32_fp8.allowDynamicShared(chunksSmemFp8(32));
         try k.chunks_16_fp8_paged.allowDynamicShared(chunksSmemFp8(16));
         try k.chunks_32_fp8_paged.allowDynamicShared(chunksSmemFp8(32));
+        try k.chunks_16_fp8_paged_sp.allowDynamicShared(chunksSmemFp8Kt16(16));
+        try k.chunks_32_fp8_paged_sp.allowDynamicShared(chunksSmemFp8Kt16(32));
         try k.chunks_64_fp8_paged.allowDynamicShared(chunks64_fp8_smem);
         try k.chunks_64_fp8_paged_direct.allowDynamicShared(chunks64_fp8_smem);
         return k;
@@ -195,6 +201,11 @@ pub fn chunksSmem(comptime hb: u32) u32 {
 pub fn chunksSmemFp8(comptime hb: u32) u32 {
     return (hb * 512 + 32 * 512 + hb * 32) * 2 + (hb * 4 + 2 * hb) * 4;
 }
+/// Async KT=16 packed-FP8 paged small-row MLA (HB=16 -> 44,352 B = 2 CTAs/SM; HB=32 -> 59,712 B).
+pub fn chunksSmemFp8Kt16(comptime hb: u32) u32 {
+    const qkp: u32 = if (hb == 16) 3 * 16 * 16 else 32 * 16;
+    return (hb * 512 + 16 * 512) * 2 + 16 * 512 + (qkp + hb * 2 + hb * 2 + 16) * 4;
+}
 /// 64-head FP8 paged MLA chunk/direct kernels (KT=16, 512 threads, async FP8 prefetch, ps aliased with qkp): 95,296 B.
 pub const chunks64_fp8_smem: u32 = (64 * 512 + 16 * 512) * 2 + 16 * 512 + (64 * 16 + 64 * 2 + 2 * 64 + 16) * 4;
 
@@ -212,6 +223,11 @@ pub fn router(set: Set, stream: cuda.Stream, x: u64, x_stride: usize, w: u64, ou
         var a: cuda.Args = .{};
         inline for (.{ x, w, out, i64of(m), i64of(x_stride), i64of(d), i64of(ne) }) |v| a.add(v);
         return cuda_pdl.launch(set.glue.router_tile_sk1, .{ .grid = .{ .x = cdiv(m, 64), .y = cdiv(ne, 32), .z = 1 }, .block = .{ .x = 128 }, .shared = router_tile_smem }, stream, &a);
+    }
+    if (m <= 16 and ne % 8 == 0 and d % (router_ks * 64) == 0) {
+        var a: cuda.Args = .{};
+        inline for (.{ x, w, out, i64of(m), i64of(x_stride), i64of(d), i64of(ne) }) |v| a.add(v);
+        return cuda_pdl.launch(set.glue.router_wsk8, .{ .grid = .{ .x = cdiv(ne, 8), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, stream, &a);
     }
     var a: cuda.Args = .{};
     inline for (.{ x, w, part, i64of(m), i64of(x_stride), i64of(d), i64of(ne), @as(c_int, router_ks) }) |v| a.add(v);
@@ -254,8 +270,8 @@ pub fn hcPre(set: Set, stream: cuda.Stream, x: u64, fn_w: u64, base: u64, scale:
     if (d != 4096 or s != 4) return error.HcShape;
     var a: cuda.Args = .{};
     inline for (.{ x, fn_w, part, i64of(s * d), @as(c_int, hc_blocks) }) |v| a.add(v);
-    // Decode windows: rows in [4..16] read fn once on 48 CTAs (grid 16x3); rows < 4 stay on hc_partial8 (bit-identical).
-    if (rows >= 4 and rows <= 16) {
+    // Decode windows: rows in [1..32] read fn once on 48 CTAs (grid 16x3), 100% bit-identical to hc_partial8.
+    if (rows >= 1 and rows <= 32) {
         a.add(cint(rows));
         try cuda_pdl.launch(set.glue.hc_partial_dec, .{ .grid = .{ .x = hc_blocks, .y = 3 }, .block = .{ .x = 1024 } }, stream, &a);
     } else if (rows < 64) {
@@ -274,7 +290,7 @@ pub fn hcPre(set: Set, stream: cuda.Stream, x: u64, fn_w: u64, base: u64, scale:
 }
 
 var hc_mma_state: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=off, 2=on
-fn hcMmaOn() bool {
+pub fn hcMmaOn() bool {
     const v = hc_mma_state.load(.monotonic);
     if (v != 0) return v == 2;
     const on = if (std.c.getenv("TF_GLM_HC_MMA")) |s| s[0] != '0' else true;
@@ -315,7 +331,35 @@ pub fn hcPostPre(set: Set, stream: cuda.Stream, x: u64, g: u64, prev_post: u64, 
     }
 }
 
-/// Fused combineShared + hc_post + hc_pre for TP=1 MoE prefill: 384-row L2-hot strips keep xout hot in GB10 L2.
+/// Fused hc_post + hc_pre for TP=1 prefill with BF16 branch `g` (bit-identical: hc_post rounds g via rbf before FMA).
+pub fn hcPostPreBf16(set: Set, stream: cuda.Stream, x: u64, g: u64, prev_post: u64, prev_comb: u64, fn_w: u64, base: u64, scale: u64, norm: Norm, out: u64, xs: u64, post: u64, comb: u64, part: u64, eps: f32, hc_eps: f32, iters: usize, rows: usize, d: usize, s: usize) !void {
+    if (d != 4096 or s != 4) return error.HcShape;
+    const f, const w = switch (norm) {
+        .bf16 => |p| .{ set.glue.hc_finish, p },
+        .f32 => |p| .{ set.glue.hc_finish_f32w, p },
+    };
+    const strip: usize = if (rows > 256) 256 else rows;
+    var r0: usize = 0;
+    while (r0 < rows) : (r0 += strip) {
+        const nr = @min(strip, rows - r0);
+        const xr = x + r0 * s * d * 2;
+        const gr = g + r0 * d * 2;
+        const ppr = prev_post + r0 * s * 4;
+        const pcr = prev_comb + r0 * s * s * 4;
+        const or_ = out + r0 * d * 2;
+        const xsr = if (xs != 0) xs + r0 * (d / 64) * 4 else 0;
+        const pr = post + r0 * s * 4;
+        const cr = comb + r0 * s * s * 4;
+        var a: cuda.Args = .{};
+        inline for (.{ xr, xr, gr, ppr, pcr, fn_w, part, i64of(d), i64of(nr) }) |v| a.add(v);
+        try cuda_pdl.launch(set.glue.hc_post_partial_mma_bf16, .{ .grid = .{ .x = 4, .y = cdiv(nr, 16) }, .block = .{ .x = 256 } }, stream, &a);
+        var b: cuda.Args = .{};
+        inline for (.{ xr, part, base, scale, w, or_, xsr, pr, cr, eps, hc_eps, @as(c_int, hc_blocks), cint(iters) }) |v| b.add(v);
+        try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(nr) }, .block = .{ .x = 256 } }, stream, &b);
+    }
+}
+
+/// Fused combineShared + hc_post + hc_pre for TP=1 MoE prefill: 256-row L2-hot strips keep xout hot in GB10 L2.
 pub fn hcPostPreCombine(set: Set, stream: cuda.Stream, x: u64, ey: u64, y_f32: bool, sy: u64, wts: u64, slots: usize, prev_post: u64, prev_comb: u64, fn_w: u64, base: u64, scale: u64, norm: Norm, out: u64, xs: u64, post: u64, comb: u64, part: u64, eps: f32, hc_eps: f32, iters: usize, rows: usize, d: usize, s: usize) !void {
     if (d != 4096 or s != 4) return error.HcShape;
     const f, const w = switch (norm) {
@@ -330,7 +374,7 @@ pub fn hcPostPreCombine(set: Set, stream: cuda.Stream, x: u64, ey: u64, y_f32: b
         const nr = @min(strip, rows - r0);
         const xr = x + r0 * s * d * 2;
         const eyr = ey + r0 * (if (slots == 0) @as(usize, 1) else slots) * d * ey_eb;
-        const syr = sy + r0 * d * 4;
+        const syr = if (sy != 0) sy + r0 * d * 4 else 0;
         const wtsr = wts + r0 * slots * 4;
         const ppr = prev_post + r0 * s * 4;
         const pcr = prev_comb + r0 * s * s * 4;

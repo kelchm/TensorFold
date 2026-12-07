@@ -21,6 +21,9 @@ __device__ __forceinline__ void decode_tile_p(const uint32_t* tile, int lane, ui
 __device__ __forceinline__ void cp_async16(void* dst, const void* src, bool valid) {
     tf_common::cp16z(dst, src, valid);
 }
+__device__ __forceinline__ void cp_async16_l2(void* dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n" :: "r"(tf_common::smem(dst)), "l"(src));
+}
 using tf_common::cp_commit;
 using tf_common::cp_wait;
 using qmm_frag::ldmatrix4;
@@ -110,11 +113,14 @@ __device__ __forceinline__ void tmain(const half* __restrict__ X0, const half* _
         const int idx = threadIdx.x + u * TT;
         w_live[u] = idx < W_TOTAL;
         if (w_live[u]) {
-            const int q = idx / (TKT_ * PIECES), kk = (idx / PIECES) % TKT_, part = idx % PIECES;
+            // Coalesced mapping: kk outer, q (0..15) middle, part inner -> contiguous 512B/768B bursts per warp!
+            const int kk = idx / (16 * PIECES);
+            const int rem = idx % (16 * PIECES);
+            const int q = rem / PIECES, part = rem % PIECES;
             int wm, nt;
             ttile<MATS>(q, cb, wm, nt);
             w_src_base[u] = (wm ? T1 : T0) + ((size_t)kk * NTILES + nt) * TW + part * 4;
-            w_dst_off[u] = (uint32_t)(((size_t)q * TKT_ + kk) * TW + part * 4);
+            w_dst_off[u] = (uint32_t)(((size_t)kk * 16 + q) * TW + part * 4);
         } else {
             w_src_base[u] = T0;
             w_dst_off[u] = 0;
@@ -132,7 +138,7 @@ __device__ __forceinline__ void tmain(const half* __restrict__ X0, const half* _
         const size_t w_off = (size_t)chunk * w_chunk_stride;
 #pragma unroll
         for (int u = 0; u < W_ITERS; ++u) {
-            if (w_live[u]) cp_async16(wdst + w_dst_off[u], w_src_base[u] + w_off, true);
+            if (w_live[u]) cp_async16_l2(wdst + w_dst_off[u], w_src_base[u] + w_off);
         }
     };
     // Hoist lane_start<K2> once per thread (constant across all chunks/kk/i).
@@ -173,14 +179,35 @@ __device__ __forceinline__ void tmain(const half* __restrict__ X0, const half* _
                     const int sc = (TBK_ == 64) ? (ch ^ (row & 7)) : ch;
                     ldmatrix4(rx[jb], xs + (size_t)row * TXS_ + sc * 8);
                 }
+                if constexpr (TMT == 2 && TPM / 16 == 4) {
+                    uint32_t ai0[4], ai1[4];
+                    dec_tile(ws + ((size_t)kk * 16 + warp * 2) * TW, ai0);
 #pragma unroll
-                for (int i = 0; i < TMT; ++i) {
-                    uint32_t ai[4];
-                    dec_tile(ws + ((size_t)(warp * TMT + i) * TKT_ + kk) * TW, ai);
+                    for (int jb = 0; jb < 2; ++jb) {
+                        qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
+                        qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
+                    }
+                    dec_tile(ws + ((size_t)kk * 16 + warp * 2 + 1) * TW, ai1);
 #pragma unroll
-                    for (int jb = 0; jb < TPM / 16; ++jb) {
-                        qmm_frag::mma_f16(acc[i][2 * jb], ai, rx[jb][0], rx[jb][1]);
-                        qmm_frag::mma_f16(acc[i][2 * jb + 1], ai, rx[jb][2], rx[jb][3]);
+                    for (int jb = 2; jb < 4; ++jb) {
+                        qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
+                        qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
+                    }
+#pragma unroll
+                    for (int jb = 0; jb < 4; ++jb) {
+                        qmm_frag::mma_f16(acc[1][2 * jb], ai1, rx[jb][0], rx[jb][1]);
+                        qmm_frag::mma_f16(acc[1][2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
+                    }
+                } else {
+#pragma unroll
+                    for (int i = 0; i < TMT; ++i) {
+                        uint32_t ai[4];
+                        dec_tile(ws + ((size_t)kk * 16 + warp * TMT + i) * TW, ai);
+#pragma unroll
+                        for (int jb = 0; jb < TPM / 16; ++jb) {
+                            qmm_frag::mma_f16(acc[i][2 * jb], ai, rx[jb][0], rx[jb][1]);
+                            qmm_frag::mma_f16(acc[i][2 * jb + 1], ai, rx[jb][2], rx[jb][3]);
+                        }
                     }
                 }
             }
@@ -200,7 +227,7 @@ __device__ __forceinline__ void tmain(const half* __restrict__ X0, const half* _
 #pragma unroll
                 for (int i = 0; i < TMT; ++i) {
                     uint32_t ai[4];
-                    dec_tile(ws + ((size_t)(warp * TMT + i) * TKT_ + kk) * TW, ai);
+                    dec_tile(ws + ((size_t)kk * 16 + warp * TMT + i) * TW, ai);
 #pragma unroll
                     for (int jb = 0; jb < TPM / 16; ++jb) {
                         if (jb < nblocks) {
@@ -299,10 +326,11 @@ __device__ __forceinline__ void tgateup(const half* __restrict__ Xg, const half*
     }
 }
 
-// Down-projection main loop with MT_W=1 (8 warps x 1 tile = 128 cols/CTA, lower register pressure, faster K2=6 down).
+// Down-projection main loop with MT_W=1 (8 warps x 1 tile = 128 cols/CTA):
+// Coalesced kk-outer L2::256B weight cp.async + ldmatrix4-before-decode + double-buffered ai + optional contiguous Xd[first+i].
 template <int K2, int ST = 4>
 __device__ __forceinline__ void tmain_m1_k64(const half* __restrict__ X0, const uint64_t* __restrict__ tp0,
-        const int* rows_sh, int cnt, int e, int K, int NTILES, int cb, half* stage, float (&acc)[TNB][4]) {
+        const int* rows_sh, int cnt, int e, int K, int NTILES, int cb, half* stage, float (&acc)[TNB][4], int contig_first = -1) {
     constexpr int TKT_ = 4, TW = tile_words<K2>(), PIECES = TW / 4;
     constexpr int SH = TPM * 64 + 2 * 8 * TKT_ * TW;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -323,7 +351,7 @@ __device__ __forceinline__ void tmain_m1_k64(const half* __restrict__ X0, const 
         const int i = idx >> 3, j = idx & 7;
         x_live[u] = (i < nblocks * 16);
         if (x_live[u]) {
-            const int r = rows_sh[i];
+            const int r = (contig_first >= 0) ? (i < cnt ? contig_first + i : -1) : rows_sh[i];
             x_valid[u] = r >= 0;
             x_src_base[u] = X0 + (size_t)(r < 0 ? 0 : r) * K + j * 8;
             x_dst_off[u] = (uint32_t)(i * 64 + (j ^ (i & 7)) * 8);
@@ -341,10 +369,12 @@ __device__ __forceinline__ void tmain_m1_k64(const half* __restrict__ X0, const 
         const int idx = threadIdx.x + u * TT;
         w_live[u] = idx < W_TOTAL;
         if (w_live[u]) {
-            const int q = idx / (TKT_ * PIECES), kk = (idx / PIECES) % TKT_, part = idx % PIECES;
+            const int kk = idx / (8 * PIECES);
+            const int rem = idx % (8 * PIECES);
+            const int q = rem / PIECES, part = rem % PIECES;
             const int nt = cb * 8 + q;
             w_src_base[u] = T0 + ((size_t)kk * NTILES + nt) * TW + part * 4;
-            w_dst_off[u] = (uint32_t)((q * TKT_ + kk) * TW + part * 4);
+            w_dst_off[u] = (uint32_t)((kk * 8 + q) * TW + part * 4);
         } else {
             w_src_base[u] = T0; w_dst_off[u] = 0;
         }
@@ -360,13 +390,27 @@ __device__ __forceinline__ void tmain_m1_k64(const half* __restrict__ X0, const 
         const size_t w_off = (size_t)chunk * w_chunk_stride;
 #pragma unroll
         for (int u = 0; u < W_ITERS; ++u)
-            if (w_live[u]) cp_async16(wdst + w_dst_off[u], w_src_base[u] + w_off, true);
+            if (w_live[u]) cp_async16_l2(wdst + w_dst_off[u], w_src_base[u] + w_off);
+    };
+    int lword, loff;
+    lane_start<K2>(lane, lword, loff);
+    auto dec_w = [&](const uint32_t* tile, uint32_t (&ai)[4]) {
+        uint32_t w[lane_words<K2>()];
+#pragma unroll
+        for (int ii = 0; ii < lane_words<K2>(); ++ii) {
+            const int idx = lword + ii;
+            w[ii] = tile[idx >= TW ? idx - TW : idx];
+        }
+        uint32_t b0[2], b1[2];
+        decode_lane<K2, CB_MCG>(w, lane, b0, b1);
+        ai[0] = b0[0]; ai[1] = b1[0]; ai[2] = b0[1]; ai[3] = b1[1];
     };
 #pragma unroll
     for (int c = 0; c < ST - 1; ++c) {
         if (c < chunks) load(c);
         cp_commit();
     }
+    const bool full = (nblocks == TPM / 16);
     for (int c = 0; c < chunks; ++c) {
         cp_wait<ST - 2>();
         __syncthreads();
@@ -374,32 +418,65 @@ __device__ __forceinline__ void tmain_m1_k64(const half* __restrict__ X0, const 
         cp_commit();
         const half* base = stage + (size_t)(c % ST) * SH;
         const uint32_t* ws = reinterpret_cast<const uint32_t*>(base + TPM * 64);
-        const bool full = (nblocks == TPM / 16);
+        if (full) {
+            uint32_t ai_cur[4], ai_nxt[4];
+            uint32_t rx[4][4];
 #pragma unroll
-        for (int kk = 0; kk < TKT_; ++kk) {
-            uint32_t b0[2], b1[2];
-            decode_tile_p<K2>(ws + ((size_t)warp * TKT_ + kk) * TW, lane, b0, b1);
-            const uint32_t ai[4] = {b0[0], b1[0], b0[1], b1[1]};
-            if (full) {
+            for (int jb = 0; jb < 4; ++jb) {
+                const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
+                const int ch = ((lane >> 3) & 1);
+                ldmatrix4(rx[jb], base + (size_t)row * 64 + (ch ^ (row & 7)) * 8);
+            }
+            dec_w(ws + (size_t)warp * TW, ai_cur);
 #pragma unroll
-                for (int jb = 0; jb < TPM / 16; ++jb) {
-                    uint32_t r[4];
-                    const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
-                    const int ch = kk * 2 + ((lane >> 3) & 1);
-                    ldmatrix4(r, base + (size_t)row * 64 + (ch ^ (row & 7)) * 8);
-                    qmm_frag::mma_f16(acc[2 * jb], ai, r[0], r[1]);
-                    qmm_frag::mma_f16(acc[2 * jb + 1], ai, r[2], r[3]);
+            for (int kk = 0; kk < TKT_; ++kk) {
+                if (kk + 1 < TKT_) {
+#pragma unroll
+                    for (int jb = 0; jb < 2; ++jb) {
+                        qmm_frag::mma_f16(acc[2 * jb], ai_cur, rx[jb][0], rx[jb][1]);
+                        qmm_frag::mma_f16(acc[2 * jb + 1], ai_cur, rx[jb][2], rx[jb][3]);
+                    }
+                    dec_w(ws + ((size_t)(kk + 1) * 8 + warp) * TW, ai_nxt);
+#pragma unroll
+                    for (int jb = 2; jb < 4; ++jb) {
+                        qmm_frag::mma_f16(acc[2 * jb], ai_cur, rx[jb][0], rx[jb][1]);
+                        qmm_frag::mma_f16(acc[2 * jb + 1], ai_cur, rx[jb][2], rx[jb][3]);
+                    }
+#pragma unroll
+                    for (int jb = 0; jb < 4; ++jb) {
+                        const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
+                        const int ch = (kk + 1) * 2 + ((lane >> 3) & 1);
+                        ldmatrix4(rx[jb], base + (size_t)row * 64 + (ch ^ (row & 7)) * 8);
+                    }
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) ai_cur[q] = ai_nxt[q];
+                } else {
+#pragma unroll
+                    for (int jb = 0; jb < 4; ++jb) {
+                        qmm_frag::mma_f16(acc[2 * jb], ai_cur, rx[jb][0], rx[jb][1]);
+                        qmm_frag::mma_f16(acc[2 * jb + 1], ai_cur, rx[jb][2], rx[jb][3]);
+                    }
                 }
-            } else {
+            }
+        } else {
 #pragma unroll
-                for (int jb = 0; jb < TPM / 16; ++jb) {
+            for (int kk = 0; kk < TKT_; ++kk) {
+                uint32_t rx[4][4];
+#pragma unroll
+                for (int jb = 0; jb < 4; ++jb) {
                     if (jb < nblocks) {
-                        uint32_t r[4];
                         const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
                         const int ch = kk * 2 + ((lane >> 3) & 1);
-                        ldmatrix4(r, base + (size_t)row * 64 + (ch ^ (row & 7)) * 8);
-                        qmm_frag::mma_f16(acc[2 * jb], ai, r[0], r[1]);
-                        qmm_frag::mma_f16(acc[2 * jb + 1], ai, r[2], r[3]);
+                        ldmatrix4(rx[jb], base + (size_t)row * 64 + (ch ^ (row & 7)) * 8);
+                    }
+                }
+                uint32_t ai[4];
+                dec_w(ws + ((size_t)kk * 8 + warp) * TW, ai);
+#pragma unroll
+                for (int jb = 0; jb < 4; ++jb) {
+                    if (jb < nblocks) {
+                        qmm_frag::mma_f16(acc[2 * jb], ai, rx[jb][0], rx[jb][1]);
+                        qmm_frag::mma_f16(acc[2 * jb + 1], ai, rx[jb][2], rx[jb][3]);
                     }
                 }
             }

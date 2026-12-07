@@ -183,6 +183,31 @@ pub fn matmul(k: *const Kernels, s: cuda.Stream, x: u64, ldx: usize, w: Tiled, o
     }
 }
 
+/// Prompt 8-bit matmul writing Q16-scaled int32 directly into `out` (for fused shared_down + atomic routed MoE prefill).
+pub fn matmulQ16(k: *const Kernels, s: cuda.Stream, x: u64, ldx: usize, w: Tiled, out: u64, part: u64, m: usize) !void {
+    if (w.bits != 8 or w.k % 64 != 0 or w.n % 8 != 0 or x % 16 != 0 or ldx % 8 != 0) return error.BadShape;
+    const strip_m: usize = @max(@as(usize, 64), ((16 * 1024 * 1024) / (w.k * 2)) & ~@as(usize, 63));
+    const cb128: u32 = @intCast((w.n + 127) / 128);
+    var s0: usize = 0;
+    while (s0 < m) : (s0 += strip_m) {
+        const nr = @min(strip_m, m - s0);
+        const rb64: u32 = @intCast((nr + 63) / 64);
+        var sa: cuda.Args = .{};
+        sa.add(x + s0 * ldx * 2);
+        sa.add(@as(c_longlong, @intCast(ldx)));
+        sa.add(w.w);
+        sa.add(w.s);
+        sa.add(out + s0 * w.n * 4);
+        sa.add(part);
+        sa.add(@as(c_int, 2)); // f32 == 2 -> Q16 int32 epilogue
+        sa.add(@as(c_int, @intCast(nr)));
+        sa.add(@as(c_int, @intCast(w.n)));
+        sa.add(@as(c_int, @intCast(w.k)));
+        sa.add(@as(c_int, 1));
+        try cuda.launch.launch(k.prompt8_64x128, .{ .grid = .{ .x = rb64, .y = cb128 }, .block = .{ .x = 256 }, .shared = prompt8_64x128_smem, .pdl = k.pdl }, s, &sa);
+    }
+}
+
 /// Packed rows (cuda_qpack's) and fp16 scales [n][k / 64] at `src`, `ss` tiled into `dst`, `ds` (`bits` 4/6/8).
 pub fn tilePacked(k: *const Kernels, s: cuda.Stream, bits: u8, src: u64, ss: u64, dst: u64, ds: u64, n: usize, kk: usize) !void {
     const wi = try widthIndex(bits);

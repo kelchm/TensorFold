@@ -54,6 +54,21 @@ pub fn partBytes(m: usize, n: usize, k: usize) usize {
     return if (m >= rows_from or sk == 1) 0 else sk * m * n * 4;
 }
 
+/// Whether `w` can write Q16 int32 directly via prompt8_64x128 (8-bit packed prompt path).
+pub fn canMatmulQ16(set: glue.Set, w: u64, m: usize, n: usize, k: usize) bool {
+    const mk = set.mm orelse return false;
+    if (mk.prompt_fixed_k or !set.prompt or m < rows_from or k % bk != 0 or n % 8 != 0) return false;
+    const p = set.packs orelse return false;
+    return p.tiled(w, n, k).bits == 8;
+}
+
+/// Prompt 8-bit matmul writing Q16-scaled int32 directly into `out`.
+pub fn matmulQ16(set: glue.Set, stream: cuda.Stream, x: u64, x_stride: usize, w: u64, out: u64, part: u64, m: usize, n: usize, k: usize) !void {
+    const mk = set.mm orelse return error.BadShape;
+    const p = set.packs orelse return error.BadShape;
+    return mm.matmulQ16(mk, stream, x, x_stride, p.tiled(w, n, k), out, part, m);
+}
+
 /// qmm.matmul for a B16 weight: out [m][n] bf16 (fp32 with `wide`) = x . w; 128+ rows sum in registers, else `part`.
 pub fn matmul(set: glue.Set, stream: cuda.Stream, x: u64, x_stride: usize, w: u64, out: u64, part: u64, m: usize, n: usize, k: usize, wide: bool) !void {
     if (k % bk != 0) return error.KNotMultipleOf64;

@@ -24,6 +24,20 @@ pub fn matmul(set: glue.Set, stream: cuda.Stream, w: Proj, x: u64, x_stride: usi
     }
 }
 
+pub fn canMatmulQ16(set: glue.Set, w: Proj, m: usize, n: usize, k: usize) bool {
+    return switch (w) {
+        .bf16 => |p| b16.canMatmulQ16(set, p, m, n, k),
+        else => false,
+    };
+}
+
+pub fn matmulQ16(set: glue.Set, stream: cuda.Stream, w: Proj, x: u64, x_stride: usize, out: u64, part: u64, m: usize, n: usize, k: usize) !void {
+    return switch (w) {
+        .bf16 => |p| b16.matmulQ16(set, stream, x, x_stride, p, out, part, m, n, k),
+        else => error.BadShape,
+    };
+}
+
 /// error.SlicePartialsNotHeld when `matmul` would refuse `w` on `lane` at some row count: the loader's check.
 pub fn fits(lane: *const cuda.qmmf.Lane, w: cuda.qmmf.Weight) error{SlicePartialsNotHeld}!void {
     // one row stands for all: under qmmf.fused_rows the plan is the same for every row count, and over it none reduces

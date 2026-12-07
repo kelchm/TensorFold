@@ -44,15 +44,15 @@ extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k8(tf_exl
 }
 
 extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k4_m8(tf_exl3::GroupedKArgs a) {
-    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 4, 8>(a, blockIdx.z, blockIdx.x, blockIdx.y, a.xdiv);
+    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 4, 8, tf_exl3::GroupedKArgs, false, true>(a, blockIdx.z, blockIdx.x, blockIdx.y, a.xdiv);
 }
 
 extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k6_m8(tf_exl3::GroupedKArgs a) {
-    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 6, 8>(a, blockIdx.z, blockIdx.x, blockIdx.y, a.xdiv);
+    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 6, 8, tf_exl3::GroupedKArgs, false, true>(a, blockIdx.z, blockIdx.x, blockIdx.y, a.xdiv);
 }
 
 extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k8_m8(tf_exl3::GroupedKArgs a) {
-    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 8, 8>(a, blockIdx.z, blockIdx.x, blockIdx.y, a.xdiv);
+    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 8, 8, tf_exl3::GroupedKArgs, false, true>(a, blockIdx.z, blockIdx.x, blockIdx.y, a.xdiv);
 }
 
 // Fused down-projection variants (sk==1): apply fwht128 + svh_d and write directly to y_out (skips z & down_slots_strided).
@@ -67,13 +67,13 @@ extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k8_down(t
     tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 8, 16, tf_exl3::GroupedDownArgs, true, true>(a, blockIdx.y, blockIdx.x, blockIdx.z, a.xdiv);
 }
 extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k4_m8_down(tf_exl3::GroupedDownArgs a) {
-    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 4, 8, tf_exl3::GroupedDownArgs, true>(a, blockIdx.y, blockIdx.x, blockIdx.z, a.xdiv);
+    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 4, 8, tf_exl3::GroupedDownArgs, true, true>(a, blockIdx.y, blockIdx.x, blockIdx.z, a.xdiv);
 }
 extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k6_m8_down(tf_exl3::GroupedDownArgs a) {
-    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 6, 8, tf_exl3::GroupedDownArgs, true>(a, blockIdx.y, blockIdx.x, blockIdx.z, a.xdiv);
+    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 6, 8, tf_exl3::GroupedDownArgs, true, true>(a, blockIdx.y, blockIdx.x, blockIdx.z, a.xdiv);
 }
 extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k8_m8_down(tf_exl3::GroupedDownArgs a) {
-    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 8, 8, tf_exl3::GroupedDownArgs, true>(a, blockIdx.y, blockIdx.x, blockIdx.z, a.xdiv);
+    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 8, 8, tf_exl3::GroupedDownArgs, true, true>(a, blockIdx.y, blockIdx.x, blockIdx.z, a.xdiv);
 }
 
 namespace tf_exl3 {
@@ -549,6 +549,75 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k4(const 
     prompt_gu<4, 64, 4>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh);
 }
 
+// Specialized single-instantiation 2-bit shared-X gate/up (K%64==0, act_mode=0, limit==0, optional contiguous Xd[first+i]):
+// ~2,500 SASS (vs 8,952 in general gu_k4), coalesced L2::256B weight cp.async, overlapped dec_tile (-63.7 ms / 4096 tok, diff=0).
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k4_shx(const half* __restrict__ X,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, int skip, int contig_xd) {
+    qmm_frag::grid_launch();
+    qmm_frag::grid_wait();
+    const int cb = blockIdx.x, item = blockIdx.y;
+    if (item >= counts[0]) return;
+    const int e = items[3 * item];
+    if (e == skip) return;
+    const int first = items[3 * item + 1], cnt = items[3 * item + 2];
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    __shared__ int rows_sh[TPM];
+    if (threadIdx.x < TPM) rows_sh[threadIdx.x] = (int)threadIdx.x < cnt ? members[first + threadIdx.x] : -1;
+    __syncthreads();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    float acc[TMT][TNB][4];
+    tmain<2, TPM, 4, 64, 4>(X, X, Tg, Tu, rows_sh, cnt, e, K, N >> 4, cb, xdiv, reinterpret_cast<half*>(smem_raw), acc);
+    float* Eg = reinterpret_cast<float*>(smem_raw);
+    const int mat = warp >> 2;
+    const int col0 = (warp & 3) * 32;
+    const int n = cb * 128 + 4 * lane;
+    const uint2 sg2 = *reinterpret_cast<const uint2*>(svh_g + (size_t)e * N + n);
+    const uint2 su2 = *reinterpret_cast<const uint2*>(svh_u + (size_t)e * N + n);
+    const uint2 sd2 = *reinterpret_cast<const uint2*>(suh_d + (size_t)e * N + n);
+    const half* hsg = reinterpret_cast<const half*>(&sg2);
+    const half* hsu = reinterpret_cast<const half*>(&su2);
+    const half* hsd = reinterpret_cast<const half*>(&sd2);
+    float fsg[4], fsu[4], fsd[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        fsg[j] = __half2float(hsg[j]);
+        fsu[j] = __half2float(hsu[j]);
+        fsd[j] = __half2float(hsd[j]);
+    }
+    for (int hf = 0; hf < 2 && hf * TPH < cnt; ++hf) {
+        if (hf) __syncthreads();
+        tspill(Eg + (size_t)mat * TPH * GU_ES, GU_ES, col0, acc, hf);
+        __syncthreads();
+        for (int i = warp; i < TPH && hf * TPH + i < cnt; i += TNW) {
+            const int idx_out = contig_xd ? (first + hf * TPH + i) : rows_sh[hf * TPH + i];
+            const float4 g4 = *reinterpret_cast<const float4*>(Eg + (size_t)i * GU_ES + 4 * lane);
+            const float4 u4 = *reinterpret_cast<const float4*>(Eg + (size_t)(TPH + i) * GU_ES + 4 * lane);
+            float gv[4] = {g4.x, g4.y, g4.z, g4.w};
+            float uv[4] = {u4.x, u4.y, u4.z, u4.w};
+            fwht128(gv, lane);
+            fwht128(uv, lane);
+            float v[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float gg = bf16r(gv[j] * HAD_SCALE * fsg[j]);
+                float uu = bf16r(uv[j] * HAD_SCALE * fsu[j]);
+                float act = bf16r(gg / (1.f + expf(-gg)));
+                act = bf16r(act * uu);
+                v[j] = act * fsd[j];
+            }
+            fwht128(v, lane);
+            half* o = xd + (size_t)idx_out * N + n;
+            uint2 packed;
+            __half2* h2 = reinterpret_cast<__half2*>(&packed);
+            h2[0] = __floats2half2_rn(v[0] * HAD_SCALE, v[1] * HAD_SCALE);
+            h2[1] = __floats2half2_rn(v[2] * HAD_SCALE, v[3] * HAD_SCALE);
+            *reinterpret_cast<uint2*>(o) = packed;
+        }
+    }
+}
+
 // The same at 3 bits: gate and up both 3-bit mcg (tile_words<6>: 96-byte tiles), the arguments tf_exl3_prompt_gu's.
 extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k6(const half* __restrict__ Xg, const half* __restrict__ Xu,
         const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
@@ -650,14 +719,14 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k6(cons
 // 3-bit mcg down with MT_W=1, ST=4 (128 cols/CTA, grid.x = D/128, 45.1 KiB SMEM -> 2 CTAs/SM on GB10).
 extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k6_m1(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
         const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
-        float* __restrict__ y, int K, int D, int skip) {
+        float* __restrict__ y, int K, int D, int skip, int contig_xd) {
     constexpr int M1_SH = 4 * (TPM * 64 + 2 * 8 * 4 * tile_words<6>()) * 2;  // 45,056 B
     constexpr int M1_EP = TPH * GU_ES * 4;                                    // 16,896 B
     __shared__ __align__(16) unsigned char smem_raw[M1_SH > M1_EP ? M1_SH : M1_EP];
     __shared__ int rows_sh[TPM];
     TF_EXL3_PROMPT_DOWN_HEAD()
     float acc[TNB][4];
-    tmain_m1_k64<6, 4>(Xd, Td, rows_sh, cnt, e, K, D >> 4, cb, reinterpret_cast<half*>(smem_raw), acc);
+    tmain_m1_k64<6, 4>(Xd, Td, rows_sh, cnt, e, K, D >> 4, cb, reinterpret_cast<half*>(smem_raw), acc, contig_xd ? first : -1);
     float* Ed = reinterpret_cast<float*>(smem_raw);
     const int g = lane >> 2, t = lane & 3;
     const int n = cb * 128 + 4 * lane;
@@ -697,7 +766,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k6_m1_a
         const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
         const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
         const half* __restrict__ svh_d, const float* __restrict__ wts, int* __restrict__ sy_i32,
-        int K, int D, int slots, int cb_per_g, int skip) {
+        int K, int D, int slots, int cb_per_g, int skip, int contig_xd) {
     constexpr int M1_SH = 4 * (TPM * 64 + 2 * 8 * 4 * tile_words<6>()) * 2;
     constexpr int M1_EP = TPH * GU_ES * 4;
     __shared__ __align__(16) unsigned char smem_raw[M1_SH > M1_EP ? M1_SH : M1_EP];
@@ -713,7 +782,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k6_m1_a
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     float acc[TNB][4];
-    tmain_m1_k64<6, 4>(Xd, Td, rows_sh, cnt, e, K, D >> 4, cb, reinterpret_cast<half*>(smem_raw), acc);
+    tmain_m1_k64<6, 4>(Xd, Td, rows_sh, cnt, e, K, D >> 4, cb, reinterpret_cast<half*>(smem_raw), acc, contig_xd ? first : -1);
     float* Ed = reinterpret_cast<float*>(smem_raw);
     const int g = lane >> 2, t = lane & 3;
     const int n = cb * 128 + 4 * lane;

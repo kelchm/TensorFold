@@ -152,11 +152,28 @@ __device__ __forceinline__ void mm_kernel(const __nv_bfloat16* __restrict__ x, l
     const int t0 = n0 >> 3;                                   // the block's first column tile
     auto stage = [&](int st) { return buf + st * T::STAGE; };
     const int xr = min(BM, M - m0);
+    // Hoist BITS==8 decode base pointers out of the K-group loop (bit-identical, -0.18 ms/r across k.proj + k.o).
+    const int b0_8 = t0 >> 3;
+    const int tib_8 = min(8, N8 - (b0_8 << 3));
+    const long long w_blk_base_8 = (long long)(b0_8 << 3) * KG;
+    const int total_c_8 = tib_8 * (32 * T::WPC * 4 / 16);
+    const unsigned char* wsrc_base_8 = reinterpret_cast<const unsigned char*>(w) + w_blk_base_8 * 512LL + tid * 16;
+    const long long wstep_8 = (long long)tib_8 * 512LL;
+    const __half* ssrc_base_8 = s + (w_blk_base_8 + tid) * 8LL;
+    const long long sstep_8 = (long long)tib_8 * 8LL;
+    const int xr_h = tid >> 3, xch_h = tid & 7;
+    const bool xok_h = xr_h < xr;
+    const __nv_bfloat16* xsrc_h = x + (long long)(m0 + (xok_h ? xr_h : 0)) * ldx + xch_h * 8;
+    const int xdst_h = xr_h * T::ROW + swz<T::CHUNKS>(xr_h, xch_h) * 16;
     auto loadX = [&](int st, int g) {
         unsigned char* p = stage(st);
-        for (int c = tid; c < xr * T::CHUNKS; c += T::THREADS) {
-            const int r = c / T::CHUNKS, ch = c % T::CHUNKS;
-            cp16(p + r * T::ROW + swz<T::CHUNKS>(r, ch) * 16, x + (long long)(m0 + r) * ldx + g * 64 + ch * 8);
+        if constexpr (BITS == 8 && BM <= 16 && T::THREADS >= BM * T::CHUNKS) {
+            if (xok_h) cp16(p + xdst_h, xsrc_h + g * 64);
+        } else {
+            for (int c = tid; c < xr * T::CHUNKS; c += T::THREADS) {
+                const int r = c / T::CHUNKS, ch = c % T::CHUNKS;
+                cp16(p + r * T::ROW + swz<T::CHUNKS>(r, ch) * 16, x + (long long)(m0 + r) * ldx + g * 64 + ch * 8);
+            }
         }
     };
     auto loadW = [&](int st, int g) {
@@ -164,16 +181,13 @@ __device__ __forceinline__ void mm_kernel(const __nv_bfloat16* __restrict__ x, l
         constexpr int PER_TILE = 32 * T::WPC * 4 / 16;        // 16-byte pieces of one column tile's chunks
         if constexpr (BITS == 8) {
             // Contiguous 64-col block layout [blk][g][in_blk][lane]: 1 single 4 KiB burst + 128 B scale line per K-group.
-            const int b0 = t0 >> 3;
-            const int tib = min(8, N8 - (b0 << 3));
-            const long long base_tile = (long long)(b0 << 3) * KG + (long long)g * tib;
-            const unsigned char* wsrc = reinterpret_cast<const unsigned char*>(w) + base_tile * 512LL;
-            const int total_c = tib * PER_TILE;
-            for (int c = tid; c < total_c; c += T::THREADS)
-                cp16_l2(pw + c * 16, wsrc + c * 16);
+            const unsigned char* wsrc = wsrc_base_8 + (long long)g * wstep_8;
+            if (tid < total_c_8) cp16_l2(pw + tid * 16, wsrc);
+            if constexpr (T::THREADS < 256) {
+                if (tid + T::THREADS < total_c_8) cp16_l2(pw + (tid + T::THREADS) * 16, wsrc + T::THREADS * 16);
+            }
             unsigned char* ps = pw + T::W;
-            if (tid < tib)
-                cp16_l2(ps + tid * 16, s + (base_tile + tid) * 8LL);
+            if (tid < tib_8) cp16_l2(ps + tid * 16, ssrc_base_8 + (long long)g * sstep_8);
         } else {
             for (int c = tid; c < 8 * PER_TILE; c += T::THREADS) {
                 const int tt = c / PER_TILE, off = c % PER_TILE;
@@ -455,7 +469,11 @@ __device__ __forceinline__ void mm_kernel(
                 const int row = m0 + wm * 32 + i * 16 + (lane >> 2) + h * 8;
                 if (row >= M) continue;
                 const float v0 = acc[i][j][2 * h], v1 = acc[i][j][2 * h + 1];
-                if (f32) {
+                if (f32 == 2) {
+                    int* dst = reinterpret_cast<int*>(out) + (long long)row * N + col;
+                    dst[0] = __float2int_rn(fminf(fmaxf(v0 * 65536.0f, -2.0e8f), 2.0e8f));
+                    dst[1] = __float2int_rn(fminf(fmaxf(v1 * 65536.0f, -2.0e8f), 2.0e8f));
+                } else if (f32) {
                     float* dst = reinterpret_cast<float*>(out) + (long long)row * N + col;
                     dst[0] = v0;
                     dst[1] = v1;

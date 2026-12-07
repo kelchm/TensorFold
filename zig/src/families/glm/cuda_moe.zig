@@ -57,7 +57,7 @@ pub fn canAtomicSy(l: Layer) bool {
 }
 
 /// Prefill MoE body accumulating weighted routed outputs into int32 fixed-point `s.ey[rows, D]` (100% bit-deterministic).
-pub fn bodyAtomicSy(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, rows: usize) !void {
+pub fn bodyAtomicSy(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, rows: usize, zero_ey: bool) !void {
     const d = l.routed.dims;
     const slots = l.top_k + 1;
     var stamp = prof_mod.span(k.prof, stream, .router);
@@ -68,7 +68,7 @@ pub fn bodyAtomicSy(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u6
     defer stamp.end();
     if (k.prof) |p| p.mark(stream, .router);
     defer if (k.prof) |p| p.mark(stream, .routed);
-    return exl3.runAtomicSy(k.exl3, k.experts, stream, l.exl3.?, s.x3, s.plan, x, x_stride, s.pick, s.wts, slots, rows, l.count, d, l.routed.width, l.routed.limit, s.ey);
+    return exl3.runAtomicSy(k.exl3, k.experts, stream, l.exl3.?, s.x3, s.plan, x, x_stride, s.pick, s.wts, slots, rows, l.count, d, l.routed.width, l.routed.limit, s.ey, zero_ey);
 }
 
 /// The block up to its fill: the router, the top-k pick, the plan and the routed experts into the slot rows.
@@ -89,6 +89,22 @@ pub fn body(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_str
     try experts.route(k.experts, stream, s.pick, rows * slots, plan);
     try experts.run(k.experts, stream, .gate_up, l.routed, plan, x, x_stride, rows, s.eact, shared_id);
     try experts.run(k.experts, stream, if (prompt) .down else .down_f32, l.routed, plan, s.eact, l.routed.width, rows, s.ey, shared_id);
+}
+
+/// Whether shared_down can write Q16 int32 directly into `s.ey` before atomic routed accumulation (eliminates memset + sy).
+pub fn canSharedToEyI32(k: Kernels, l: Layer, rows: usize) bool {
+    return projection.canMatmulQ16(k.set, l.shared_down, rows, l.routed.dims, l.shared);
+}
+
+/// Shared expert writing Q16 int32 directly into `s.ey[lo..hi]` so `bodyAtomicSy(..., zero_ey=false)` adds routed outputs in place.
+pub fn fillSharedToEyI32(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, lo: usize, hi: usize) !void {
+    const stamp = prof_mod.span(k.prof, stream, .shared_expert);
+    defer stamp.end();
+    const d = l.routed.dims;
+    const n = hi - lo;
+    try projection.matmul(k.set, stream, l.shared_gu, x + lo * x_stride * 2, x_stride, s.sgu + lo * 2 * l.shared * 2, s.mm_part, n, 2 * l.shared, d, false);
+    try glue.swiglu(k.set, stream, s.sgu + lo * 2 * l.shared * 2, s.sact + lo * l.shared * 2, s.sxs + lo * (l.shared / 64) * 4, l.routed.limit, n, l.shared);
+    try projection.matmulQ16(k.set, stream, l.shared_down, s.sact + lo * l.shared * 2, l.shared, s.ey + lo * d * 4, s.mm_part, n, d, l.shared);
 }
 
 /// Shared expert into s.sy[lo..hi] without combining into out (for fused combine + hc_post_partial).

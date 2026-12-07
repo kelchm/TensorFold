@@ -105,13 +105,13 @@ extern "C" __global__ void __launch_bounds__(1024)
   }
 }
 
-// Multi-row decode hc_partial (4 <= rows <= 16): grid=(16, 3) = 48 CTAs (1 wave on GB10), reads fn ONCE across all rows.
+// Multi-row decode hc_partial (1 <= rows <= 32): grid=(16, 3) = 48 CTAs (1 wave on GB10), reads fn ONCE across all rows.
 extern "C" __global__ void __launch_bounds__(1024, 1)
     tf_glm_hc_partial_dec(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ fn,
                           float* __restrict__ part, int64_t wide, int nb, int rows) {
   glm_pdl::enter();
-  __shared__ float dots[16][8][8];
-  __shared__ float smem_ss[16][4];
+  __shared__ float dots[32][8][8];
+  __shared__ float smem_ss[32][4];
   const int64_t b = blockIdx.x, kb = wide / nb;
   const int ig = blockIdx.y;
   const int grp = threadIdx.x >> 7, t = threadIdx.x & 127, c = t & 15, m0 = (t >> 4) & 7;
@@ -154,8 +154,8 @@ extern "C" __global__ void __launch_bounds__(1024, 1)
     float acc = 0.0f;
     for (int s = 0; s < steps; ++s) acc = acc + dots[r][s][m];
     part[((int64_t)r * nb + b) * 32 + (m + 8 * ig)] = acc;
-  } else if (ig == 0 && threadIdx.x >= 128 && threadIdx.x < 128 + rows) {
-    const int r = threadIdx.x - 128;
+  } else if (ig == 0 && threadIdx.x >= 256 && threadIdx.x < 256 + rows) {
+    const int r = threadIdx.x - 256;
     part[((int64_t)r * nb + b) * 32 + 24] = (smem_ss[r][0] + smem_ss[r][2]) + (smem_ss[r][1] + smem_ss[r][3]);
   }
 }
@@ -561,7 +561,7 @@ __device__ __forceinline__ void hc_post_partial_r16_mma_body(
       float branch[8] = {};
       if constexpr (COMBINE) {
         if (slots == 0) {
-          glm_glue::ld8(sy + r * d + c, branch);
+          if (sy != nullptr) glm_glue::ld8(sy + r * d + c, branch);
           const int4 a0 = *reinterpret_cast<const int4*>(static_cast<const int*>(g_or_ey) + r * d + c);
           const int4 a1 = *reinterpret_cast<const int4*>(static_cast<const int*>(g_or_ey) + r * d + c + 4);
           constexpr float INV_SCALE = 1.0f / 65536.0f;
@@ -597,7 +597,8 @@ __device__ __forceinline__ void hc_post_partial_r16_mma_body(
           }
         }
       } else {
-        glm_glue::ld8(static_cast<const float*>(g_or_ey) + r * d + c, branch);
+        if (y_f32) glm_glue::ld8(static_cast<const float*>(g_or_ey) + r * d + c, branch);
+        else glm_glue::ld8(static_cast<const __nv_bfloat16*>(g_or_ey) + r * d + c, branch);
       }
       float xv[S][8];
 #pragma unroll
@@ -712,6 +713,15 @@ extern "C" __global__ void __launch_bounds__(256, 2)
                                float* __restrict__ part, int64_t d, int64_t rows) {
   glm_pdl::enter();
   hc_post_partial_r16_mma_body<false>(x, xout, g, 1, nullptr, nullptr, 0, post, comb, fn, part, d, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+    tf_glm_hc_post_partial_mma_bf16(const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ xout,
+                                    const __nv_bfloat16* __restrict__ g, const float* __restrict__ post,
+                                    const float* __restrict__ comb, const __nv_bfloat16* __restrict__ fn,
+                                    float* __restrict__ part, int64_t d, int64_t rows) {
+  glm_pdl::enter();
+  hc_post_partial_r16_mma_body<false>(x, xout, g, 0, nullptr, nullptr, 0, post, comb, fn, part, d, rows);
 }
 
 extern "C" __global__ void __launch_bounds__(256, 2)
