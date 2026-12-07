@@ -87,7 +87,8 @@ pub fn sharedBytesStages(bits: u8, bm: usize, stages: usize) u32 {
 }
 
 pub fn sharedBytes(bits: u8, bm: usize) u32 {
-    return sharedBytesStages(bits, bm, 3);
+    const stages: usize = if (bits == 8 and bm == 16) 5 else if (bits == 8 and bm == 32) 4 else 3;
+    return sharedBytesStages(bits, bm, stages);
 }
 
 /// K slices fixed by the shape: column tiles times slices reach the target, each slice at least 4 groups of 64.
@@ -141,13 +142,15 @@ pub fn matmul(k: *const Kernels, s: cuda.Stream, x: u64, ldx: usize, w: Tiled, o
         }
         if (sk > 1) {
             const total = rows * w.n;
+            const vec4 = (total % 4 == 0) and (part % 16 == 0) and (o % (if (wide) @as(usize, 16) else @as(usize, 8)) == 0);
+            const items = if (vec4) total / 4 else total;
             var r: cuda.Args = .{};
             r.add(part);
             r.add(o);
             r.add(@as(c_longlong, @intCast(total)));
             r.add(@as(c_int, @intCast(sk)));
             r.add(@as(c_int, @intFromBool(wide)));
-            try cuda.launch.launch(k.reduce, .{ .grid = .{ .x = @intCast((total + 255) / 256) }, .block = .{ .x = 256 }, .pdl = k.pdl }, s, &r);
+            try cuda.launch.launch(k.reduce, .{ .grid = .{ .x = @intCast((items + 255) / 256) }, .block = .{ .x = 256 }, .pdl = k.pdl }, s, &r);
         }
         done += rows;
     }

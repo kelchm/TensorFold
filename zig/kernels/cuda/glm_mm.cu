@@ -252,9 +252,34 @@ __device__ __forceinline__ void mm_kernel(const __nv_bfloat16* __restrict__ x, l
 
 }  // namespace
 
-// The K slices' partials added in slice order, then rounded once.
+// The K slices' partials added in slice order, then rounded once. Vectorized 4x when aligned.
 extern "C" __global__ void glm_mm_reduce(const float* __restrict__ part, void* __restrict__ out, long long total, int SK, int f32) {
     glm_pdl::enter();
+    const bool vec4 = ((total & 3) == 0) && ((reinterpret_cast<uintptr_t>(part) & 15u) == 0u) &&
+                      ((reinterpret_cast<uintptr_t>(out) & (f32 ? 15u : 7u)) == 0u);
+    if (vec4) {
+        const long long idx4 = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+        const long long total4 = total >> 2;
+        if (idx4 >= total4) return;
+        float4 acc = reinterpret_cast<const float4*>(part)[idx4];
+        for (int sl = 1; sl < SK; ++sl) {
+            const float4 p = reinterpret_cast<const float4*>(part)[sl * total4 + idx4];
+            acc.x = acc.x + p.x;
+            acc.y = acc.y + p.y;
+            acc.z = acc.z + p.z;
+            acc.w = acc.w + p.w;
+        }
+        if (f32) {
+            reinterpret_cast<float4*>(out)[idx4] = acc;
+        } else {
+            uint2 v;
+            __nv_bfloat162* b2 = reinterpret_cast<__nv_bfloat162*>(&v);
+            b2[0] = __floats2bfloat162_rn(acc.x, acc.y);
+            b2[1] = __floats2bfloat162_rn(acc.z, acc.w);
+            reinterpret_cast<uint2*>(out)[idx4] = v;
+        }
+        return;
+    }
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total) return;
     float acc = part[i];
@@ -263,14 +288,15 @@ extern "C" __global__ void glm_mm_reduce(const float* __restrict__ part, void* _
     else reinterpret_cast<__nv_bfloat16*>(out)[i] = __float2bfloat16_rn(acc);
 }
 
-// one instance a (bits, row bucket): (16, 1 warp row), (32, 1), (64, 2), (128, 2); three stages
-#define GLM_MM_ALL(B)                                                                                                  \
+// one instance a (bits, row bucket): (16, 1 warp row), (32, 1), (64, 2), (128, 2);
+// 8-bit decode uses STAGES=5 for BM=16 (31.4 KiB SMEM, 3 CTAs/SM, +7-11 GB/s on GB10) and STAGES=4 for BM=32.
+#define GLM_MM_ALL_ST(B, ST16, ST32)                                                                                    \
     extern "C" __global__ void __launch_bounds__(128) glm_mm##B##_16(const __nv_bfloat16* __restrict__ x, long long ldx, \
         const uint32_t* __restrict__ w, const __half* __restrict__ s, void* __restrict__ out, float* __restrict__ part, \
-        int f32, int M, int N, int K, int SK) { mm_kernel<B, 16, 1, 3>(x, ldx, w, s, out, part, f32, M, N, K, SK); }     \
+        int f32, int M, int N, int K, int SK) { mm_kernel<B, 16, 1, ST16>(x, ldx, w, s, out, part, f32, M, N, K, SK); } \
     extern "C" __global__ void __launch_bounds__(128) glm_mm##B##_32(const __nv_bfloat16* __restrict__ x, long long ldx, \
         const uint32_t* __restrict__ w, const __half* __restrict__ s, void* __restrict__ out, float* __restrict__ part, \
-        int f32, int M, int N, int K, int SK) { mm_kernel<B, 32, 1, 3>(x, ldx, w, s, out, part, f32, M, N, K, SK); }     \
+        int f32, int M, int N, int K, int SK) { mm_kernel<B, 32, 1, ST32>(x, ldx, w, s, out, part, f32, M, N, K, SK); } \
     extern "C" __global__ void __launch_bounds__(256) glm_mm##B##_64(const __nv_bfloat16* __restrict__ x, long long ldx, \
         const uint32_t* __restrict__ w, const __half* __restrict__ s, void* __restrict__ out, float* __restrict__ part, \
         int f32, int M, int N, int K, int SK) { mm_kernel<B, 64, 2, 3>(x, ldx, w, s, out, part, f32, M, N, K, SK); }     \
@@ -289,10 +315,10 @@ GLM_MM_ROWS(8, 2)
 GLM_MM_ROWS(6, 2)
 GLM_MM_ROWS(4, 2)
 #undef GLM_MM_ROWS
-GLM_MM_ALL(4)
-GLM_MM_ALL(6)
-GLM_MM_ALL(8)
-GLM_MM_ALL(16)
+GLM_MM_ALL_ST(4, 3, 3)
+GLM_MM_ALL_ST(6, 3, 3)
+GLM_MM_ALL_ST(8, 5, 4)
+GLM_MM_ALL_ST(16, 3, 3)
 
 // -- tiling at load: ops.cu's packed rows and fp16 scales [N][K / 64] -> the tiled chunks and scales ---------------
 template <int BITS>
