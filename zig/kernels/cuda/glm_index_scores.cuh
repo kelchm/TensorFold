@@ -27,7 +27,7 @@ __device__ __forceinline__ void ldm4(uint32_t* r, const void* p) {
 }
 
 __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, const uint32_t* b) {
-  qmm_frag::mma_v(c, a, b);
+  qmm_frag::mma(reinterpret_cast<float (&)[4]>(*c), a[0], a[1], a[2], a[3], b[0], b[1]);
 }
 #endif
 

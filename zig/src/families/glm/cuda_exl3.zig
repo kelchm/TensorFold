@@ -277,6 +277,21 @@ fn copyRows(stream: cuda.Stream, dst: u64, dpitch: usize, src: u64, spitch: usiz
     const m: cuda.abi.Memcpy2D = .{ .src = src, .src_pitch = spitch, .dst = dst, .dst_pitch = dpitch, .width = width, .height = height };
     try stream.d.check(stream.d.api.cuMemcpy2DAsync_v2(&m, stream.handle), what);
 }
+pub fn canAtomicSy(w: Experts, count: usize, dims: usize, width: usize, limit: f32) bool {
+    return dims % 256 == 0 and width % 128 == 0 and common.prompt.canAtomicSy(layer(w, count, dims, width, limit));
+}
+
+pub fn runAtomicSy(k: *const Kernels, ek: *const experts.Kernels, stream: cuda.Stream, w: Experts, sc: Scratch, plan_buf: cuda.grouped.Plan, x: u64, x_stride: usize, picks: u64, wts: u64, slots: usize, rows: usize, count: usize, dims: usize, width: usize, limit: f32, sy: u64) !void {
+    if (slots != top_k + 1) return error.UnsupportedTopK;
+    const l = layer(w, count, dims, width, limit);
+    const scratch = try common.prompt.scratch(sc.picks, l, @min(rows, prompt_rows), slots);
+    var at: usize = 0;
+    while (at < rows) : (at += prompt_rows) {
+        const n: usize = @min(prompt_rows, rows - at);
+        try k.prompt.runAtomicSy(k, ek.router, stream, l, x + at * x_stride * 2, x_stride, picks + at * slots * 4, wts + at * slots * 4, n, scratch, plan_buf, sy + at * dims * 4, count);
+    }
+}
+
 pub fn run(k: *const Kernels, ek: *const experts.Kernels, stream: cuda.Stream, w: Experts, sc: Scratch, plan_buf: cuda.grouped.Plan, x: u64, x_stride: usize, picks: u64, slots: usize, rows: usize, count: usize, dims: usize, width: usize, limit: f32, prompt: bool, ey: u64, xd: u64) !void {
     _ = xd;
     if (slots != top_k + 1) return error.UnsupportedTopK;

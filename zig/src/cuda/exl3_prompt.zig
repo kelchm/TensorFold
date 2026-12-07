@@ -25,6 +25,12 @@ pub fn eligible(l: ex.Layer) bool {
     const w = widths(l);
     return l.codebook == .mcg and built(w.gu) and built(w.d) and l.gu_stride == 0 and l.dims > 0 and l.width > 0 and l.dims % 256 == 0 and l.width % 128 == 0 and (l.act_mode == 0 or l.act_mode == 1);
 }
+/// Atomic-sy prompt path (3-bit down): accumulates weighted routed outputs directly into pre-populated `sy[rows, D]` via column-grouped FP32 atomicAdd.
+pub fn canAtomicSy(l: ex.Layer) bool {
+    if (!eligible(l)) return false;
+    const w = widths(l);
+    return w.d == 6 and (l.width & 63) == 0 and (l.dims / 128) % 4 == 0;
+}
 fn mul(a: usize, b: usize) !usize {
     return std.math.mul(usize, a, b) catch error.Exl3Shape;
 }
@@ -71,6 +77,7 @@ pub const Kernels = struct {
     gateup_k6: Function, // 3-bit gate and up, gateup's arguments
     down_k6: Function, // 3-bit down, down's arguments
     down_k6_m1: Function, // 3-bit down (128 cols/CTA, MT_W=1, TBK=64)
+    down_k6_m1_atomic: Function, // 3-bit down column-grouped FP32 atomicAdd directly into sy (skips 8-slot ey)
     gateup_k4: Function, // 2-bit gate and up, gateup's arguments (49.2 KiB dynamic SMEM)
     down_k4: Function, // 2-bit down, down's arguments
     pub fn resolve(mod: Module) !Kernels {
@@ -83,6 +90,7 @@ pub const Kernels = struct {
             .gateup_k6 = try mod.function("tf_exl3_prompt_gu_k6"),
             .down_k6 = try mod.function("tf_exl3_prompt_down_k6"),
             .down_k6_m1 = try mod.function("tf_exl3_prompt_down_k6_m1"),
+            .down_k6_m1_atomic = try mod.function("tf_exl3_prompt_down_k6_m1_atomic"),
             .gateup_k4 = gu_k4,
             .down_k4 = try mod.function("tf_exl3_prompt_down_k4"),
         };
@@ -115,6 +123,33 @@ pub const Kernels = struct {
         } else {
             try go(if (w.d == 4) k.down_k4 else if (w.d == 6) k.down_k6 else k.down, s, .{ l.dims / 256, items, 1 }, 256, e.pdl, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, y, i(l.width), i(l.dims), skip_id });
         }
+    }
+
+    pub fn runAtomicSy(k: Kernels, e: *const ex.Experts, router: grouped.Router, s: Stream, l: ex.Layer, x: u64, stride: usize, picks: u64, wts: u64, rows: usize, sc: Scratch, p: grouped.Plan, sy: u64, skip: ?usize) !void {
+        if (!canAtomicSy(l) or rows == 0 or rows > sc.rows or stride < l.dims or stride > std.math.maxInt(i32)) return error.Exl3Shape;
+        _ = try bytes(l, rows, sc.slots);
+        if (skip) |id| if (id != l.experts or l.experts == grouped.max_experts) return error.Exl3Shape;
+        const skip_shared = skip != null and skip.? == l.experts;
+        const route_count = if (skip_shared) l.experts else (l.experts + @intFromBool(skip != null));
+        const skip_id: i32 = if (skip) |id| i(id) else -1;
+        const pairs = rows * sc.slots;
+        const routed_pairs = if (skip_shared) rows * (sc.slots - 1) else pairs;
+        const w = widths(l);
+        try router.route(s, picks, pairs, route_count, tile, p);
+        if (l.shared_input) {
+            try go(k.rotate, s, .{ rows, l.dims / 128, 1 }, 32, e.pdl, .{ x, i(stride), l.suh_g, sc.xg, i(l.dims) });
+        } else {
+            var args: launch.Args = .{};
+            inline for (.{ x, i(stride), @as(i32, @backingInt(ex.DType.bf16)), picks, l.suh_g, l.suh_u, sc.xg, sc.xu, i(l.dims), i(sc.slots), i(l.experts) }) |v| args.add(v);
+            try launch.launch(e.rot_in, .{ .grid = .{ .x = @intCast(pairs), .y = @intCast(l.dims / 128), .z = 2 }, .block = .{ .x = 32 } }, s, &args);
+        }
+        const items = grouped.maxItems(routed_pairs, route_count, tile);
+        const gu_smem: u32 = if (w.gu == 4) 49152 else 0;
+        try goSmem(if (w.gu == 4) k.gateup_k4 else if (w.gu == 6) k.gateup_k6 else k.gateup, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id });
+        const groups: usize = if (rows > 2048) 4 else if (rows > 1024) 2 else 1;
+        const cb_per_g: usize = (l.dims / 128) / groups;
+        try s.d.check(s.d.api.cuMemsetD32Async(sy, 0, rows * l.dims, s.handle), "cuMemsetD32Async");
+        try go(k.down_k6_m1_atomic, s, .{ cb_per_g, items, groups }, 256, e.pdl, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, wts, sy, i(l.width), i(l.dims), i(sc.slots), i(cb_per_g), skip_id });
     }
 };
 

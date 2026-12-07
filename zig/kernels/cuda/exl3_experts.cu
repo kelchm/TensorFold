@@ -30,41 +30,41 @@ extern "C" __global__ void tf_exl3_grouped_2(tf_exl3::GroupedArgs a) {  // mul1,
 }
 
 // Specialized mcg decode kernels for uniform 2-bit (K2=4), 3-bit (K2=6), 4-bit (K2=8): no 15-way switch, shared rotated x.
-// _m8 variants (MR=8, rows<=4 for GU) use (u, nb, zz); MR=16 (rows>4 GU) uses (nb, zz, u) so each expert's tiles & empty tail group together (-2.72 ms C=4).
+// Both MR=8 and MR=16 GU use (nb, zz, u) so each expert's tiles & empty tail group together; MR=16 uses L2::evict_first (ld.global.cs) to preserve shared_gu in L2.
 extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k4(tf_exl3::GroupedKArgs a) {
-    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 4, 16>(a, blockIdx.z, blockIdx.x, blockIdx.y, a.xdiv);
+    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 4, 16, tf_exl3::GroupedKArgs, false, true>(a, blockIdx.z, blockIdx.x, blockIdx.y, a.xdiv);
 }
 
 extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k6(tf_exl3::GroupedKArgs a) {
-    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 6, 16>(a, blockIdx.z, blockIdx.x, blockIdx.y, a.xdiv);
+    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 6, 16, tf_exl3::GroupedKArgs, false, true>(a, blockIdx.z, blockIdx.x, blockIdx.y, a.xdiv);
 }
 
 extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k8(tf_exl3::GroupedKArgs a) {
-    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 8, 16>(a, blockIdx.z, blockIdx.x, blockIdx.y, a.xdiv);
+    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 8, 16, tf_exl3::GroupedKArgs, false, true>(a, blockIdx.z, blockIdx.x, blockIdx.y, a.xdiv);
 }
 
 extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k4_m8(tf_exl3::GroupedKArgs a) {
-    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 4, 8>(a, blockIdx.x, blockIdx.y, blockIdx.z, a.xdiv);
+    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 4, 8>(a, blockIdx.z, blockIdx.x, blockIdx.y, a.xdiv);
 }
 
 extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k6_m8(tf_exl3::GroupedKArgs a) {
-    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 6, 8>(a, blockIdx.x, blockIdx.y, blockIdx.z, a.xdiv);
+    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 6, 8>(a, blockIdx.z, blockIdx.x, blockIdx.y, a.xdiv);
 }
 
 extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k8_m8(tf_exl3::GroupedKArgs a) {
-    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 8, 8>(a, blockIdx.x, blockIdx.y, blockIdx.z, a.xdiv);
+    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 8, 8>(a, blockIdx.z, blockIdx.x, blockIdx.y, a.xdiv);
 }
 
 // Fused down-projection variants (sk==1): apply fwht128 + svh_d and write directly to y_out (skips z & down_slots_strided).
 // Grid (nb, u, mt) groups all 32 nblocks per expert for contiguous DRAM pages & clean empty-slot tail (-0.50 ms C=1, -3.26 ms C=4).
 extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k4_down(tf_exl3::GroupedDownArgs a) {
-    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 4, 16, tf_exl3::GroupedDownArgs, true>(a, blockIdx.y, blockIdx.x, blockIdx.z, a.xdiv);
+    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 4, 16, tf_exl3::GroupedDownArgs, true, true>(a, blockIdx.y, blockIdx.x, blockIdx.z, a.xdiv);
 }
 extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k6_down(tf_exl3::GroupedDownArgs a) {
-    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 6, 16, tf_exl3::GroupedDownArgs, true>(a, blockIdx.y, blockIdx.x, blockIdx.z, a.xdiv);
+    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 6, 16, tf_exl3::GroupedDownArgs, true, true>(a, blockIdx.y, blockIdx.x, blockIdx.z, a.xdiv);
 }
 extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k8_down(tf_exl3::GroupedDownArgs a) {
-    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 8, 16, tf_exl3::GroupedDownArgs, true>(a, blockIdx.y, blockIdx.x, blockIdx.z, a.xdiv);
+    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 8, 16, tf_exl3::GroupedDownArgs, true, true>(a, blockIdx.y, blockIdx.x, blockIdx.z, a.xdiv);
 }
 extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k4_m8_down(tf_exl3::GroupedDownArgs a) {
     tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 4, 8, tf_exl3::GroupedDownArgs, true>(a, blockIdx.y, blockIdx.x, blockIdx.z, a.xdiv);
@@ -686,6 +686,66 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k6_m1(c
                 v[1] * HAD_SCALE * fsv[1],
                 v[2] * HAD_SCALE * fsv[2],
                 v[3] * HAD_SCALE * fsv[3]);
+        }
+    }
+}
+
+// Column-grouped bit-deterministic int32 fixed-point (2^16) atomicAdd down_k6_m1 into `sy_i32[row, D]`:
+// eliminates 8x FP32 `ey` DRAM write+read while keeping 100% associative/commutative integer summation across CTA order.
+// Grid: (cb_per_group, items, G) where G=4 (rows>2048) or G=2 (rows<=2048) keeps 16 MiB strip L2-hot.
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k6_m1_atomic(
+        const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
+        const half* __restrict__ svh_d, const float* __restrict__ wts, int* __restrict__ sy_i32,
+        int K, int D, int slots, int cb_per_g, int skip) {
+    constexpr int M1_SH = 4 * (TPM * 64 + 2 * 8 * 4 * tile_words<6>()) * 2;
+    constexpr int M1_EP = TPH * GU_ES * 4;
+    __shared__ __align__(16) unsigned char smem_raw[M1_SH > M1_EP ? M1_SH : M1_EP];
+    __shared__ int rows_sh[TPM];
+    qmm_frag::grid_launch();
+    qmm_frag::grid_wait();
+    const int cb = blockIdx.z * cb_per_g + blockIdx.x, item = blockIdx.y;
+    if (item >= counts[0]) return;
+    const int e = items[3 * item];
+    if (e == skip) return;
+    const int first = items[3 * item + 1], cnt = items[3 * item + 2];
+    if (threadIdx.x < TPM) rows_sh[threadIdx.x] = (int)threadIdx.x < cnt ? members[first + threadIdx.x] : -1;
+    __syncthreads();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    float acc[TNB][4];
+    tmain_m1_k64<6, 4>(Xd, Td, rows_sh, cnt, e, K, D >> 4, cb, reinterpret_cast<half*>(smem_raw), acc);
+    float* Ed = reinterpret_cast<float*>(smem_raw);
+    const int g = lane >> 2, t = lane & 3;
+    const int n = cb * 128 + 4 * lane;
+    const uint2 sv2 = *reinterpret_cast<const uint2*>(svh_d + (size_t)e * D + n);
+    const half* sv = reinterpret_cast<const half*>(&sv2);
+    const float fsv[4] = {__half2float(sv[0]), __half2float(sv[1]), __half2float(sv[2]), __half2float(sv[3])};
+    for (int hf = 0; hf < 2 && hf * TPH < cnt; ++hf) {
+        if (hf) __syncthreads();
+#pragma unroll
+        for (int q = 0; q < TPM / 16; ++q) {
+            const int nb = hf * (TPM / 16) + q;
+            const int tok = q * 8 + 2 * t, col = warp * 16 + g;
+            Ed[(size_t)tok * GU_ES + col] = acc[nb][0];
+            Ed[(size_t)(tok + 1) * GU_ES + col] = acc[nb][1];
+            Ed[(size_t)tok * GU_ES + col + 8] = acc[nb][2];
+            Ed[(size_t)(tok + 1) * GU_ES + col + 8] = acc[nb][3];
+        }
+        __syncthreads();
+        for (int i = warp; i < TPH && hf * TPH + i < cnt; i += TNW) {
+            const int p = rows_sh[hf * TPH + i];
+            const int r = p / slots;
+            const float w = wts[p];
+            const float4 e4 = *reinterpret_cast<const float4*>(Ed + (size_t)i * GU_ES + 4 * lane);
+            float v[4] = {e4.x, e4.y, e4.z, e4.w};
+            fwht128(v, lane);
+            int* dst = sy_i32 + (size_t)r * D + n;
+            const float sc = w * HAD_SCALE * 65536.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float qv = fminf(fmaxf(v[j] * fsv[j] * sc, -2.0e8f), 2.0e8f);
+                atomicAdd(dst + j, __float2int_rn(qv));
+            }
         }
     }
 }

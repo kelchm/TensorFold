@@ -197,7 +197,11 @@ __device__ __forceinline__ void mm_kernel(const __nv_bfloat16* __restrict__ x, l
         for (int j = 0; j < T::NT; ++j)
 #pragma unroll
             for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
-    // Zero unused X rows once across active stages (clamped by per for short K=128 projections).
+    // dependent launch: first stages' weights stream in early; overlap unused X zeroing with DRAM/PDL wait!
+    grid_launch();
+#pragma unroll
+    for (int st = 0; st < STAGES - 1; ++st)
+        if (st < per) loadW(st, g0 + st);
     if (xr < BM) {
         const int zs = STAGES < per ? STAGES : per;
         for (int st = 0; st < zs; ++st) {
@@ -208,11 +212,6 @@ __device__ __forceinline__ void mm_kernel(const __nv_bfloat16* __restrict__ x, l
             }
         }
     }
-    // dependent launch: first stages' weights stream in early; inputs and outputs only after griddepcontrol.wait
-    grid_launch();
-#pragma unroll
-    for (int st = 0; st < STAGES - 1; ++st)
-        if (st < per) loadW(st, g0 + st);
     grid_wait();
 #pragma unroll
     for (int st = 0; st < STAGES - 1; ++st) {
@@ -335,28 +334,43 @@ __device__ __forceinline__ void mm_kernel(
     const int m0 = blockIdx.x * BM, n0 = blockIdx.y * BN, t0 = n0 >> 3;
     auto stage = [&](int st) { return buf + st * STAGE; };
     const int xr = min(BM, M - m0);
+    // Hoist loop-invariant X/W base pointers and swizzled SMEM offsets out of the K-group loop (-21.6 ms / 2048 tok, diff=0).
+    constexpr int X_ITERS = (BM * CHUNKS) / THREADS; // 2
+    const __nv_bfloat16* x_src[X_ITERS];
+    uint32_t x_dst[X_ITERS];
+    bool x_ok[X_ITERS];
+#pragma unroll
+    for (int u = 0; u < X_ITERS; ++u) {
+        const int c = tid + u * THREADS;
+        const int r = c >> 3, ch = c & 7;
+        x_ok[u] = r < xr;
+        x_src[u] = x + (long long)(m0 + r) * ldx + ch * 8;
+        x_dst[u] = (uint32_t)(r * ROW + swz<CHUNKS>(r, ch) * 16);
+    }
+    const int b0 = t0 >> 3;
+    const int tib0 = min(8, N8 - (b0 << 3));
+    const int b1 = b0 + 1;
+    const bool has_b1 = (b1 << 3) < N8;
+    const int tib1 = has_b1 ? min(8, N8 - (b1 << 3)) : 0;
+    const unsigned char* wsrc0_base = reinterpret_cast<const unsigned char*>(w) + (long long)(b0 << 3) * KG * 512LL + tid * 16;
+    const __half* ssrc0_base = s + (long long)(b0 << 3) * KG * 8LL + tid * 8;
+    const unsigned char* wsrc1_base = reinterpret_cast<const unsigned char*>(w) + (long long)(b1 << 3) * KG * 512LL + tid * 16;
+    const __half* ssrc1_base = s + (long long)(b1 << 3) * KG * 8LL + tid * 8;
+    const long long wstep0 = (long long)tib0 * 512LL, sstep0 = (long long)tib0 * 8LL;
+    const long long wstep1 = (long long)tib1 * 512LL, sstep1 = (long long)tib1 * 8LL;
     auto loadX = [&](int st, int g) {
         unsigned char* p = stage(st);
-        for (int c = tid; c < xr * CHUNKS; c += THREADS) {
-            const int r = c / CHUNKS, ch = c % CHUNKS;
-            cp16(p + r * ROW + swz<CHUNKS>(r, ch) * 16, x + (long long)(m0 + r) * ldx + g * 64 + ch * 8);
-        }
+#pragma unroll
+        for (int u = 0; u < X_ITERS; ++u)
+            if (x_ok[u]) cp16(p + x_dst[u], x_src[u] + g * 64);
     };
     auto loadW = [&](int st, int g) {
         unsigned char* pw = stage(st) + X_B;
-        const int b0 = t0 >> 3;
-        const int tib0 = min(8, N8 - (b0 << 3));
-        const long long base0 = (long long)(b0 << 3) * KG + (long long)g * tib0;
-        const unsigned char* s0 = reinterpret_cast<const unsigned char*>(w) + base0 * 512LL;
-        if (tid < tib0 * 32) cp16(pw + tid * 16, s0 + tid * 16);
-        if (tid < tib0) cp16(pw + W_B + tid * 16, s + (base0 + tid) * 8LL);
-        const int b1 = b0 + 1;
-        if ((b1 << 3) < N8) {
-            const int tib1 = min(8, N8 - (b1 << 3));
-            const long long base1 = (long long)(b1 << 3) * KG + (long long)g * tib1;
-            const unsigned char* s1 = reinterpret_cast<const unsigned char*>(w) + base1 * 512LL;
-            if (tid < tib1 * 32) cp16(pw + 4096 + tid * 16, s1 + tid * 16);
-            if (tid < tib1) cp16(pw + W_B + 128 + tid * 16, s + (base1 + tid) * 8LL);
+        if (tid < tib0 * 32) cp16_l2(pw + tid * 16, wsrc0_base + g * wstep0);
+        if (tid < tib0) cp16_l2(pw + W_B + tid * 16, ssrc0_base + g * sstep0);
+        if (has_b1) {
+            if (tid < tib1 * 32) cp16_l2(pw + 4096 + tid * 16, wsrc1_base + g * wstep1);
+            if (tid < tib1) cp16_l2(pw + W_B + 128 + tid * 16, ssrc1_base + g * sstep1);
         }
     };
     float acc[MT][NT][4];

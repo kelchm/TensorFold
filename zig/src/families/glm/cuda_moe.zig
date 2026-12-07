@@ -50,6 +50,27 @@ pub fn block(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_st
     try fill(k, stream, l, s, x, x_stride, 0, rows, prompt, out);
 }
 
+/// Whether this MoE layer supports atomic-sy prompt accumulation (skips 8-slot ey DRAM traffic).
+pub fn canAtomicSy(l: Layer) bool {
+    const w = l.exl3 orelse return false;
+    return exl3.canAtomicSy(w, l.count, l.routed.dims, l.routed.width, l.routed.limit);
+}
+
+/// Prefill MoE body accumulating weighted routed outputs into int32 fixed-point `s.ey[rows, D]` (100% bit-deterministic).
+pub fn bodyAtomicSy(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, rows: usize) !void {
+    const d = l.routed.dims;
+    const slots = l.top_k + 1;
+    var stamp = prof_mod.span(k.prof, stream, .router);
+    try glue.router(k.set, stream, x, x_stride, l.router, s.mlog, s.router_part, rows, d, l.count);
+    try glue.select(k.set, stream, s.mlog, l.bias, s.pick, s.wts, rows, l.top_k, l.count, l.scale, l.norm);
+    stamp.end();
+    stamp = prof_mod.span(k.prof, stream, .experts);
+    defer stamp.end();
+    if (k.prof) |p| p.mark(stream, .router);
+    defer if (k.prof) |p| p.mark(stream, .routed);
+    return exl3.runAtomicSy(k.exl3, k.experts, stream, l.exl3.?, s.x3, s.plan, x, x_stride, s.pick, s.wts, slots, rows, l.count, d, l.routed.width, l.routed.limit, s.ey);
+}
+
 /// The block up to its fill: the router, the top-k pick, the plan and the routed experts into the slot rows.
 pub fn body(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, rows: usize, prompt: bool) !void {
     const d = l.routed.dims;

@@ -335,8 +335,7 @@ __device__ void chunks_64_fp8_paged(const __nv_bfloat16* qa, const unsigned char
 #pragma unroll
       for (int p = 0; p < 4; ++p) {
         const float2 v = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(pairs[p], __NV_E4M3)));
-        out2[p] = __halves2bfloat162(__float2bfloat16_rn(__fmul_rn(v.x, row_scale)),
-                                     __float2bfloat16_rn(__fmul_rn(v.y, row_scale)));
+        out2[p] = __floats2bfloat162_rn(__fmul_rn(v.x, row_scale), __fmul_rn(v.y, row_scale));
       }
       *reinterpret_cast<uint4*>(kvs + wide(key, col16 * 2 + half)) = out_vec;
     }
@@ -539,8 +538,7 @@ __device__ void chunks_64_fp8_paged_direct(const __nv_bfloat16* qa, const unsign
 #pragma unroll
       for (int p = 0; p < 4; ++p) {
         const float2 v = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(pairs[p], __NV_E4M3)));
-        out2[p] = __halves2bfloat162(__float2bfloat16_rn(__fmul_rn(v.x, row_scale)),
-                                     __float2bfloat16_rn(__fmul_rn(v.y, row_scale)));
+        out2[p] = __floats2bfloat162_rn(__fmul_rn(v.x, row_scale), __fmul_rn(v.y, row_scale));
       }
       *reinterpret_cast<uint4*>(kvs + wide(key, col16 * 2 + half)) = out_vec;
     }

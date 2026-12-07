@@ -201,12 +201,33 @@ pub const Forward = struct {
         try glue.hcPre(f.set(), f.stream, b.x, hc.fn_w, hc.base, hc.scale, norm, b.normed, b.xs, b.post, b.comb, b.hcpart, c.eps, c.hc_eps, c.sinkhorn, rows, c.hidden, c.hc);
     }
 
-    fn postPre(f: *const Forward, r: Rank, hc: weights.Hc, norm: glue.Norm, rows: usize) !void {
+var atomic_sy_state: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=off, 2=on
+fn exl3AtomicSyOn() bool {
+    const v = atomic_sy_state.load(.monotonic);
+    if (v != 0) return v == 2;
+    const on = if (std.c.getenv("TF_GLM_EXL3_ATOMIC_SY")) |s| s[0] != '0' else true;
+    atomic_sy_state.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+    fn postPreFrom(f: *const Forward, r: Rank, g: u64, hc: weights.Hc, norm: glue.Norm, rows: usize) !void {
         const stamp = prof_mod.span(f.prof, f.stream, .glue);
         defer stamp.end();
         const c = &r.w.config;
         const b = r.b;
-        try glue.hcPostPre(f.set(), f.stream, b.x, b.gathered, b.post, b.comb, hc.fn_w, hc.base, hc.scale, norm, b.normed, b.xs, b.post, b.comb, b.hcpart, c.eps, c.hc_eps, c.sinkhorn, rows, c.hidden, c.hc);
+        try glue.hcPostPre(f.set(), f.stream, b.x, g, b.post, b.comb, hc.fn_w, hc.base, hc.scale, norm, b.normed, b.xs, b.post, b.comb, b.hcpart, c.eps, c.hc_eps, c.sinkhorn, rows, c.hidden, c.hc);
+    }
+
+    fn postPre(f: *const Forward, r: Rank, hc: weights.Hc, norm: glue.Norm, rows: usize) !void {
+        return f.postPreFrom(r, r.b.gathered, hc, norm, rows);
+    }
+
+    fn postPreCombineAtomic(f: *const Forward, r: Rank, hc: weights.Hc, norm: glue.Norm, rows: usize) !void {
+        const stamp = prof_mod.span(f.prof, f.stream, .glue);
+        defer stamp.end();
+        const c = &r.w.config;
+        const b = r.b;
+        try glue.hcPostPreCombine(f.set(), f.stream, b.x, b.moe.ey, true, b.moe.sy, b.moe.wts, 0, b.post, b.comb, hc.fn_w, hc.base, hc.scale, norm, b.normed, b.xs, b.post, b.comb, b.hcpart, c.eps, c.hc_eps, c.sinkhorn, rows, c.hidden, c.hc);
     }
 
     fn postPreCombine(f: *const Forward, r: Rank, m: moe.Layer, hc: weights.Hc, norm: glue.Norm, rows: usize) !void {
@@ -227,11 +248,15 @@ pub const Forward = struct {
         try glue.combineHcPost(f.set(), f.stream, b.moe.ey, y_f32, b.moe.sy, b.moe.wts, b.x, b.x, b.post, b.comb, rows, c.hidden, m.top_k + 1);
     }
 
-    fn post(f: *const Forward, r: Rank, rows: usize) !void {
+    fn postFrom(f: *const Forward, r: Rank, g: u64, rows: usize) !void {
         const stamp = prof_mod.span(f.prof, f.stream, .glue);
         defer stamp.end();
         const c = &r.w.config;
-        try glue.hcPost(f.set(), f.stream, r.b.x, r.b.x, r.b.gathered, r.b.post, r.b.comb, rows, c.hidden, c.hc, r.w.share.world);
+        try glue.hcPost(f.set(), f.stream, r.b.x, r.b.x, g, r.b.post, r.b.comb, rows, c.hidden, c.hc, r.w.share.world);
+    }
+
+    fn post(f: *const Forward, r: Rank, rows: usize) !void {
+        return f.postFrom(r, r.b.gathered, rows);
     }
 
     /// forward._mixer: the layer's KDA or DSA block on b.normed; `li`/`di`: its index among loaded KDA / DSA layers.
@@ -486,6 +511,7 @@ pub const Forward = struct {
             if (f.prof) |p| p.mark(f.stream, .gather_a);
             prof_mod.context(f.prof, j, null, .ffn);
             const fuse_moe_hc = fuse_hc and j + 1 < layers.len and layers[j].ffn == .moe;
+            const atomic_moe_sy = fuse_moe_hc and R >= 128 and moe.canAtomicSy(layers[j].ffn.moe) and exl3AtomicSyOn();
             const fuse_dec_combine = !fuse_hc and f.ranks.len == 1 and f.ranks[0].w.share.world == 1 and layers[j].ffn == .moe and c.hc == 4;
             for (f.ranks) |r| {
                 const l = r.w.layers[j];
@@ -495,7 +521,13 @@ pub const Forward = struct {
                     try f.post(r, R);
                     try f.pre(r, l.ffn_hc, l.post_norm, R);
                 }
-                if (fuse_moe_hc or fuse_dec_combine) {
+                if (atomic_moe_sy) {
+                    const stamp = prof_mod.span(f.prof, f.stream, .ffn);
+                    defer stamp.end();
+                    const m = l.ffn.moe;
+                    try moe.bodyAtomicSy(f.moeKernels(), f.stream, m, r.b.moe, r.b.normed, c.hidden, R);
+                    try moe.fillShared(f.moeKernels(), f.stream, m, r.b.moe, r.b.normed, c.hidden, 0, R);
+                } else if (fuse_moe_hc or fuse_dec_combine) {
                     const stamp = prof_mod.span(f.prof, f.stream, .ffn);
                     defer stamp.end();
                     const m = l.ffn.moe;
@@ -508,7 +540,9 @@ pub const Forward = struct {
             if (f.prof) |p| p.mark(f.stream, if (layers[j].ffn == .dense) .dense else .shared); // MoE: its fill
             if (pf) |p| try p.fork(f.stream, j, .n);
             try f.resolve(R);
-            if (fuse_moe_hc) {
+            if (atomic_moe_sy) {
+                try f.postPreCombineAtomic(f.ranks[0], layers[j + 1].attn_hc, layers[j + 1].in_norm, R);
+            } else if (fuse_moe_hc) {
                 try f.postPreCombine(f.ranks[0], layers[j].ffn.moe, layers[j + 1].attn_hc, layers[j + 1].in_norm, R);
             } else if (fuse_dec_combine) {
                 try f.postCombine(f.ranks[0], layers[j].ffn.moe, R);

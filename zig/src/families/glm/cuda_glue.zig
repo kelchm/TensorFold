@@ -290,7 +290,7 @@ pub fn hcPostPre(set: Set, stream: cuda.Stream, x: u64, g: u64, prev_post: u64, 
         .f32 => |p| .{ set.glue.hc_finish_f32w, p },
     };
     const mma = rows >= 64 and hcMmaOn();
-    const strip: usize = if (mma and rows > 384) 384 else rows;
+    const strip: usize = if (mma and rows > 256) 256 else rows;
     var r0: usize = 0;
     while (r0 < rows) : (r0 += strip) {
         const nr = @min(strip, rows - r0);
@@ -323,13 +323,13 @@ pub fn hcPostPreCombine(set: Set, stream: cuda.Stream, x: u64, ey: u64, y_f32: b
         .f32 => |p| .{ set.glue.hc_finish_f32w, p },
     };
     const mma = rows >= 64 and hcMmaOn();
-    const strip: usize = if (mma and rows > 384) 384 else rows;
+    const strip: usize = if (mma and rows > 256) 256 else rows;
     const ey_eb: usize = if (y_f32) 4 else 2;
     var r0: usize = 0;
     while (r0 < rows) : (r0 += strip) {
         const nr = @min(strip, rows - r0);
         const xr = x + r0 * s * d * 2;
-        const eyr = ey + r0 * slots * d * ey_eb;
+        const eyr = ey + r0 * (if (slots == 0) @as(usize, 1) else slots) * d * ey_eb;
         const syr = sy + r0 * d * 4;
         const wtsr = wts + r0 * slots * 4;
         const ppr = prev_post + r0 * s * 4;
