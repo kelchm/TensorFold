@@ -647,17 +647,17 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k6(cons
     prompt_down<6, 64>(Xd, Td, svh_d, y, K, D, smem_raw, rows_sh, cb, e, cnt, warp, lane);
 }
 
-// 3-bit mcg down with MT_W=1 (128 cols/CTA, grid.x = D/128, 33.8 KiB SMEM, lower reg pressure -> faster on GB10).
+// 3-bit mcg down with MT_W=1, ST=4 (128 cols/CTA, grid.x = D/128, 45.1 KiB SMEM -> 2 CTAs/SM on GB10).
 extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k6_m1(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
         const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
         float* __restrict__ y, int K, int D, int skip) {
-    constexpr int M1_SH = TSTAGES * (TPM * 64 + 2 * 8 * 4 * tile_words<6>()) * 2;  // 33,792 B
-    constexpr int M1_EP = TPH * GU_ES * 4;                                          // 16,896 B
+    constexpr int M1_SH = 4 * (TPM * 64 + 2 * 8 * 4 * tile_words<6>()) * 2;  // 45,056 B
+    constexpr int M1_EP = TPH * GU_ES * 4;                                    // 16,896 B
     __shared__ __align__(16) unsigned char smem_raw[M1_SH > M1_EP ? M1_SH : M1_EP];
     __shared__ int rows_sh[TPM];
     TF_EXL3_PROMPT_DOWN_HEAD()
     float acc[TNB][4];
-    tmain_m1_k64<6>(Xd, Td, rows_sh, cnt, e, K, D >> 4, cb, reinterpret_cast<half*>(smem_raw), acc);
+    tmain_m1_k64<6, 4>(Xd, Td, rows_sh, cnt, e, K, D >> 4, cb, reinterpret_cast<half*>(smem_raw), acc);
     float* Ed = reinterpret_cast<float*>(smem_raw);
     const int g = lane >> 2, t = lane & 3;
     const int n = cb * 128 + 4 * lane;
@@ -681,10 +681,11 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k6_m1(c
             const float4 e4 = *reinterpret_cast<const float4*>(Ed + (size_t)i * GU_ES + 4 * lane);
             float v[4] = {e4.x, e4.y, e4.z, e4.w};
             fwht128(v, lane);
-            float* o = y + (size_t)p * D + n;
-            *reinterpret_cast<float4*>(o) = make_float4(
-                v[0] * HAD_SCALE * fsv[0], v[1] * HAD_SCALE * fsv[1],
-                v[2] * HAD_SCALE * fsv[2], v[3] * HAD_SCALE * fsv[3]);
+            *reinterpret_cast<float4*>(y + (size_t)p * D + n) = make_float4(
+                v[0] * HAD_SCALE * fsv[0],
+                v[1] * HAD_SCALE * fsv[1],
+                v[2] * HAD_SCALE * fsv[2],
+                v[3] * HAD_SCALE * fsv[3]);
         }
     }
 }

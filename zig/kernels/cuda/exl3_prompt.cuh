@@ -264,7 +264,7 @@ __device__ __forceinline__ void tgateup(const half* __restrict__ Xg, const half*
 }
 
 // Down-projection main loop with MT_W=1 (8 warps x 1 tile = 128 cols/CTA, lower register pressure, faster K2=6 down).
-template <int K2>
+template <int K2, int ST = 4>
 __device__ __forceinline__ void tmain_m1_k64(const half* __restrict__ X0, const uint64_t* __restrict__ tp0,
         const int* rows_sh, int cnt, int e, int K, int NTILES, int cb, half* stage, float (&acc)[TNB][4]) {
     constexpr int TKT_ = 4, TW = tile_words<K2>(), PIECES = TW / 4;
@@ -315,7 +315,7 @@ __device__ __forceinline__ void tmain_m1_k64(const half* __restrict__ X0, const 
     }
     const size_t w_chunk_stride = (size_t)TKT_ * NTILES * TW;
     auto load = [&](int chunk) {
-        half* dst = stage + (size_t)(chunk % TSTAGES) * SH;
+        half* dst = stage + (size_t)(chunk % ST) * SH;
         const int k0 = chunk * 64;
 #pragma unroll
         for (int u = 0; u < X_ITERS; ++u)
@@ -327,16 +327,16 @@ __device__ __forceinline__ void tmain_m1_k64(const half* __restrict__ X0, const 
             if (w_live[u]) cp_async16(wdst + w_dst_off[u], w_src_base[u] + w_off, true);
     };
 #pragma unroll
-    for (int c = 0; c < TSTAGES - 1; ++c) {
+    for (int c = 0; c < ST - 1; ++c) {
         if (c < chunks) load(c);
         cp_commit();
     }
     for (int c = 0; c < chunks; ++c) {
-        cp_wait<TSTAGES - 2>();
+        cp_wait<ST - 2>();
         __syncthreads();
-        if (c + TSTAGES - 1 < chunks) load(c + TSTAGES - 1);
+        if (c + ST - 1 < chunks) load(c + ST - 1);
         cp_commit();
-        const half* base = stage + (size_t)(c % TSTAGES) * SH;
+        const half* base = stage + (size_t)(c % ST) * SH;
         const uint32_t* ws = reinterpret_cast<const uint32_t*>(base + TPM * 64);
 #pragma unroll
         for (int kk = 0; kk < TKT_; ++kk) {

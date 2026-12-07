@@ -37,7 +37,7 @@ fn absorbMmaOn() bool {
 }
 
 var mla64_state: std.atomic.Value(u8) = .init(0); // 0 unread, 1 off, 2 on
-fn mla64On() bool {
+pub fn mla64On() bool {
     const v = mla64_state.load(.monotonic);
     if (v != 0) return v == 2;
     const on = if (std.c.getenv("TF_GLM_MLA64")) |raw| !std.mem.eql(u8, std.mem.span(raw), "0") else true;

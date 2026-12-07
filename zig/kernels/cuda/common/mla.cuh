@@ -133,8 +133,9 @@ __device__ void chunks_wide(const __nv_bfloat16* qa, const __nv_bfloat16* lc, co
   for (int i = 0; i < MT; ++i)
     for (int j = 0; j < 8; ++j)
       for (int e = 0; e < 4; ++e) o[i][j][e] = 0.0f;
-  constexpr int tiles = CH / KT;
-  if (live) {
+  const int64_t end_k = sparse ? n : (limit + 1);
+  const int tiles_live = live ? (int)((min(start + (int64_t)CH, end_k) - start + KT - 1) / KT) : 0;
+  if (tiles_live > 0) {
     for (int idx = t; idx < HB * (KW / 8); idx += blockDim.x) {
       const int hd = idx / (KW / 8), u = idx % (KW / 8);
       const bool ok = h0 + hd < heads;
@@ -143,17 +144,17 @@ __device__ void chunks_wide(const __nv_bfloat16* qa, const __nv_bfloat16* lc, co
     load_kv(0);
     if constexpr (!FP8) {
       commit();
-      load_kv(1);
+      if (tiles_live > 1) load_kv(1);
       commit();
     } else {
       commit();  // for qs cp16
     }
   }
-  for (int tile = 0; live && tile < tiles; ++tile) {
+  for (int tile = 0; tile < tiles_live; ++tile) {
     if constexpr (FP8) {
       if (tile == 0) wait<0>();
     } else {
-      if (tile + 1 < tiles)
+      if (tile + 1 < tiles_live)
         wait<1>();
       else
         wait<0>();
@@ -241,9 +242,9 @@ __device__ void chunks_wide(const __nv_bfloat16* qa, const __nv_bfloat16* lc, co
     for (int i = 0; i < MT; ++i)
       for (int hf = 0; hf < 2; ++hf) l[i][hf] = __fmaf_rn(l[i][hf], alpha[i][hf], stat[HB + i * 16 + hf * 8 + g]);
     if constexpr (FP8) {
-      if (tile + 1 < tiles) load_kv(tile + 1);
+      if (tile + 1 < tiles_live) load_kv(tile + 1);
     } else {
-      if (tile + 2 < tiles) load_kv(tile + 2);
+      if (tile + 2 < tiles_live) load_kv(tile + 2);
       commit();
     }
   }
@@ -350,8 +351,9 @@ __device__ void chunks_64_fp8_paged(const __nv_bfloat16* qa, const unsigned char
     for (int j = 0; j < 8; ++j)
 #pragma unroll
       for (int e = 0; e < 4; ++e) o[i][j][e] = 0.0f;
-  constexpr int tiles = CH / KT64;  // 32 tiles of 16 keys
-  if (live) {
+  const int64_t end_k = sparse ? n : (limit + 1);
+  const int tiles_live = live ? (int)((min(start + (int64_t)CH, end_k) - start + KT64 - 1) / KT64) : 0;
+  if (tiles_live > 0) {
     for (int idx = t; idx < HB * (KW / 8); idx += 512) {
       const int hd = idx / (KW / 8), u = idx % (KW / 8);
       const bool ok = h0 + hd < heads;
@@ -363,9 +365,9 @@ __device__ void chunks_64_fp8_paged(const __nv_bfloat16* qa, const unsigned char
     __syncwarp();
     dequant_kv();
   }
-  for (int tile = 0; live && tile < tiles; ++tile) {
+  for (int tile = 0; tile < tiles_live; ++tile) {
     __syncthreads();
-    if (tile + 1 < tiles) prefetch_kv8(tile + 1);
+    if (tile + 1 < tiles_live) prefetch_kv8(tile + 1);
     const int64_t first = start + tile * KT64;
     // QK^T: all 16 warps active! Each warp computes 16 heads x 8 keys over half of LW (256 dims).
     const int h16 = wg * 32 + hh * 16;
@@ -458,7 +460,7 @@ __device__ void chunks_64_fp8_paged(const __nv_bfloat16* qa, const unsigned char
     __syncthreads();
     for (int i = 0; i < MT; ++i)
       for (int hf = 0; hf < 2; ++hf) l[i][hf] = __fmaf_rn(l[i][hf], alpha[i][hf], stat[HB + wg * 32 + i * 16 + hf * 8 + g]);
-    if (tile + 1 < tiles) {
+    if (tile + 1 < tiles_live) {
       wait<0>();
       __syncwarp();
       dequant_kv();
@@ -605,13 +607,12 @@ __device__ void chunks_64_fp8_paged_direct(const __nv_bfloat16* qa, const unsign
       }
     }
     __syncthreads();
-    if (t < HB) stat[t] = fmaxf(red[t * 2], red[t * 2 + 1]);
-    __syncthreads();
+    // All warps read red[hr*2..hr*2+1]; ks==0 writes disjoint stat[hr*2+kg] -> saves 1 full 512-thread barrier/tile.
     float alpha[MT][2];
     for (int i = 0; i < MT; ++i)
       for (int hf = 0; hf < 2; ++hf) {
         const int hr = wg * 32 + i * 16 + hf * 8 + g;
-        const float tm = stat[hr];
+        const float tm = fmaxf(red[hr * 2], red[hr * 2 + 1]);
         const bool active = tm != -INFINITY;
         const float nm = active ? fmaxf(m[i][hf], tm) : m[i][hf];
         alpha[i][hf] = active ? (m[i][hf] == -INFINITY ? 0.0f : glm_triton::exp_approx(m[i][hf] - nm)) : 1.0f;
@@ -625,12 +626,16 @@ __device__ void chunks_64_fp8_paged_direct(const __nv_bfloat16* qa, const unsign
           const int col = kg * 8 + q * 2;
           *reinterpret_cast<__nv_bfloat162*>(ps + narrow16(hr, col >> 3) + (col & 7)) = __floats2bfloat162_rn(p[0], p[1]);
           const float s = quad_sum(p[0] + p[1]);
-          if (q == 0) red[hr * 2 + kg] = s;
+          if (q == 0) stat[hr * 2 + kg] = s;
         }
         m[i][hf] = nm;
       }
     __syncthreads();
-    if (t < HB) stat[HB + t] = red[t * 2] + red[t * 2 + 1];
+    for (int i = 0; i < MT; ++i)
+      for (int hf = 0; hf < 2; ++hf) {
+        const int hr = wg * 32 + i * 16 + hf * 8 + g;
+        l[i][hf] = __fmaf_rn(l[i][hf], alpha[i][hf], stat[hr * 2] + stat[hr * 2 + 1]);
+      }
     for (int i = 0; i < MT; ++i)
       for (int j = 0; j < 8; ++j)
         for (int e = 0; e < 4; ++e) o[i][j][e] = __fmul_rn(o[i][j][e], alpha[i][e / 2]);
@@ -647,10 +652,8 @@ __device__ void chunks_64_fp8_paged_direct(const __nv_bfloat16* qa, const unsign
         }
       }
     }
-    __syncthreads();
-    for (int i = 0; i < MT; ++i)
-      for (int hf = 0; hf < 2; ++hf) l[i][hf] = __fmaf_rn(l[i][hf], alpha[i][hf], stat[HB + wg * 32 + i * 16 + hf * 8 + g]);
     if (tile + 1 < tiles) {
+      __syncthreads();
       wait<0>();
       __syncwarp();
       dequant_kv();

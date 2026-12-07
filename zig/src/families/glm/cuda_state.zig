@@ -225,17 +225,22 @@ pub const Buffers = struct {
     part: u64, // fp32 [rows][dims]: this rank's partial rows a split exchange sends from
 
     pub fn init(d: *const cuda.Driver, w: *const weights.Weights, rows: usize, prefill: bool, capacity: usize) !Buffers {
-        return make(d, w, rows, prefill, capacity, rows, prefill, null);
+        return make(d, w, rows, prefill, capacity, rows, prefill, null, false);
+    }
+
+    /// Prompt buffers with optional direct64 FP8-paged po cap & disjoint site scratch aliasing (TP=1).
+    pub fn initPrompt(d: *const cuda.Driver, w: *const weights.Weights, rows: usize, capacity: usize, kv8_paged: bool) !Buffers {
+        return make(d, w, rows, true, capacity, rows, true, null, kv8_paged);
     }
 
     /// A shared window's scratch: `rows` rows of several streams, each one's attention and KDA chain on `window_rows`.
     pub fn initShared(d: *const cuda.Driver, w: *const weights.Weights, rows: usize, capacity: usize) !Buffers {
-        return make(d, w, rows, false, capacity, window_rows, true, null);
+        return make(d, w, rows, false, capacity, window_rows, true, null, false);
     }
 
     /// A paired step's second chunk: its own rows across sites and streams, and `of`'s scratch for one site's work.
     pub fn initTwin(d: *const cuda.Driver, w: *const weights.Weights, of: *const Buffers, capacity: usize) !Buffers {
-        return make(d, w, of.rows, of.prefill, capacity, of.rows, of.prefill, of);
+        return make(d, w, of.rows, of.prefill, capacity, of.rows, of.prefill, of, false);
     }
 
     /// The fields a twin holds apart, by their index in make's sizes (make reads the fields from these indexes too).
@@ -249,8 +254,47 @@ pub const Buffers = struct {
         return false;
     }
 
+    /// Disjoint site-group tag for TP=1 prefill aliasing: 0=persistent, 1=KDA, 2=DSA, 3=Dense, 4=MoE.
+    fn siteGroup(i: usize) u8 {
+        return switch (i) {
+            8...17, 75 => 1,
+            18...25, 27...33, 35...38, 40...41 => 2,
+            44...47 => 3,
+            48...61, 71...74 => 4,
+            else => 0,
+        };
+    }
+
+    /// Allocates persistent group 0 sequentially, then overlays disjoint site groups 1..4 at base_end.
+    fn arenaAliased(d: *const cuda.Driver, sizes: []const usize, out: []u64) !Arena {
+        var offs: [twin_checked]usize = undefined;
+        var base: usize = 0;
+        for (sizes, 0..) |n, i| {
+            if (siteGroup(i) != 0) continue;
+            const at = std.mem.alignForward(usize, base, 256);
+            offs[i] = at;
+            base = at + n;
+        }
+        const group_start = std.mem.alignForward(usize, base, 256);
+        var cursors = [_]usize{ group_start, group_start, group_start, group_start, group_start };
+        for (sizes, 0..) |n, i| {
+            const g = siteGroup(i);
+            if (g == 0) continue;
+            const at = std.mem.alignForward(usize, cursors[g], 256);
+            offs[i] = at;
+            cursors[g] = at + n;
+        }
+        var total = group_start;
+        for (cursors[1..]) |end| total = @max(total, end);
+        var a: Arena = .{ .buf = try cuda.DeviceBuffer.alloc(d, @max(total, 256)), .used = total };
+        errdefer a.buf.free();
+        try a.buf.fill8(0, null);
+        for (offs, out) |off, *p| p.* = a.buf.ptr + off;
+        return a;
+    }
+
     /// `seg`: a stream's most attention rows; `own_proj`: its KDA projection rows are here, not in the state.
-    fn make(d: *const cuda.Driver, w: *const weights.Weights, rows: usize, prefill: bool, capacity: usize, seg: usize, own_proj: bool, twin: ?*const Buffers) !Buffers {
+    fn make(d: *const cuda.Driver, w: *const weights.Weights, rows: usize, prefill: bool, capacity: usize, seg: usize, own_proj: bool, twin: ?*const Buffers, kv8_paged: bool) !Buffers {
         const c = &w.config;
         const s = &w.share;
         const D: usize = c.hidden;
@@ -266,17 +310,34 @@ pub const Buffers = struct {
         const pairs = rows * slots;
         const count: usize = c.experts;
         const lw: usize = c.kv_lora;
-        const part_rows = if (prefill) @min(rows, dsa_block.prompt_att_rows) else seg;
+        const direct64_cap = prefill and kv8_paged and s.world == 1 and HL == 64 and latent.mla64On();
+        const part_rows = if (direct64_cap) @min(rows, 63) else if (prefill) @min(rows, dsa_block.prompt_att_rows) else seg;
         const nch = latent.chunksFor(@min(capacity, dense_reach) + seg);
-        const partial_rows = @max(nch * part_rows, latent.chunksFor(sparse.width) * seg); // dense calls, or one sparse
+        const partial_seg = if (direct64_cap) @min(seg, 63) else seg;
+        const partial_rows = @max(nch * part_rows, latent.chunksFor(sparse.width) * partial_seg); // dense calls, or one sparse
         const np_max = capacity / sparse.pool;
         const sel = selectLs(rows, prefill, seg, np_max);
         var mm: usize = 4;
         // windows under rows_from rows keep their K slices apart (a prompt's tail chunk on the prefill buffers too)
         for (b16Shapes(w)) |sh_| mm = @max(mm, b16.partBytes(@min(rows, b16.rows_from - 1), sh_[0], sh_[1]));
         var x3: [4]usize = @splat(4); // EXL3 experts: each layer's path (the prompt kernels', or the grouped one) sizes it
-        for (w.layers) |l| if (l.ffn == .moe) if (l.ffn.moe.exl3) |x| exl3.mostScratch(&x3, rows, D, ew, prefill, x);
-        if (w.mtp) |m| if (m.layer.ffn == .moe) if (m.layer.ffn.moe.exl3) |x| exl3.mostScratch(&x3, rows, D, ew, prefill, x);
+        var all_exl3 = true;
+        for (w.layers) |l| if (l.ffn == .moe) {
+            if (l.ffn.moe.exl3) |x| {
+                exl3.mostScratch(&x3, rows, D, ew, prefill, x);
+            } else {
+                all_exl3 = false;
+            }
+        };
+        if (w.mtp) |m| if (m.layer.ffn == .moe) {
+            if (m.layer.ffn.moe.exl3) |x| {
+                exl3.mostScratch(&x3, rows, D, ew, prefill, x);
+            } else {
+                all_exl3 = false;
+            }
+        };
+        const eact_bytes: usize = if (all_exl3) 4 else pairs * ew * 2;
+        const ey_bytes: usize = pairs * D * 4;
         var split = false; // a KDA stack in two parts moves each part's rows through one more buffer
         for (w.layers) |l| split = split or (l.mixer == .kda and l.mixer.kda.proj == .split);
         const hist_len = if (pairs > cuda.grouped.small) (pairs + cuda.grouped.small - 1) / cuda.grouped.small * (count + 1) else 1;
@@ -309,7 +370,7 @@ pub const Buffers = struct {
             rows * count * 4, pairs * 4, pairs * 4, pairs * 4, // mlog, pick, wts, members
             experts.maxItems(pairs, count + 1, experts.tile) * 3 * 4, // items (the decode tile's count bounds the prompt's)
             8,              @max(1, pairs) * 4, hist_len * 4, // counts, rank, hist
-            pairs * ew * 2, pairs * D * 4,      rows * 2 * sh * 2,
+            eact_bytes, ey_bytes,      rows * 2 * sh * 2,
             rows * sh * 2,
             rows * (sh / 64) * 4, rows * D * 4, // sxs, sy
             rows * D * 2,         rows * D * 2,
@@ -324,7 +385,7 @@ pub const Buffers = struct {
             if (!twinHolds(i)) bytes.* = 0;
         };
         var p: [sizes.len]u64 = undefined;
-        const a = try arena(d, &held, &p);
+        const a = if (prefill and twin == null and s.world == 1) try arenaAliased(d, &held, &p) else try arena(d, &held, &p);
         var out: Buffers = .{
             .arena = a,
             .rows = rows,
