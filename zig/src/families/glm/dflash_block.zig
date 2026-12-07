@@ -91,7 +91,7 @@ pub fn ingestPass(dr: *Drafter, e: anytype, N: usize) !void {
     }
 }
 
-fn conv(dr: *const Drafter, e: anytype, z: u64, which: i32, base: u64, out: u64, add: bool, M: usize) !void {
+fn conv(dr: *const Drafter, e: anytype, z: u64, which: i32, base: u64, out: u64, add: bool, M: usize, emit_gs: bool) !void {
     var a: cuda.Args = .{};
     a.add(z);
     a.add(dr.dyn);
@@ -99,6 +99,7 @@ fn conv(dr: *const Drafter, e: anytype, z: u64, which: i32, base: u64, out: u64,
     a.add(base);
     a.add(out);
     a.add(@as(i32, @intFromBool(add)));
+    a.add(if (emit_gs) dr.gs else @as(u64, 0));
     try go(dr.k.conv, .{ .x = @intCast(M), .y = D / 1024 }, 256, e, &a);
 }
 
@@ -110,8 +111,8 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool) !void {
         // attention, wrapped in the attention conv
         try glue.rmsnorm(set(e), e.stream, dr.x, D, l.in_norm, dr.y, D, dr.gs, df.EPS, M, D);
         try linGs(dr, e, dr.y, l.a_proj, dr.dyn, M, false, true);
-        try conv(dr, e, dr.y, 0, l.a_base, dr.y2, false, M);
-        try lin(dr, e, dr.y2, l.qkv, dr.qkv, M, false);
+        try conv(dr, e, dr.y, 0, l.a_base, dr.y2, false, M, l.qkv == .q4);
+        try linGs(dr, e, dr.y2, l.qkv, dr.qkv, M, false, l.qkv == .q4);
         {
             var a: cuda.Args = .{};
             a.add(dr.qkv);
@@ -135,20 +136,22 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool) !void {
             try go(dr.k.attn_part, .{ .x = @intCast(S), .y = 8, .z = df.CH }, 256, e, &a);
             var b: cuda.Args = .{};
             for ([_]u64{ dr.pm, dr.pl, dr.pacc, dr.att }) |p| b.add(p);
+            b.add(if (l.o == .q4) dr.gs else @as(u64, 0));
             try go(dr.k.attn_merge, .{ .x = @intCast(M), .y = df.QH }, df.HD, e, &b);
         }
-        try lin(dr, e, dr.att, l.o, dr.a, M, false);
-        try conv(dr, e, dr.a, 1, l.a_base + 2 * D * 2, dr.x, true, M);
+        try linGs(dr, e, dr.att, l.o, dr.a, M, false, l.o == .q4);
+        try conv(dr, e, dr.a, 1, l.a_base + 2 * D * 2, dr.x, true, M, false);
         // the MLP, wrapped in the MLP conv
         try glue.rmsnorm(set(e), e.stream, dr.x, D, l.post_norm, dr.y, D, dr.gs, df.EPS, M, D);
         try linGs(dr, e, dr.y, l.m_proj, dr.dyn, M, false, true);
-        try conv(dr, e, dr.y, 0, l.m_base, dr.y2, false, M);
-        try lin(dr, e, dr.y2, l.gu, dr.gu, M, false);
+        try conv(dr, e, dr.y, 0, l.m_base, dr.y2, false, M, l.gu == .q4);
+        try linGs(dr, e, dr.y2, l.gu, dr.gu, M, false, l.gu == .q4);
         {
             var a: cuda.Args = .{};
             a.add(dr.gu);
             a.add(dr.act);
             a.add(@as(i32, @intCast(dr.ff)));
+            a.add(if (!dr.split and l.down == .q4) dr.gs else @as(u64, 0));
             try go(dr.k.swiglu, .{ .x = @intCast(M), .y = @intCast((dr.ff + 1023) / 1024) }, 256, e, &a);
         }
         if (dr.split) { // each rank's share of down's K as fp32 partials, gathered and summed in rank order
@@ -161,8 +164,8 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool) !void {
             a.add(@as(i32, @intCast(M)));
             a.add(@as(i32, @intCast(dr.world)));
             try go(dr.k.sumn, .{ .x = @intCast(M), .y = D / 1024 }, 256, e, &a);
-        } else try lin(dr, e, dr.act, l.down, dr.a, M, false);
-        try conv(dr, e, dr.a, 1, l.m_base + 2 * D * 2, dr.x, true, M);
+        } else try linGs(dr, e, dr.act, l.down, dr.a, M, false, l.down == .q4);
+        try conv(dr, e, dr.a, 1, l.m_base + 2 * D * 2, dr.x, true, M, false);
     }
     // every row through the drafts' 4-bit head (this rank's vocabulary), its 16 best, gathered; rank 0's projections
     // At S=1, row 0 is the anchor (never read by dflash_select): run head/top16/hproj on rows 1..7 only.

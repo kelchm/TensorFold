@@ -99,29 +99,72 @@ extern "C" __global__ void df_ctx_kv(const __nv_bfloat16* __restrict__ kv, const
 }
 
 // Two-tap dynamic causal conv over a block: y[t] = sum_o (base[o] + dyn[t][o][c / 16]) * z[t - o]; add or store.
+// When gs != nullptr, also emits the 64-channel group sums of the stored bf16 outputs (fusing df_gsum).
 extern "C" __global__ void df_conv(const __nv_bfloat16* __restrict__ z, const __nv_bfloat16* __restrict__ dyn, int which,
-                                   const __nv_bfloat16* __restrict__ base, __nv_bfloat16* __restrict__ out, int add) {
+                                   const __nv_bfloat16* __restrict__ base, __nv_bfloat16* __restrict__ out, int add,
+                                   float* __restrict__ gs) {
     glm_pdl::enter();
     const int r = blockIdx.x, t = r % BLOCK;
     const __nv_bfloat16* dr = dyn + (long long)r * 4 * GROUPS + which * 2 * GROUPS;
-    for (int c = blockIdx.y * 1024 + threadIdx.x; c < (blockIdx.y + 1) * 1024; c += blockDim.x) {
-        const int g = c / GROUP;
-        float y = (bf(base[c]) + bf(dr[g])) * bf(z[(long long)r * D + c]);
-        if (t > 0) y += (bf(base[D + c]) + bf(dr[GROUPS + g])) * bf(z[(long long)(r - 1) * D + c]);
-        __nv_bfloat16* o = out + (long long)r * D + c;
-        *o = add ? tobf(bf(*o) + bf(tobf(y))) : tobf(y);
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+#pragma unroll
+    for (int kg = 0; kg < 2; ++kg) {
+        const int g64 = blockIdx.y * 16 + w * 2 + kg;
+        const int c0 = g64 * 64 + lane;
+        const int c1 = c0 + 32;
+        const int grp0 = c0 / GROUP, grp1 = c1 / GROUP;
+        float y0 = (bf(base[c0]) + bf(dr[grp0])) * bf(z[(long long)r * D + c0]);
+        float y1 = (bf(base[c1]) + bf(dr[grp1])) * bf(z[(long long)r * D + c1]);
+        if (t > 0) {
+            y0 += (bf(base[D + c0]) + bf(dr[GROUPS + grp0])) * bf(z[(long long)(r - 1) * D + c0]);
+            y1 += (bf(base[D + c1]) + bf(dr[GROUPS + grp1])) * bf(z[(long long)(r - 1) * D + c1]);
+        }
+        __nv_bfloat16* o0 = out + (long long)r * D + c0;
+        __nv_bfloat16* o1 = out + (long long)r * D + c1;
+        const __nv_bfloat16 v0 = add ? tobf(bf(*o0) + bf(tobf(y0))) : tobf(y0);
+        const __nv_bfloat16 v1 = add ? tobf(bf(*o1) + bf(tobf(y1))) : tobf(y1);
+        *o0 = v0;
+        *o1 = v1;
+        if (gs != nullptr) {
+            float s = bf(v0) + bf(v1);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+            if (lane == 0) gs[(long long)r * (D / 64) + g64] = s;
+        }
     }
 }
 
 // SwiGLU over [gate | up] rows (width F each): bf16(bf16(silu(g)) * u). grid (R, ceil(F / 1024)), 256 threads.
-extern "C" __global__ void df_swiglu(const __nv_bfloat16* __restrict__ gu, __nv_bfloat16* __restrict__ out, int F) {
+// When gs != nullptr, also emits the 64-channel group sums of the stored bf16 outputs (fusing df_gsum).
+extern "C" __global__ void df_swiglu(const __nv_bfloat16* __restrict__ gu, __nv_bfloat16* __restrict__ out, int F,
+                                     float* __restrict__ gs) {
     glm_pdl::enter();
     const int r = blockIdx.x;
     const __nv_bfloat16* g = gu + (long long)r * 2 * F;
-    for (int c = blockIdx.y * 1024 + threadIdx.x; c < (blockIdx.y + 1) * 1024 && c < F; c += blockDim.x) {
-        const float x = bf(g[c]);
-        const float s = bf(tobf(x / (1.0f + expf(-x))));
-        out[(long long)r * F + c] = tobf(s * bf(g[F + c]));
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+#pragma unroll
+    for (int kg = 0; kg < 2; ++kg) {
+        const int g64 = blockIdx.y * 16 + w * 2 + kg;
+        const int c0 = g64 * 64 + lane;
+        if (c0 >= F) continue;
+        const int c1 = c0 + 32;
+        const float x0 = bf(g[c0]);
+        const float s0 = bf(tobf(x0 / (1.0f + expf(-x0))));
+        const __nv_bfloat16 v0 = tobf(s0 * bf(g[F + c0]));
+        out[(long long)r * F + c0] = v0;
+        float sum = bf(v0);
+        if (c1 < F) {
+            const float x1 = bf(g[c1]);
+            const float s1 = bf(tobf(x1 / (1.0f + expf(-x1))));
+            const __nv_bfloat16 v1 = tobf(s1 * bf(g[F + c1]));
+            out[(long long)r * F + c1] = v1;
+            sum += bf(v1);
+        }
+        if (gs != nullptr) {
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
+            if (lane == 0) gs[(long long)r * (F / 64) + g64] = sum;
+        }
     }
 }
 
@@ -254,8 +297,9 @@ extern "C" __global__ void __launch_bounds__(256) df_attn_part(const __nv_bfloat
 }
 
 // The chunks' partials of row r, head h into o[r][h] (bf16). grid (R, QH), 128 threads (a thread a dim).
+// When gs != nullptr, also emits the two 64-channel group sums for head h (fusing df_gsum).
 extern "C" __global__ void df_attn_merge(const float* __restrict__ pm, const float* __restrict__ pl, const float* __restrict__ pacc,
-                                         __nv_bfloat16* __restrict__ o) {
+                                         __nv_bfloat16* __restrict__ o, float* __restrict__ gs) {
     glm_pdl::enter();
     const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
     const long long base = ((long long)r * QH + h) * CH;
@@ -267,7 +311,18 @@ extern "C" __global__ void df_attn_merge(const float* __restrict__ pm, const flo
         l += pl[base + c] * w;
         a += pacc[(base + c) * HD + d] * w;
     }
-    o[(long long)r * QH * HD + h * HD + d] = tobf(a / l);
+    const __nv_bfloat16 ov = tobf(a / l);
+    o[(long long)r * QH * HD + h * HD + d] = ov;
+    if (gs != nullptr) {
+        __shared__ float wsum[4];
+        float s = bf(ov);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+        if ((d & 31) == 0) wsum[d >> 5] = s;
+        __syncthreads();
+        if (d == 0) gs[(long long)r * (QH * HD / 64) + h * 2] = wsum[0] + wsum[1];
+        if (d == 64) gs[(long long)r * (QH * HD / 64) + h * 2 + 1] = wsum[2] + wsum[3];
+    }
 }
 
 // x += y (bf16 rows of D). grid (R, D / 1024), 256 threads.
@@ -323,22 +378,83 @@ __device__ void takeBest(float* sv, int* si, int n, float* rv, int* ri, float* o
 }
 }  // namespace
 
+// Register-resident top-16 over CHUNK_COLS=4096 (16 elements/thread, 96 B SMEM): bit-identical to takeBest.
 extern "C" __global__ void __launch_bounds__(256) df_top16_part(const __nv_bfloat16* __restrict__ logits, int cols, int offset,
                                                                 float* __restrict__ pv, int* __restrict__ pi) {
     glm_pdl::enter();
-    __shared__ float sv[CHUNK_COLS];
-    __shared__ int si[CHUNK_COLS];
     __shared__ float rv[8];
-    __shared__ int ri[16];
+    __shared__ int ri[8];
+    __shared__ int s_win;
     const int r = blockIdx.x, c0 = blockIdx.y * CHUNK_COLS;
     const int n = min(CHUNK_COLS, cols - c0);
-    for (int j = threadIdx.x; j < n; j += blockDim.x) {
-        sv[j] = bf(logits[(long long)r * cols + c0 + j]);
-        si[j] = offset + c0 + j;
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    const __nv_bfloat16* row = logits + (long long)r * cols + c0;
+    float vals[16];
+    int idxs[16];
+    if (n == CHUNK_COLS && ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u)) {
+        const uint4* r4 = reinterpret_cast<const uint4*>(row);
+        const uint4 v0 = r4[tid];
+        const uint4 v1 = r4[tid + 256];
+        const __nv_bfloat16* h0 = reinterpret_cast<const __nv_bfloat16*>(&v0);
+        const __nv_bfloat16* h1 = reinterpret_cast<const __nv_bfloat16*>(&v1);
+        const int b0 = offset + c0 + tid * 8;
+        const int b1 = offset + c0 + (tid + 256) * 8;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            vals[k] = bf(h0[k]);
+            idxs[k] = b0 + k;
+            vals[8 + k] = bf(h1[k]);
+            idxs[8 + k] = b1 + k;
+        }
+    } else {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int j0 = tid * 8 + k;
+            const int j1 = (tid + 256) * 8 + k;
+            vals[k] = j0 < n ? bf(row[j0]) : -INFINITY;
+            idxs[k] = offset + c0 + j0;
+            vals[8 + k] = j1 < n ? bf(row[j1]) : -INFINITY;
+            idxs[8 + k] = offset + c0 + j1;
+        }
     }
-    __syncthreads();
+    float bv = -INFINITY;
+    int bi = 0x7fffffff, bk = -1;
+#pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        if (better(vals[k], idxs[k], bv, bi)) { bv = vals[k]; bi = idxs[k]; bk = k; }
+    }
     const long long base = ((long long)r * gridDim.y + blockIdx.y) * TOP;
-    for (int t = 0; t < TOP; ++t) takeBest(sv, si, n, rv, ri, pv + base + t, pi + base + t);
+    for (int t = 0; t < TOP; ++t) {
+        float wv = bv;
+        int wi = bi;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, wv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, wi, o);
+            if (better(ov, oi, wv, wi)) { wv = ov; wi = oi; }
+        }
+        if (lane == 0) { rv[w] = wv; ri[w] = wi; }
+        __syncthreads();
+        if (tid == 0) {
+            int best = 0;
+            for (int k = 1; k < 8; ++k)
+                if (better(rv[k], ri[k], rv[best], ri[best])) best = k;
+            pv[base + t] = rv[best];
+            pi[base + t] = ri[best];
+            s_win = ri[best];
+        }
+        __syncthreads();
+        if (bi == s_win && bk >= 0) {
+            vals[bk] = -INFINITY;
+            bv = -INFINITY;
+            bi = 0x7fffffff;
+            bk = -1;
+#pragma unroll
+            for (int k = 0; k < 16; ++k) {
+                if (better(vals[k], idxs[k], bv, bi)) { bv = vals[k]; bi = idxs[k]; bk = k; }
+            }
+        }
+    }
 }
 
 extern "C" __global__ void __launch_bounds__(256) df_top16_merge(const float* __restrict__ pv, const int* __restrict__ pi, int chunks,
