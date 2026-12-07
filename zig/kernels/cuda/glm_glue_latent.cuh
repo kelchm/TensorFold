@@ -84,7 +84,9 @@ extern "C" __global__ void __launch_bounds__(128)
   float w[8][8];
 #pragma unroll
   for (int rep = 0; rep < 8; ++rep) {
-    const uint4 u = __ldg(reinterpret_cast<const uint4*>(wk + (h * D + k0 + 32 * rep) * LW + n0));
+    const uint4* ptr = reinterpret_cast<const uint4*>(wk + (h * D + k0 + 32 * rep) * LW + n0);
+    uint4 u;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];\n" : "=r"(u.x), "=r"(u.y), "=r"(u.z), "=r"(u.w) : "l"(ptr));
     const __nv_bfloat16* hp = reinterpret_cast<const __nv_bfloat16*>(&u);
 #pragma unroll
     for (int j = 0; j < 8; ++j) w[rep][j] = bf(hp[j]);
@@ -123,7 +125,9 @@ extern "C" __global__ void __launch_bounds__(128)
   float w[8][8];
 #pragma unroll
   for (int rep = 0; rep < 8; ++rep) {
-    const uint4 u = __ldg(reinterpret_cast<const uint4*>(wv + (h * DV + n0 + nb + 2 * rep) * LW + kb));
+    const uint4* ptr = reinterpret_cast<const uint4*>(wv + (h * DV + n0 + nb + 2 * rep) * LW + kb);
+    uint4 u;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];\n" : "=r"(u.x), "=r"(u.y), "=r"(u.z), "=r"(u.w) : "l"(ptr));
     const __nv_bfloat16* hp = reinterpret_cast<const __nv_bfloat16*>(&u);
 #pragma unroll
     for (int j = 0; j < 8; ++j) w[rep][j] = bf(hp[j]);

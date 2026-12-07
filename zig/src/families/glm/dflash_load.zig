@@ -263,6 +263,25 @@ fn carve(dr: *Drafter, d: *const cuda.Driver, head_n: usize) !void {
     errdefer dr.scratch.free();
     inline for (fields) |f| @field(dr, f[0]) += dr.scratch.ptr;
     try d.check(d.api.cuMemsetD8_v2(dr.scratch.ptr, 0, at), "cuMemsetD8");
+    const mo = df.Drafter.mappedLayout(dr.world);
+    if (cuda.HostBuffer.allocMapped(d, mo.total)) |hb| {
+        if (hb.device()) |dp| {
+            dr.hbuf = hb;
+            dr.hdev = dp;
+            dr.ids = dp + mo.ids;
+            dr.bpos = dp + mo.bpos;
+            dr.rings = dp + mo.rings;
+            dr.starts = dp + mo.starts;
+            dr.froms = dp + mo.froms;
+            if (dr.world == 1) {
+                dr.gtk = dp + mo.gtk;
+                dr.g = dp + mo.g;
+            }
+        } else |_| {
+            var hb_mut = hb;
+            hb_mut.free();
+        }
+    } else |_| {}
 }
 
 /// Device bytes the drafter's scratch takes beside its weights (the memory budget's share, before loading).

@@ -172,7 +172,8 @@ extern "C" __global__ void df_swiglu(const __nv_bfloat16* __restrict__ gu, __nv_
 extern "C" __global__ void __launch_bounds__(256) df_attn(const __nv_bfloat16* q, const __nv_bfloat16* kb,
                                                           const __nv_bfloat16* vb, const uint64_t* rings,
                                                           const long long* starts, const long long* froms,
-                                                          int layer, float scale, __nv_bfloat16* __restrict__ o) {
+                                                          int layer, float scale, __nv_bfloat16* __restrict__ o,
+                                                          float* __restrict__ gs) {
     glm_pdl::enter();
     const int s = blockIdx.x, kh = blockIdx.y;
     const int j = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -221,7 +222,17 @@ extern "C" __global__ void __launch_bounds__(256) df_attn(const __nv_bfloat16* q
     for (int h = 0; h < 4; ++h) {
         __nv_bfloat16* oh = o + (long long)r * QH * HD + (kh * 4 + h) * HD + lane * 4;
         const float inv = 1.0f / l[h];
-        for (int i = 0; i < 4; ++i) oh[i] = tobf(acc[h][i] * inv);
+        float s0 = 0.f;
+        for (int i = 0; i < 4; ++i) {
+            const __nv_bfloat16 b = tobf(acc[h][i] * inv);
+            oh[i] = b;
+            s0 += bf(b);
+        }
+        if (gs != nullptr) {
+            // Two 64-element groups per 128-dim head: lanes 0..15 (group 0) and 16..31 (group 1)
+            for (int off = 8; off > 0; off >>= 1) s0 += __shfl_xor_sync(0xffffffffu, s0, off);
+            if ((lane & 15) == 0) gs[(long long)r * (QH * HD / 64) + (kh * 4 + h) * 2 + (lane >> 4)] = s0;
+        }
     }
 }
 

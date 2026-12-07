@@ -62,21 +62,31 @@ enum Load : int { PLAIN = 0, AHEAD = 1, SKIP = 2, STALE = 3 };
 // One warp's k tiles [kt0, kt0 + nkt) of an expert matrix into acc: per-lane loads and the shared decode (same bits).
 // For K2==4 (2-bit) and K2==6 (3-bit) with NT==8, use cooperative vectorized global loads (uint4 / 3x uint2) through a
 // tiny per-warp shared buffer: 16x / 5.3x fewer LSU ops, coalesced 128B bursts, and 10-12 fewer prefetch registers.
-template <int CB, int K2, int NT, int LOAD, bool MR8 = false, bool VEC = false>
+template <int CB, int K2, int NT, int LOAD, bool MR8 = false, bool VEC = false, bool EVICT_FIRST = false>
 __device__ __forceinline__ void warp_tiles(const uint32_t* T, int ntiles, int kt0, int nkt, int nt0, const half* x0,
                                            const half* x1, bool ok0, bool ok1, int lane, float (&acc)[NT][2][4],
                                            uint32_t* wsh = nullptr) {
     constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
     const size_t kstride = (size_t)ntiles * TW;
     const uint32_t* tb = T + (size_t)kt0 * kstride + (size_t)nt0 * TW;
+    auto ld_u4 = [](const uint4* p) -> uint4 {
+        if constexpr (EVICT_FIRST) {
+            uint4 v;
+            asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+            return v;
+        } else {
+            return tf_common::ld_nc(p);
+        }
+    };
     if constexpr (VEC && LOAD == AHEAD && NT == 8 && (K2 == 4 || K2 == 6)) {
         if constexpr (K2 == 4) {
             // 8 tiles * 16 u32 = 128 u32 = 32 uint4 (one 16B coalesced load per lane)
             uint4 nx4 = make_uint4(0u, 0u, 0u, 0u);
-            if (nkt > 0) nx4 = tf_common::ld_nc(reinterpret_cast<const uint4*>(tb) + lane);
+            if (nkt > 0) nx4 = ld_u4(reinterpret_cast<const uint4*>(tb) + lane);
             for (int i = 0; i < nkt; ++i) {
                 reinterpret_cast<uint4*>(wsh)[lane] = nx4;
-                if (i + 1 < nkt) nx4 = tf_common::ld_nc(reinterpret_cast<const uint4*>(tb + (size_t)(i + 1) * kstride) + lane);
+                if (i + 1 < nkt) nx4 = ld_u4(reinterpret_cast<const uint4*>(tb + (size_t)(i + 1) * kstride) + lane);
                 __syncwarp();
                 const int k = (kt0 + i) * 16;
                 const uint32_t a[4] = {ok0 ? *reinterpret_cast<const uint32_t*>(x0 + k) : 0u,
@@ -99,8 +109,8 @@ __device__ __forceinline__ void warp_tiles(const uint32_t* T, int ntiles, int kt
             uint4 nx0 = make_uint4(0u, 0u, 0u, 0u), nx1 = make_uint4(0u, 0u, 0u, 0u);
             if (nkt > 0) {
                 const uint4* p0 = reinterpret_cast<const uint4*>(tb);
-                nx0 = tf_common::ld_nc(p0 + lane);
-                if (lane < 16) nx1 = tf_common::ld_nc(p0 + 32 + lane);
+                nx0 = ld_u4(p0 + lane);
+                if (lane < 16) nx1 = ld_u4(p0 + 32 + lane);
             }
             for (int i = 0; i < nkt; ++i) {
                 uint4* dst = reinterpret_cast<uint4*>(wsh);
@@ -108,8 +118,8 @@ __device__ __forceinline__ void warp_tiles(const uint32_t* T, int ntiles, int kt
                 if (lane < 16) dst[32 + lane] = nx1;
                 if (i + 1 < nkt) {
                     const uint4* pn = reinterpret_cast<const uint4*>(tb + (size_t)(i + 1) * kstride);
-                    nx0 = tf_common::ld_nc(pn + lane);
-                    if (lane < 16) nx1 = tf_common::ld_nc(pn + 32 + lane);
+                    nx0 = ld_u4(pn + lane);
+                    if (lane < 16) nx1 = ld_u4(pn + 32 + lane);
                 }
                 __syncwarp();
                 const int k = (kt0 + i) * 16;
@@ -169,7 +179,7 @@ __device__ __forceinline__ void warp_tiles(const uint32_t* T, int ntiles, int kt
 
 // Program (expert u, n block, split, member tile): MR members (16, or 8 for decode <=8 rows) times W_q over K, summed in warp order.
 // FIXED_K2: 0 for runtime dispatch from k2_0/k2_1; >0 for compile-time specialized width (fewer regs, higher occupancy).
-template <int CB, int NT, int W, int LOAD, int FIXED_K2 = 0, int MR = 16, typename ArgsT = GroupedArgs, bool FUSE_DOWN = false>
+template <int CB, int NT, int W, int LOAD, int FIXED_K2 = 0, int MR = 16, typename ArgsT = GroupedArgs, bool FUSE_DOWN = false, bool EVICT_FIRST = false>
 __device__ __forceinline__ void grouped_body(const ArgsT a, int u, int nblock, int zz, int xdiv_arg = 1) {
     if constexpr (FIXED_K2 > 0) {
         qmm_frag::grid_launch();
@@ -225,11 +235,11 @@ __device__ __forceinline__ void grouped_body(const ArgsT a, int u, int nblock, i
     __shared__ __align__(16) uint32_t wsh[W][WSH_WORDS];
     if constexpr (FIXED_K2 > 0) {
         if constexpr (MR == 8) {
-            warp_tiles<CB, FIXED_K2, NT, LOAD, true, USE_VEC>(T, NTILES, kt0, per_warp, nt0, x0, x0, r0 >= 0, false, lane, acc, wsh[warp]);
+            warp_tiles<CB, FIXED_K2, NT, LOAD, true, USE_VEC, EVICT_FIRST>(T, NTILES, kt0, per_warp, nt0, x0, x0, r0 >= 0, false, lane, acc, wsh[warp]);
         } else if (!has_hi) {
-            warp_tiles<CB, FIXED_K2, NT, LOAD, true, USE_VEC>(T, NTILES, kt0, per_warp, nt0, x0, x0, r0 >= 0, false, lane, acc, wsh[warp]);
+            warp_tiles<CB, FIXED_K2, NT, LOAD, true, USE_VEC, EVICT_FIRST>(T, NTILES, kt0, per_warp, nt0, x0, x0, r0 >= 0, false, lane, acc, wsh[warp]);
         } else {
-            warp_tiles<CB, FIXED_K2, NT, LOAD, false, USE_VEC>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0 >= 0, r1 >= 0, lane, acc, wsh[warp]);
+            warp_tiles<CB, FIXED_K2, NT, LOAD, false, USE_VEC, EVICT_FIRST>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0 >= 0, r1 >= 0, lane, acc, wsh[warp]);
         }
     } else {
         switch (k2) {
@@ -322,7 +332,7 @@ __device__ __forceinline__ void grouped_body(const ArgsT a, int u, int nblock, i
                     const int rr = p / a.slots, s_idx = p % a.slots;
                     float* dst = a.y_out + ((size_t)rr * a.y_slot_stride + s_idx) * a.n + col;
                     *reinterpret_cast<float4*>(dst) = make_float4(
-                        v[0] * fsv[0], v[1] * fsv[1], v[2] * fsv[2], v[3] * fsv[3]);
+                        v[0] * HAD_SCALE * fsv[0], v[1] * HAD_SCALE * fsv[1], v[2] * HAD_SCALE * fsv[2], v[3] * HAD_SCALE * fsv[3]);
                 }
             }
         }

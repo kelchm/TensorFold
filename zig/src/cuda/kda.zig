@@ -226,7 +226,7 @@ pub fn stepLazyBatched(ks: *const Kernels, stream: cuda.Stream, heads: usize, ba
     var a: cuda.Args = .{};
     a.add(@as(c_int, @intCast(heads)));
     a.add(batch);
-    try cuda.launch.launch(ks.step_lazy_batched.?, .{ .grid = .{ .x = dv / 4 / 16, .y = @intCast(heads), .z = @intCast(batch.count) }, .block = .{ .x = 16 * 32 }, .pdl = ks.pdl }, stream, &a);
+    try cuda.launch.launch(ks.step_lazy_batched.?, .{ .grid = .{ .x = dv / 4 / 8, .y = @intCast(heads), .z = @intCast(batch.count) }, .block = .{ .x = 8 * 32 }, .pdl = ks.pdl }, stream, &a);
 }
 
 pub fn outOnly(ks: *const Kernels, stream: cuda.Stream, c: Chain, rows: usize, s: Saves, w: Wide, lazy: ?Lazy) !void {

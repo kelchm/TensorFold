@@ -73,9 +73,9 @@ fn gather(e: anytype, buf: u64, bytes: usize) !void {
     try e.lib.check(e.lib.api.ncclAllGather(buf + e.share.rank * bytes, buf, bytes, .u8, e.comm, e.stream.handle), "ncclAllGather");
 }
 
-/// `N` context rows (cin, cpos, crings uploaded) through fc, the hidden norm and each layer's k, v into the rings.
-pub fn ingestPass(dr: *Drafter, e: anytype, N: usize) !void {
-    try lin(dr, e, dr.cin, dr.fc, dr.c1, N, false);
+/// `N` context rows (at `cin_ptr`, with cpos/crings uploaded) through fc, hidden norm and each layer's k, v into the rings.
+pub fn ingestPassAt(dr: *Drafter, e: anytype, cin_ptr: u64, N: usize) !void {
+    try lin(dr, e, cin_ptr, dr.fc, dr.c1, N, false);
     try glue.rmsnorm(set(e), e.stream, dr.c1, D, dr.hnorm, dr.ctx, D, dr.gs, df.EPS, N, D);
     for (dr.layers, 0..) |l, li| {
         try linGs(dr, e, dr.ctx, l.kv, dr.ckv, N, false, true);
@@ -89,6 +89,10 @@ pub fn ingestPass(dr: *Drafter, e: anytype, N: usize) !void {
         a.add(df.THETA);
         try go(dr.k.ctx_kv, .{ .x = @intCast(N), .y = 8 }, 64, e, &a);
     }
+}
+
+pub fn ingestPass(dr: *Drafter, e: anytype, N: usize) !void {
+    return ingestPassAt(dr, e, dr.cin, N);
 }
 
 fn conv(dr: *const Drafter, e: anytype, z: u64, which: i32, base: u64, out: u64, add: bool, M: usize, emit_gs: bool) !void {
@@ -127,7 +131,15 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool, nch: usize) !void {
             a.add(dr.vb);
             try go(dr.k.block_qkv, .{ .x = @intCast(M), .y = 32 + 8 }, 64, e, &a);
         }
-        {
+        if (nch == 1) {
+            var a: cuda.Args = .{};
+            for ([_]u64{ dr.q, dr.kb, dr.vb, dr.rings, dr.starts, dr.froms }) |p| a.add(p);
+            a.add(@as(i32, @intCast(li)));
+            a.add(df.SCALE);
+            a.add(dr.att);
+            a.add(if (l.o == .q4) dr.gs else @as(u64, 0));
+            try go(dr.k.attn, .{ .x = @intCast(S), .y = 8 }, 256, e, &a);
+        } else {
             var a: cuda.Args = .{};
             for ([_]u64{ dr.q, dr.kb, dr.vb, dr.rings, dr.starts, dr.froms }) |p| a.add(p);
             a.add(@as(i32, @intCast(li)));

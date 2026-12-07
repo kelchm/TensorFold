@@ -514,12 +514,20 @@ pub const Engine = struct {
         if (@import("dflash_select.zig").maxCoupleOn() and !e.structured and e.spans.len == 1 and e.cur.sampling != null and e.drafter != null and bits == 0 and ids.len > 1) {
             const dr = e.drafter.?;
             var dists: [fw.window_rows]sampler.DraftDist = @splat(.{});
+            var any_mc = false;
             for (0..ids.len - 1) |r| {
-                const d = dr.draftDist(e.slot, r);
-                if (d.n > 0 and d.draft_id == ids[r + 1]) dists[r] = d;
+                const d = dr.draftDistFor(e.slot, @intCast(at), ids[0], r);
+                if (d.n > 0 and d.draft_id == ids[r + 1]) {
+                    dists[r] = d;
+                    any_mc = true;
+                } else break;
             }
-            try e.smp.drawAtMc(e.stream, e.bd.logits, ids.len, at + 1, sampler.rule(e.cur.sampling.?), dists[0..ids.len], out);
-            try e.checkGathers();
+            if (any_mc) {
+                try e.smp.drawAtMc(e.stream, e.bd.logits, ids.len, at + 1, sampler.rule(e.cur.sampling.?), dists[0..ids.len], out);
+                try e.checkGathers();
+            } else {
+                try e.draw(e.bd.logits, ids.len, at + 1, bits, out);
+            }
         } else {
             try e.draw(e.bd.logits, ids.len, at + 1, bits, out);
         }
@@ -571,13 +579,21 @@ pub const Engine = struct {
             if (@import("dflash_select.zig").maxCoupleOn() and e.drafter != null) {
                 const dr = e.drafter.?;
                 var dists: [shared_rows]sampler.DraftDist = @splat(.{});
+                var any_mc = false;
                 for (parts, segs[0..parts.len]) |p, g| {
                     for (0..p.ids.len - 1) |r| {
-                        const d = dr.draftDist(p.slot, r);
-                        if (d.n > 0 and d.draft_id == p.ids[r + 1]) dists[g.row0 + r] = d;
+                        const d = dr.draftDistFor(p.slot, @intCast(g.st.pos), p.ids[0], r);
+                        if (d.n > 0 and d.draft_id == p.ids[r + 1]) {
+                            dists[g.row0 + r] = d;
+                            any_mc = true;
+                        } else break;
                     }
                 }
-                try e.smp.drawBatchMc(e.stream, b.logits, rows, batch[0..parts.len], dists[0..rows], all_out[0..rows]);
+                if (any_mc) {
+                    try e.smp.drawBatchMc(e.stream, b.logits, rows, batch[0..parts.len], dists[0..rows], all_out[0..rows]);
+                } else {
+                    try e.smp.drawBatch(e.stream, b.logits, rows, batch[0..parts.len], all_out[0..rows]);
+                }
             } else {
                 try e.smp.drawBatch(e.stream, b.logits, rows, batch[0..parts.len], all_out[0..rows]);
             }

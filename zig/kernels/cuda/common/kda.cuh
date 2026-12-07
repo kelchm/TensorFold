@@ -403,7 +403,9 @@ __device__ __forceinline__ void step_kernel_body(
     const size_t sbase = (size_t)h * DV * DK;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const float4 sv = *reinterpret_cast<const float4*>(state_in + sbase + (size_t)(warp * 4 + j) * DK + lane * 4);
+        const float4* ptr = reinterpret_cast<const float4*>(state_in + sbase + (size_t)(warp * 4 + j) * DK + lane * 4);
+        float4 sv;
+        asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];\n" : "=f"(sv.x), "=f"(sv.y), "=f"(sv.z), "=f"(sv.w) : "l"(ptr));
         s[j][0] = sv.x; s[j][1] = sv.y; s[j][2] = sv.z; s[j][3] = sv.w;
     }
     for (int r0 = 0; r0 < rows; r0 += TR) {
@@ -482,7 +484,9 @@ __device__ __forceinline__ void step_lazy_kernel_body(
     const size_t sbase = (size_t)h * DV * DK;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const float4 sv = *reinterpret_cast<const float4*>(state_in + sbase + (size_t)(warp * 4 + j) * DK + lane * 4);
+        const float4* ptr = reinterpret_cast<const float4*>(state_in + sbase + (size_t)(warp * 4 + j) * DK + lane * 4);
+        float4 sv;
+        asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];\n" : "=f"(sv.x), "=f"(sv.y), "=f"(sv.z), "=f"(sv.w) : "l"(ptr));
         s[j][0] = sv.x; s[j][1] = sv.y; s[j][2] = sv.z; s[j][3] = sv.w;
     }
     for (int r0 = 0; r0 < prev_rows; r0 += TR) {
@@ -511,9 +515,10 @@ __device__ __forceinline__ void step_lazy_kernel_body(
     }
     if (state_out != nullptr && prev_rows > 0) {
 #pragma unroll
-        for (int j = 0; j < 4; ++j)
-            *reinterpret_cast<float4*>(state_out + sbase + (size_t)(warp * 4 + j) * DK + lane * 4) =
-                make_float4(s[j][0], s[j][1], s[j][2], s[j][3]);
+        for (int j = 0; j < 4; ++j) {
+            float4* ptr = reinterpret_cast<float4*>(state_out + sbase + (size_t)(warp * 4 + j) * DK + lane * 4);
+            asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};\n" ::"l"(ptr), "f"(s[j][0]), "f"(s[j][1]), "f"(s[j][2]), "f"(s[j][3]));
+        }
     }
     for (int r0 = 0; r0 < rows; r0 += TR) {
         const int n = rows - r0 < TR ? rows - r0 : TR;

@@ -105,14 +105,14 @@ struct KdaSegBatch {
     int pad;
 };
 
-// Batched multi-segment lazy decode step: grid=(2, H, count), launches all active streams in one grid on 48 SMs.
-extern "C" __global__ void __launch_bounds__(512) tf_glm_kda_step_lazy_batched(
+// Batched multi-segment lazy decode step: grid=(4, H, count), WARPS=8/TR=8 + L2::evict_first state (-0.96 ms C=2, -1.10 ms C=4).
+extern "C" __global__ void __launch_bounds__(256) tf_glm_kda_step_lazy_batched(
         int H, const __grid_constant__ KdaSegBatch batch) {
     glm_pdl::enter();
     const int seg = blockIdx.z;
     if (seg >= batch.count) return;
     const KdaSegStep d = batch.s[seg];
-    step_lazy_kernel_body<16, 16, true>(
+    step_lazy_kernel_body<8, 8, true>(
         H, d.state_in, d.prev_k, d.prev_v, d.prev_g, d.prev_b, d.prev_rows,
         d.q_in, d.k_save, d.v_save, d.g_save, d.b_save, d.rows, d.y_out, d.state_out);
 }

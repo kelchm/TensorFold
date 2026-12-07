@@ -72,6 +72,7 @@ pub const Kernels = struct {
     ctx_kv: cuda.Function,
     conv: cuda.Function,
     swiglu: cuda.Function,
+    attn: cuda.Function,
     attn_part: cuda.Function,
     attn_merge: cuda.Function,
     sumn: cuda.Function, // the split down's fp32 partials of every rank summed in rank order
@@ -100,6 +101,8 @@ pub const Slot = struct {
     v_row0: usize = 0,
     v_rows: usize = 0,
     v_pos0: i64 = 0,
+    mc_pos: i64 = -1,
+    mc_anchor: u32 = 0,
     mc_dists: [BLOCK - 1]sampler.DraftDist = @splat(.{}),
 };
 
@@ -179,6 +182,8 @@ pub const Drafter = struct {
     pm: u64 = 0,
     pl: u64 = 0,
     pacc: u64 = 0,
+    hbuf: ?cuda.HostBuffer = null, // zero-copy mapped host buffer for decode block tables + TP=1 gtk/g outputs
+    hdev: u64 = 0,
     // host tables
     h_ids: [MAX_M]i32 = undefined,
     h_bpos: [MAX_M]i32 = undefined,
@@ -191,6 +196,7 @@ pub const Drafter = struct {
     gh: []f32 = &.{}, // the selector's hidden projections [MAX_M][RANK]
 
     pub fn deinit(dr: *Drafter) void {
+        if (dr.hbuf) |*hb| hb.free();
         for (dr.slots.items) |*s| if (s.ring) |*r| r.free();
         dr.slots.deinit(dr.gpa);
         dr.scratch.free();
@@ -231,13 +237,16 @@ pub const Drafter = struct {
         const s = try dr.slot(i);
         s.from = @intCast(from);
         s.v_rows = 0;
+        s.mc_pos = -1;
+        s.mc_anchor = 0;
+        s.mc_dists = @splat(.{});
     }
 
     /// A verify on slot `i` wrote `rows` tap rows at row `row0` of taps_step, for positions pos0...
     pub fn noteVerify(dr: *Drafter, i: u32, row0: usize, rows: usize, pos0: usize, first: bool) !void {
         if (first) dr.verifies += 1; // a shared verify's parts share one
         const s = try dr.slot(i);
-        s.* = .{ .ring = s.ring, .from = s.from, .v_step = dr.verifies, .v_row0 = row0, .v_rows = rows, .v_pos0 = @intCast(pos0), .mc_dists = s.mc_dists };
+        s.* = .{ .ring = s.ring, .from = s.from, .v_step = dr.verifies, .v_row0 = row0, .v_rows = rows, .v_pos0 = @intCast(pos0), .mc_pos = s.mc_pos, .mc_anchor = s.mc_anchor, .mc_dists = s.mc_dists };
     }
 
     /// A prompt chunk on slot `i` (rows start.. of a `len`-id prompt): its rows within the last window into the ring.
@@ -254,9 +263,16 @@ pub const Drafter = struct {
         for (runs) |r| N += r.n;
         if (N == 0) return;
         if (N > MAX_CTX) return error.DrafterContextTooWide;
+        const cin_ptr = if (runs.len == 1) runs[0].taps else blk: {
+            var row: usize = 0;
+            for (runs) |r| {
+                try block.copy(e, dr.cin + row * TAP_ROW, r.taps, r.n * TAP_ROW);
+                row += r.n;
+            }
+            break :blk dr.cin;
+        };
         var row: usize = 0;
         for (runs) |r| {
-            try block.copy(e, dr.cin + row * TAP_ROW, r.taps, r.n * TAP_ROW);
             for (0..r.n) |j| {
                 dr.h_cpos[row + j] = r.pos0 + @as(i64, @intCast(j));
                 dr.h_crings[row + j] = r.ring;
@@ -265,7 +281,16 @@ pub const Drafter = struct {
         }
         try block.upload(dr, e, dr.cpos, std.mem.sliceAsBytes(dr.h_cpos[0..N]));
         try block.upload(dr, e, dr.crings, std.mem.sliceAsBytes(dr.h_crings[0..N]));
-        try block.ingestPass(dr, e, N);
+        try block.ingestPassAt(dr, e, cin_ptr, N);
+    }
+
+    /// Maximal-coupling proposal distribution for `slot_idx`'s `idx`-th drafted token (0..BLOCK-2) validated against (pos, anchor).
+    pub fn draftDistFor(dr: *const Drafter, slot_idx: usize, pos: i64, anchor: u32, idx: usize) sampler.DraftDist {
+        if (slot_idx < dr.slots.items.len and idx < BLOCK - 1) {
+            const s = &dr.slots.items[slot_idx];
+            if (s.mc_pos == pos and s.mc_anchor == anchor) return s.mc_dists[idx];
+        }
+        return .{};
     }
 
     /// Maximal-coupling proposal distribution for `slot_idx`'s `idx`-th drafted token (0..BLOCK-2).
@@ -312,15 +337,24 @@ pub const Drafter = struct {
                 dr.h_bpos[i * BLOCK + t] = @intCast(q.pos + @as(i64, @intCast(t)));
             }
         }
-        // SM-aware chunk cap: keep S*8*nch <= ~96 CTAs (2 waves on GB10), cutting pacc traffic 5.3x at S=4 long context.
-        const max_ch: usize = @max(@as(usize, 1), @min(CH, (96 + S * 8 - 1) / (S * 8)));
+        // SM-aware chunk cap: keep S=1 at <=6 (48 CTAs = 1 wave) and S>=2 at <=96 CTAs (2 waves), cutting pacc traffic.
+        const max_ch: usize = if (S == 1) 6 else @max(@as(usize, 1), @min(CH, (96 + S * 8 - 1) / (S * 8)));
         const nch: usize = std.math.clamp((max_t + 127) / 128, 1, max_ch);
         const M = S * BLOCK;
-        try block.upload(dr, e, dr.ids, std.mem.sliceAsBytes(dr.h_ids[0..M]));
-        try block.upload(dr, e, dr.bpos, std.mem.sliceAsBytes(dr.h_bpos[0..M]));
-        try block.upload(dr, e, dr.rings, std.mem.sliceAsBytes(dr.h_rings[0..S]));
-        try block.upload(dr, e, dr.starts, std.mem.sliceAsBytes(dr.h_starts[0..S]));
-        try block.upload(dr, e, dr.froms, std.mem.sliceAsBytes(dr.h_froms[0..S]));
+        if (dr.hbuf) |hb| {
+            const mo = mappedLayout(dr.world);
+            @memcpy(hb.bytes[mo.ids..][0 .. M * 4], std.mem.sliceAsBytes(dr.h_ids[0..M]));
+            @memcpy(hb.bytes[mo.bpos..][0 .. M * 4], std.mem.sliceAsBytes(dr.h_bpos[0..M]));
+            @memcpy(hb.bytes[mo.rings..][0 .. S * 8], std.mem.sliceAsBytes(dr.h_rings[0..S]));
+            @memcpy(hb.bytes[mo.starts..][0 .. S * 8], std.mem.sliceAsBytes(dr.h_starts[0..S]));
+            @memcpy(hb.bytes[mo.froms..][0 .. S * 8], std.mem.sliceAsBytes(dr.h_froms[0..S]));
+        } else {
+            try block.upload(dr, e, dr.ids, std.mem.sliceAsBytes(dr.h_ids[0..M]));
+            try block.upload(dr, e, dr.bpos, std.mem.sliceAsBytes(dr.h_bpos[0..M]));
+            try block.upload(dr, e, dr.rings, std.mem.sliceAsBytes(dr.h_rings[0..S]));
+            try block.upload(dr, e, dr.starts, std.mem.sliceAsBytes(dr.h_starts[0..S]));
+            try block.upload(dr, e, dr.froms, std.mem.sliceAsBytes(dr.h_froms[0..S]));
+        }
         const rank0 = active[0].out != null;
         tm = try dr.mark(e, .{ tm, 1 });
         try block.pass(dr, e, S, rank0, nch);
@@ -329,9 +363,23 @@ pub const Drafter = struct {
             try e.stream.synchronize();
             if (e.group) |g| try g.check();
             const m_sel = if (dr.world == 1) S * (BLOCK - 1) else M;
-            try cuda.memory.download(e.d, dr.gtk, std.mem.sliceAsBytes(dr.cand[0..@import("dflash_candidates.zig").Layout.init(dr.world, m_sel, CW).read]));
-            try cuda.memory.download(e.d, dr.g, std.mem.sliceAsBytes(dr.gh[0 .. m_sel * RANK]));
-            for (active, 0..) |q, i| select.select(dr, i, m_sel, S, q);
+            const cand_len = @import("dflash_candidates.zig").Layout.init(dr.world, m_sel, CW).read;
+            if (dr.hbuf != null and dr.world == 1) {
+                const hb = dr.hbuf.?;
+                const mo = mappedLayout(dr.world);
+                @memcpy(std.mem.sliceAsBytes(dr.cand[0..cand_len]), hb.bytes[mo.gtk..][0 .. cand_len * 4]);
+                @memcpy(std.mem.sliceAsBytes(dr.gh[0 .. m_sel * RANK]), hb.bytes[mo.g..][0 .. m_sel * RANK * 4]);
+            } else {
+                try cuda.memory.download(e.d, dr.gtk, std.mem.sliceAsBytes(dr.cand[0..cand_len]));
+                try cuda.memory.download(e.d, dr.g, std.mem.sliceAsBytes(dr.gh[0 .. m_sel * RANK]));
+            }
+            for (active, 0..) |q, i| {
+                if (q.slot < dr.slots.items.len) {
+                    dr.slots.items[q.slot].mc_pos = q.pos;
+                    dr.slots.items[q.slot].mc_anchor = q.anchor;
+                }
+                select.select(dr, i, m_sel, S, q);
+            }
             if (dr.log > dr.calls) for (active) |q| std.log.info("dflash2 round {d}: slot {d} pos {d} kept {d} anchor {d} drafts {any}", .{ dr.calls, q.slot, q.pos, q.n, q.anchor, q.out.?[0 .. BLOCK - 1] });
             if (dr.calls % 256 == 255) std.log.info("dflash2: {d} rounds, {d} contexts restarted", .{ dr.calls + 1, dr.lost });
         }
@@ -342,6 +390,19 @@ pub const Drafter = struct {
             std.log.info("dflash2 ms a round: ingest {d:.2} tables {d:.2} block {d:.2} select {d:.2}", .{ dr.phase_ms[0] / k, dr.phase_ms[1] / k, dr.phase_ms[2] / k, dr.phase_ms[3] / k });
             dr.phase_ms = @splat(0);
         }
+    }
+
+    pub fn mappedLayout(world: usize) struct { ids: usize, bpos: usize, rings: usize, starts: usize, froms: usize, gtk: usize, g: usize, total: usize } {
+        const ids: usize = 0;
+        const bpos = std.mem.alignForward(usize, ids + MAX_M * 4, 64);
+        const rings = std.mem.alignForward(usize, bpos + MAX_M * 4, 64);
+        const starts = std.mem.alignForward(usize, rings + MAX_S * 8, 64);
+        const froms = std.mem.alignForward(usize, starts + MAX_S * 8, 64);
+        const gtk = std.mem.alignForward(usize, froms + MAX_S * 8, 256);
+        const gtk_b = @import("dflash_candidates.zig").Layout.init(world, MAX_M, CW).device * 4;
+        const g = std.mem.alignForward(usize, gtk + gtk_b, 256);
+        const total = std.mem.alignForward(usize, g + MAX_M * RANK * 4, 256);
+        return .{ .ids = ids, .bpos = bpos, .rings = rings, .starts = starts, .froms = froms, .gtk = gtk, .g = g, .total = total };
     }
 };
 

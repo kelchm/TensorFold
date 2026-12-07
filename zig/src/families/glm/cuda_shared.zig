@@ -115,7 +115,7 @@ pub fn mixer(f: *const fw.Forward, r: fw.Rank, l: weights.Layer, li: usize, di: 
                     if (has_lazy) st.cur[li] = 1 - cur;
                 }
                 try kda.prepBatched(&f.m.kda, f.stream, k.heads, w, fa + 2 * kda.dk, n, k.conv_w, k.a_log, k.dt_bias, k.lower, max_rows, prep_b);
-                if (r.segs.len >= 3) {
+                if (r.segs.len >= 2) {
                     try kda.stepLazyBatched(&f.m.kda, f.stream, k.heads, batch);
                 } else {
                     for (0..r.segs.len) |idx| try kda.stepLazyOnly(&f.m.kda, f.stream, k.heads, batch.s[idx]);

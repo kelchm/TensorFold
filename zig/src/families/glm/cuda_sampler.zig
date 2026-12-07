@@ -60,6 +60,16 @@ pub const Sampler = struct {
     mc: cuda.DeviceBuffer, // DraftDist[slots] for Exact Maximal Coupling
     tok: cuda.DeviceBuffer,
     prob: cuda.DeviceBuffer,
+    hbuf: ?cuda.HostBuffer = null, // zero-copy mapped host buffer on unified memory (rules, metas, mc, tok)
+    hdev: u64 = 0,
+
+    fn mappedOffs(slots: usize) struct { meta: usize, mc: usize, tok: usize, total: usize } {
+        const o_meta = std.mem.alignForward(usize, slots * @sizeOf(Rule), 64);
+        const o_mc = std.mem.alignForward(usize, o_meta + slots * 16, 64);
+        const o_tok = std.mem.alignForward(usize, o_mc + slots * @sizeOf(DraftDist), 64);
+        const total = std.mem.alignForward(usize, o_tok + slots * 4, 64);
+        return .{ .meta = o_meta, .mc = o_mc, .tok = o_tok, .total = total };
+    }
 
     pub fn init(d: *const cuda.Driver, vocab: usize, rows: usize) !Sampler {
         var m = try cuda.Module.load(d, cuda.kernels.sample);
@@ -84,10 +94,23 @@ pub const Sampler = struct {
         var tok = try cuda.DeviceBuffer.alloc(d, rows * 4);
         errdefer tok.free();
         const prob = try cuda.DeviceBuffer.alloc(d, rows * 4);
-        return .{ .d = d, .module = m, .tf_draw = f, .tf_draw_rows = fr, .tf_draw_mc = fmc, .tf_draw_rows_mc = frmc, .tf_logprob_rows = lp, .tf_grammar_mask = gm, .vocab = vocab, .rows = rows, .full = full, .stage = stage, .rule = r, .meta = meta, .mc = mc, .tok = tok, .prob = prob };
+        var hbuf: ?cuda.HostBuffer = null;
+        var hdev: u64 = 0;
+        const mo = mappedOffs(slots);
+        if (cuda.HostBuffer.allocMapped(d, mo.total)) |hb| {
+            if (hb.device()) |dp| {
+                hbuf = hb;
+                hdev = dp;
+            } else |_| {
+                var hb_mut = hb;
+                hb_mut.free();
+            }
+        } else |_| {}
+        return .{ .d = d, .module = m, .tf_draw = f, .tf_draw_rows = fr, .tf_draw_mc = fmc, .tf_draw_rows_mc = frmc, .tf_logprob_rows = lp, .tf_grammar_mask = gm, .vocab = vocab, .rows = rows, .full = full, .stage = stage, .rule = r, .meta = meta, .mc = mc, .tok = tok, .prob = prob, .hbuf = hbuf, .hdev = hdev };
     }
 
     pub fn deinit(s: *Sampler) void {
+        if (s.hbuf) |*hb| hb.free();
         s.prob.free();
         s.tok.free();
         s.mc.free();
@@ -116,23 +139,39 @@ pub const Sampler = struct {
     pub fn drawAt(s: *Sampler, stream: cuda.Stream, logits: u64, rows: usize, first: u64, r: Rule, out: []u32) !void {
         std.debug.assert(rows <= s.rows and out.len >= rows and first >= 1);
         const V = s.vocab;
-        try s.rule.uploadAsync(0, std.mem.asBytes(&r), stream.handle);
         const meta = [4]i32{ @intCast(first - 1), 0, 0, 0 }; // row r keys meta[0] + r + 1
-        try s.meta.uploadAsync(0, std.mem.asBytes(&meta), stream.handle);
+        var p_rule = s.rule.ptr;
+        var p_meta = s.meta.ptr;
+        var p_tok = s.tok.ptr;
+        const mo = mappedOffs(@max(s.rows, 16));
+        if (s.hbuf) |hb| {
+            @memcpy(hb.bytes[0..@sizeOf(Rule)], std.mem.asBytes(&r));
+            @memcpy(hb.bytes[mo.meta..][0..16], std.mem.asBytes(&meta));
+            p_rule = s.hdev;
+            p_meta = s.hdev + mo.meta;
+            p_tok = s.hdev + mo.tok;
+        } else {
+            try s.rule.uploadAsync(0, std.mem.asBytes(&r), stream.handle);
+            try s.meta.uploadAsync(0, std.mem.asBytes(&meta), stream.handle);
+        }
         var args: cuda.Args = .{};
         args.add(logits);
         args.add(@as(u32, @intCast(V)));
-        args.add(s.rule.ptr);
-        args.add(s.meta.ptr);
+        args.add(p_rule);
+        args.add(p_meta);
         args.add(@as(i32, 0));
-        args.add(s.tok.ptr);
+        args.add(p_tok);
         args.add(@as(u64, 0)); // PROB unused: skips full-vocab expf mass() pass in sample_full
         try cuda.launch.launch(s.tf_draw, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, stream, &args);
         try stream.synchronize();
-        try s.tok.download(0, std.mem.sliceAsBytes(out[0..rows]));
+        if (s.hbuf) |hb| {
+            @memcpy(std.mem.sliceAsBytes(out[0..rows]), hb.bytes[mo.tok..][0 .. rows * 4]);
+        } else {
+            try s.tok.download(0, std.mem.sliceAsBytes(out[0..rows]));
+        }
     }
 
-    /// Batched TP=1 sampled draw across multiple streams in one shared verify: 1 rule H2D, 1 meta H2D, 1 kernel launch, 1 sync, 1 D2H.
+    /// Batched TP=1 sampled draw across multiple streams in one shared verify: zero-copy mapped host buffer when available.
     pub const BatchPart = struct { row0: usize, rows: usize, first: u64, rule: Rule };
     pub fn drawBatch(s: *Sampler, stream: cuda.Stream, logits: u64, total_rows: usize, parts: []const BatchPart, out: []u32) !void {
         std.debug.assert(total_rows <= s.rows and total_rows <= 64 and out.len >= total_rows and parts.len <= 16);
@@ -144,37 +183,72 @@ pub const Sampler = struct {
                 metas[p.row0 + j] = @intCast(p.first - 1 + j);
             }
         }
-        try s.rule.uploadAsync(0, std.mem.sliceAsBytes(rules[0..total_rows]), stream.handle);
-        try s.meta.uploadAsync(0, std.mem.sliceAsBytes(metas[0..total_rows]), stream.handle);
+        var p_rule = s.rule.ptr;
+        var p_meta = s.meta.ptr;
+        var p_tok = s.tok.ptr;
+        const mo = mappedOffs(@max(s.rows, 16));
+        if (s.hbuf) |hb| {
+            @memcpy(hb.bytes[0 .. total_rows * @sizeOf(Rule)], std.mem.sliceAsBytes(rules[0..total_rows]));
+            @memcpy(hb.bytes[mo.meta..][0 .. total_rows * 4], std.mem.sliceAsBytes(metas[0..total_rows]));
+            p_rule = s.hdev;
+            p_meta = s.hdev + mo.meta;
+            p_tok = s.hdev + mo.tok;
+        } else {
+            try s.rule.uploadAsync(0, std.mem.sliceAsBytes(rules[0..total_rows]), stream.handle);
+            try s.meta.uploadAsync(0, std.mem.sliceAsBytes(metas[0..total_rows]), stream.handle);
+        }
         var args: cuda.Args = .{};
         args.add(logits);
         args.add(@as(u32, @intCast(s.vocab)));
-        args.add(s.rule.ptr);
-        args.add(s.meta.ptr);
-        args.add(s.tok.ptr);
+        args.add(p_rule);
+        args.add(p_meta);
+        args.add(p_tok);
         try cuda.launch.launch(s.tf_draw_rows, .{ .grid = .{ .x = @intCast(total_rows) }, .block = .{ .x = 1024 } }, stream, &args);
         try stream.synchronize();
-        try s.tok.download(0, std.mem.sliceAsBytes(out[0..total_rows]));
+        if (s.hbuf) |hb| {
+            @memcpy(std.mem.sliceAsBytes(out[0..total_rows]), hb.bytes[mo.tok..][0 .. total_rows * 4]);
+        } else {
+            try s.tok.download(0, std.mem.sliceAsBytes(out[0..total_rows]));
+        }
     }
 
     /// Single-stream Exact Maximal Coupling draw (`dists.len == rows`).
     pub fn drawAtMc(s: *Sampler, stream: cuda.Stream, logits: u64, rows: usize, first: u64, r: Rule, dists: []const DraftDist, out: []u32) !void {
         std.debug.assert(rows <= s.rows and dists.len == rows and out.len >= rows and first >= 1);
-        try s.rule.uploadAsync(0, std.mem.asBytes(&r), stream.handle);
         const meta = [4]i32{ @intCast(first - 1), 0, 0, 0 };
-        try s.meta.uploadAsync(0, std.mem.asBytes(&meta), stream.handle);
-        try s.mc.uploadAsync(0, std.mem.sliceAsBytes(dists), stream.handle);
+        var p_rule = s.rule.ptr;
+        var p_meta = s.meta.ptr;
+        var p_mc = s.mc.ptr;
+        var p_tok = s.tok.ptr;
+        const mo = mappedOffs(@max(s.rows, 16));
+        if (s.hbuf) |hb| {
+            @memcpy(hb.bytes[0..@sizeOf(Rule)], std.mem.asBytes(&r));
+            @memcpy(hb.bytes[mo.meta..][0..16], std.mem.asBytes(&meta));
+            @memcpy(hb.bytes[mo.mc..][0 .. rows * @sizeOf(DraftDist)], std.mem.sliceAsBytes(dists));
+            p_rule = s.hdev;
+            p_meta = s.hdev + mo.meta;
+            p_mc = s.hdev + mo.mc;
+            p_tok = s.hdev + mo.tok;
+        } else {
+            try s.rule.uploadAsync(0, std.mem.asBytes(&r), stream.handle);
+            try s.meta.uploadAsync(0, std.mem.asBytes(&meta), stream.handle);
+            try s.mc.uploadAsync(0, std.mem.sliceAsBytes(dists), stream.handle);
+        }
         var args: cuda.Args = .{};
         args.add(logits);
         args.add(@as(u32, @intCast(s.vocab)));
-        args.add(s.rule.ptr);
-        args.add(s.meta.ptr);
+        args.add(p_rule);
+        args.add(p_meta);
         args.add(@as(i32, 0));
-        args.add(s.tok.ptr);
-        args.add(s.mc.ptr);
+        args.add(p_tok);
+        args.add(p_mc);
         try cuda.launch.launch(s.tf_draw_mc, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, stream, &args);
         try stream.synchronize();
-        try s.tok.download(0, std.mem.sliceAsBytes(out[0..rows]));
+        if (s.hbuf) |hb| {
+            @memcpy(std.mem.sliceAsBytes(out[0..rows]), hb.bytes[mo.tok..][0 .. rows * 4]);
+        } else {
+            try s.tok.download(0, std.mem.sliceAsBytes(out[0..rows]));
+        }
     }
 
     /// Batched multi-stream Exact Maximal Coupling draw (`dists.len == total_rows`).
@@ -188,19 +262,38 @@ pub const Sampler = struct {
                 metas[p.row0 + j] = @intCast(p.first - 1 + j);
             }
         }
-        try s.rule.uploadAsync(0, std.mem.sliceAsBytes(rules[0..total_rows]), stream.handle);
-        try s.meta.uploadAsync(0, std.mem.sliceAsBytes(metas[0..total_rows]), stream.handle);
-        try s.mc.uploadAsync(0, std.mem.sliceAsBytes(dists), stream.handle);
+        var p_rule = s.rule.ptr;
+        var p_meta = s.meta.ptr;
+        var p_mc = s.mc.ptr;
+        var p_tok = s.tok.ptr;
+        const mo = mappedOffs(@max(s.rows, 16));
+        if (s.hbuf) |hb| {
+            @memcpy(hb.bytes[0 .. total_rows * @sizeOf(Rule)], std.mem.sliceAsBytes(rules[0..total_rows]));
+            @memcpy(hb.bytes[mo.meta..][0 .. total_rows * 4], std.mem.sliceAsBytes(metas[0..total_rows]));
+            @memcpy(hb.bytes[mo.mc..][0 .. total_rows * @sizeOf(DraftDist)], std.mem.sliceAsBytes(dists));
+            p_rule = s.hdev;
+            p_meta = s.hdev + mo.meta;
+            p_mc = s.hdev + mo.mc;
+            p_tok = s.hdev + mo.tok;
+        } else {
+            try s.rule.uploadAsync(0, std.mem.sliceAsBytes(rules[0..total_rows]), stream.handle);
+            try s.meta.uploadAsync(0, std.mem.sliceAsBytes(metas[0..total_rows]), stream.handle);
+            try s.mc.uploadAsync(0, std.mem.sliceAsBytes(dists), stream.handle);
+        }
         var args: cuda.Args = .{};
         args.add(logits);
         args.add(@as(u32, @intCast(s.vocab)));
-        args.add(s.rule.ptr);
-        args.add(s.meta.ptr);
-        args.add(s.tok.ptr);
-        args.add(s.mc.ptr);
+        args.add(p_rule);
+        args.add(p_meta);
+        args.add(p_tok);
+        args.add(p_mc);
         try cuda.launch.launch(s.tf_draw_rows_mc, .{ .grid = .{ .x = @intCast(total_rows) }, .block = .{ .x = 1024 } }, stream, &args);
         try stream.synchronize();
-        try s.tok.download(0, std.mem.sliceAsBytes(out[0..total_rows]));
+        if (s.hbuf) |hb| {
+            @memcpy(std.mem.sliceAsBytes(out[0..total_rows]), hb.bytes[mo.tok..][0 .. total_rows * 4]);
+        } else {
+            try s.tok.download(0, std.mem.sliceAsBytes(out[0..total_rows]));
+        }
     }
 
     /// `full` (bf16 [rows][vocab]) whole on every rank: one broadcast a rank into `stage`, one strided copy a rank.

@@ -206,6 +206,8 @@ pub const Experts = struct {
         const plan_g_sk = try plan(d, w, true);
         const g_sk: u32 = if (e.gateup_sk_env != 0 and e.gateup_sk_env <= plan_g_sk and d % (16 * e.gateup_sk_env * 4) == 0)
             e.gateup_sk_env
+        else if (rows >= 9 and d % (16 * 4) == 0)
+            1 // At C=2/C=4 wide shared batches (rows>=9, MR=16), sk=1 cuts 4x sc.z DRAM traffic & preserves shared_gu in L2 (-2.28 ms/r C=4) while keeping C=1 rows<=8 bit-identical.
         else
             plan_g_sk;
         const d_sk = try plan(w, d, false);
@@ -278,10 +280,7 @@ pub const Experts = struct {
         g.add(@as(i32, 0));
         g.add(@as(i32, -1));
         g.add(i32d(slots));
-        const gu_grid: launch_.Dim3 = if (gu_m8)
-            .{ .x = @intCast(maxu), .y = @intCast(w / 128), .z = @intCast(2 * g_sk * mt) }
-        else
-            .{ .x = @intCast(w / 128), .y = @intCast(2 * g_sk * mt), .z = @intCast(maxu) };
+        const gu_grid: launch_.Dim3 = .{ .x = @intCast(w / 128), .y = @intCast(2 * g_sk * mt), .z = @intCast(maxu) };
         try launch_.launch(gu_fixed.?, .{ .grid = gu_grid, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = e.pdl }, s, &g);
 
         var ep: launch_.Args = .{};
@@ -345,10 +344,7 @@ pub const Experts = struct {
         }
         if (dn_fixed) |f| {
             dn.add(@as(i32, 1));
-            const dn_grid: launch_.Dim3 = if (m8)
-                .{ .x = @intCast(maxu), .y = @intCast(d / 128), .z = @intCast(d_sk * mt) }
-            else
-                .{ .x = @intCast(d / 128), .y = @intCast(d_sk * mt), .z = @intCast(maxu) };
+            const dn_grid: launch_.Dim3 = .{ .x = @intCast(d / 128), .y = @intCast(d_sk * mt), .z = @intCast(maxu) };
             try launch_.launch(f, .{ .grid = dn_grid, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = e.pdl }, s, &dn);
         } else {
             try launch_.launch(e.grouped[@backingInt(l.codebook)], .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / 128), .z = @intCast(d_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
@@ -381,6 +377,8 @@ pub const Experts = struct {
         const plan_g_sk = try plan(d, w, true);
         const g_sk: u32 = if (e.gateup_sk_env != 0 and e.gateup_sk_env <= plan_g_sk and d % (16 * e.gateup_sk_env * 4) == 0)
             e.gateup_sk_env
+        else if (rows >= 9 and d % (16 * 4) == 0)
+            1 // At C=2/C=4 wide shared batches (rows>=9, MR=16), sk=1 cuts 4x sc.z DRAM traffic & preserves shared_gu in L2 (-2.28 ms/r C=4) while keeping C=1 rows<=8 bit-identical.
         else
             plan_g_sk;
         const d_sk = try plan(w, d, false);
@@ -469,10 +467,7 @@ pub const Experts = struct {
         g.add(@as(i32, -1));
         if (gu_fixed) |f| {
             g.add(i32d(if (shared_rot) slots else 1));
-            const gu_grid: launch_.Dim3 = if (gu_m8)
-                .{ .x = @intCast(maxu), .y = @intCast(w / 128), .z = @intCast(2 * g_sk * mt) }
-            else
-                .{ .x = @intCast(w / 128), .y = @intCast(2 * g_sk * mt), .z = @intCast(maxu) };
+            const gu_grid: launch_.Dim3 = .{ .x = @intCast(w / 128), .y = @intCast(2 * g_sk * mt), .z = @intCast(maxu) };
             try launch_.launch(f, .{ .grid = gu_grid, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &g);
         } else {
             try launch_.launch(e.grouped[@backingInt(l.codebook)], .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(w / 128), .z = @intCast(2 * g_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &g);
@@ -517,10 +512,7 @@ pub const Experts = struct {
         dn.add(@as(i32, -1));
         if (dn_fixed) |f| {
             dn.add(@as(i32, 1));
-            const dn_grid: launch_.Dim3 = if (m8)
-                .{ .x = @intCast(maxu), .y = @intCast(d / 128), .z = @intCast(d_sk * mt) }
-            else
-                .{ .x = @intCast(d / 128), .y = @intCast(d_sk * mt), .z = @intCast(maxu) };
+            const dn_grid: launch_.Dim3 = .{ .x = @intCast(d / 128), .y = @intCast(d_sk * mt), .z = @intCast(maxu) };
             try launch_.launch(f, .{ .grid = dn_grid, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
         } else {
             try launch_.launch(e.grouped[@backingInt(l.codebook)], .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / 128), .z = @intCast(d_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
