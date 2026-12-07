@@ -369,8 +369,15 @@ extern "C" __global__ void df_gsum(const __nv_bfloat16* __restrict__ x, int ldx,
     const int r = blockIdx.x, groups = k / 64;
     const __nv_bfloat16* xr = x + (long long)r * ldx;
     for (int g = threadIdx.x; g < groups; g += blockDim.x) {
+        const uint4* p4 = reinterpret_cast<const uint4*>(xr + g * 64);
         float s = 0.f;
-        for (int i = 0; i < 64; ++i) s += bf(xr[g * 64 + i]);
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const uint4 v4 = p4[u];
+            const __nv_bfloat16* h = reinterpret_cast<const __nv_bfloat16*>(&v4);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) s += bf(h[j]);
+        }
         xs[(long long)r * groups + g] = s;
     }
 }

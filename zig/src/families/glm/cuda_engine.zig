@@ -574,7 +574,11 @@ pub const Engine = struct {
     /// DFlash2's round (every rank, the same `reqs`): each stream's kept rows into its context, then the block pass.
     pub fn draftBlock(e: *Engine, reqs: []dflash.Req) !void {
         const dr = e.drafter orelse return error.NoDrafter;
-        for (reqs) |*q| q.pos = @intCast((e.seqs.items[q.slot] orelse return error.UnknownSlot).st.pos);
+        for (reqs) |*q| {
+            const seq = e.seqs.items[q.slot] orelse return error.UnknownSlot;
+            q.pos = @intCast(seq.st.pos);
+            q.rule = if (seq.sampling) |s| sampler.rule(s) else null;
+        }
         try dr.draft(e, reqs);
     }
 

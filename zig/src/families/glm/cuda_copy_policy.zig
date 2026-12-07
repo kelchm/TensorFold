@@ -5,9 +5,9 @@ const engine = @import("cuda_engine.zig");
 /// With DFlash2: a window's ms by rows on two GB10s (EXL3, TF_GLM_PROF: 86 to 107 ms at 5 to 8), shared as glm_cuda's.
 pub const window_costs = costTable(@import("cuda_forward.zig").window_rows, 52.0, 6.8);
 pub const shared_costs = costTable(engine.shared_rows, 76.0, 4.1);
-/// On one GB10 (TP=1, EXL3 2.33bpw): measured ~62 ms at 1 row, +7.2 ms/row (routed experts bandwidth-bound).
-pub const window_costs_tp1 = costTable(@import("cuda_forward.zig").window_rows, 62.0, 7.2);
-pub const shared_costs_tp1 = costTable(engine.shared_rows, 62.0, 6.0);
+/// On one GB10 (TP=1, EXL3 2.33bpw): measured ~58.9 ms at 1 row, +6.7 ms/row (verify2=65.5, verify3=72.0, verify4=78.8).
+pub const window_costs_tp1 = costTable(@import("cuda_forward.zig").window_rows, 58.9, 6.7);
+pub const shared_costs_tp1 = costTable(engine.shared_rows, 58.9, 5.8);
 
 fn costTable(comptime n: usize, comptime one: f64, comptime row: f64) [n]lanes.config.Cost {
     var c: [n]lanes.config.Cost = undefined;

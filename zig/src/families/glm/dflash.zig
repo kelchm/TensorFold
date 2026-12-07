@@ -6,6 +6,7 @@ const q4 = @import("cuda_q4.zig");
 const taps_mod = @import("cuda_taps.zig");
 const select = @import("dflash_select.zig");
 const block = @import("dflash_block.zig");
+const sampler = @import("cuda_sampler.zig");
 
 pub const BLOCK: usize = 8;
 pub const MASK: u32 = 154856;
@@ -42,6 +43,12 @@ pub fn tapRows(prompt_rows: usize) usize {
 /// TF_GLM_DRAFT_CONFIDENCE: where a DFlash2 chain's chance product stops it (glm_cuda's 0.7).
 pub fn confidence() !f64 {
     return @import("sys").environment.read(f64, "TF_GLM_DRAFT_CONFIDENCE", 0.7);
+}
+
+/// Confidence cut for `world` ranks: honors TF_GLM_DRAFT_CONFIDENCE (default 0.7).
+pub fn confidenceFor(world: usize) !f64 {
+    _ = world;
+    return confidence();
 }
 
 /// The drafter MLP split: two ranks as before; three or more only with `wide` (TF_ROCE=1) and 256-aligned shares of FF.
@@ -96,7 +103,7 @@ pub const Slot = struct {
 };
 
 /// One stream's request: `n` rows of its last verify into its context first (0: none), the anchor, rank 0's `out`.
-pub const Req = struct { slot: u32, pos: i64, n: usize, anchor: u32, propose: bool = true, out: ?[]u32 = null, probs: ?[]f64 = null };
+pub const Req = struct { slot: u32, pos: i64, n: usize, anchor: u32, propose: bool = true, out: ?[]u32 = null, probs: ?[]f64 = null, rule: ?sampler.Rule = null };
 
 /// Context runs: `n` tap rows at `taps` (consecutive), positions pos0.., into `ring`.
 pub const Run = struct { ring: u64, taps: u64, n: usize, pos0: i64 };
@@ -305,8 +312,10 @@ pub const Drafter = struct {
         try block.pass(dr, e, S, rank0);
         tm = try dr.mark(e, .{ tm, 2 });
         if (rank0) {
-            try block.download(dr, e, std.mem.sliceAsBytes(dr.cand[0..@import("dflash_candidates.zig").Layout.init(dr.world, M, CW).read]), dr.gtk);
-            try block.download(dr, e, std.mem.sliceAsBytes(dr.gh[0 .. M * RANK]), dr.g);
+            try e.stream.synchronize();
+            if (e.group) |g| try g.check();
+            try cuda.memory.download(e.d, dr.gtk, std.mem.sliceAsBytes(dr.cand[0..@import("dflash_candidates.zig").Layout.init(dr.world, M, CW).read]));
+            try cuda.memory.download(e.d, dr.g, std.mem.sliceAsBytes(dr.gh[0 .. M * RANK]));
             for (active, 0..) |q, i| select.select(dr, i, M, q);
             if (dr.log > dr.calls) for (active) |q| std.log.info("dflash2 round {d}: slot {d} pos {d} kept {d} anchor {d} drafts {any}", .{ dr.calls, q.slot, q.pos, q.n, q.anchor, q.out.?[0 .. BLOCK - 1] });
             if (dr.calls % 256 == 255) std.log.info("dflash2: {d} rounds, {d} contexts restarted", .{ dr.calls + 1, dr.lost });

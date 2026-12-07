@@ -18,18 +18,20 @@ fn set(e: anytype) glue.Set {
     return .{ .glue = &e.m.glue, .mm = &e.m.mm };
 }
 
-/// out[m, n] = x[m, k] . w^T, bf16 out (`wide`: fp32, glm_mm only): 4 bits 16 rows a launch, or glm_mm.
-fn lin(dr: *const Drafter, e: anytype, x: u64, w: df.Lin, out: u64, m: usize, wide: bool) !void {
+/// out[m, n] = x[m, k] . w^T, bf16 out (`wide`: fp32, glm_mm only); `have_gs`: dr.gs already filled by rmsnorm.
+fn linGs(dr: *const Drafter, e: anytype, x: u64, w: df.Lin, out: u64, m: usize, wide: bool, have_gs: bool) !void {
     switch (w) {
         .bf16 => |t| try mm.matmul(&e.m.mm, e.stream, x, t.k, t, out, dr.part, m, wide, false),
         .q4 => |q| {
             if (wide) return error.WideFromFourBits;
-            var a: cuda.Args = .{};
-            a.add(x);
-            a.add(@as(i32, @intCast(q.k)));
-            a.add(@as(i32, @intCast(q.k)));
-            a.add(dr.gs);
-            try go(dr.k.gsum, .{ .x = @intCast(m) }, 128, e, &a);
+            if (!have_gs) {
+                var a: cuda.Args = .{};
+                a.add(x);
+                a.add(@as(i32, @intCast(q.k)));
+                a.add(@as(i32, @intCast(q.k)));
+                a.add(dr.gs);
+                try go(dr.k.gsum, .{ .x = @intCast(m) }, 128, e, &a);
+            }
             var r0: usize = 0;
             while (r0 < m) : (r0 += 128) {
                 const rows = @min(128, m - r0);
@@ -37,6 +39,10 @@ fn lin(dr: *const Drafter, e: anytype, x: u64, w: df.Lin, out: u64, m: usize, wi
             }
         },
     }
+}
+
+fn lin(dr: *const Drafter, e: anytype, x: u64, w: df.Lin, out: u64, m: usize, wide: bool) !void {
+    try linGs(dr, e, x, w, out, m, wide, false);
 }
 
 fn linB(dr: *const Drafter, e: anytype, x: u64, w: mm.Tiled, out: u64, m: usize, wide: bool) !void {
@@ -70,9 +76,9 @@ fn gather(e: anytype, buf: u64, bytes: usize) !void {
 /// `N` context rows (cin, cpos, crings uploaded) through fc, the hidden norm and each layer's k, v into the rings.
 pub fn ingestPass(dr: *Drafter, e: anytype, N: usize) !void {
     try lin(dr, e, dr.cin, dr.fc, dr.c1, N, false);
-    try glue.rmsnorm(set(e), e.stream, dr.c1, D, dr.hnorm, dr.ctx, D, null, df.EPS, N, D);
+    try glue.rmsnorm(set(e), e.stream, dr.c1, D, dr.hnorm, dr.ctx, D, dr.gs, df.EPS, N, D);
     for (dr.layers, 0..) |l, li| {
-        try lin(dr, e, dr.ctx, l.kv, dr.ckv, N, false);
+        try linGs(dr, e, dr.ctx, l.kv, dr.ckv, N, false, true);
         var a: cuda.Args = .{};
         a.add(dr.ckv);
         a.add(l.kn);
@@ -102,8 +108,8 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool) !void {
     try glue.embedB16(set(e), e.stream, dr.ids, e.w.embed, dr.x, M, D, 1);
     for (dr.layers, 0..) |l, li| {
         // attention, wrapped in the attention conv
-        try glue.rmsnorm(set(e), e.stream, dr.x, D, l.in_norm, dr.y, D, null, df.EPS, M, D);
-        try lin(dr, e, dr.y, l.a_proj, dr.dyn, M, false);
+        try glue.rmsnorm(set(e), e.stream, dr.x, D, l.in_norm, dr.y, D, dr.gs, df.EPS, M, D);
+        try linGs(dr, e, dr.y, l.a_proj, dr.dyn, M, false, true);
         try conv(dr, e, dr.y, 0, l.a_base, dr.y2, false, M);
         try lin(dr, e, dr.y2, l.qkv, dr.qkv, M, false);
         {
@@ -134,8 +140,8 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool) !void {
         try lin(dr, e, dr.att, l.o, dr.a, M, false);
         try conv(dr, e, dr.a, 1, l.a_base + 2 * D * 2, dr.x, true, M);
         // the MLP, wrapped in the MLP conv
-        try glue.rmsnorm(set(e), e.stream, dr.x, D, l.post_norm, dr.y, D, null, df.EPS, M, D);
-        try lin(dr, e, dr.y, l.m_proj, dr.dyn, M, false);
+        try glue.rmsnorm(set(e), e.stream, dr.x, D, l.post_norm, dr.y, D, dr.gs, df.EPS, M, D);
+        try linGs(dr, e, dr.y, l.m_proj, dr.dyn, M, false, true);
         try conv(dr, e, dr.y, 0, l.m_base, dr.y2, false, M);
         try lin(dr, e, dr.y2, l.gu, dr.gu, M, false);
         {
@@ -159,9 +165,12 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool) !void {
         try conv(dr, e, dr.a, 1, l.m_base + 2 * D * 2, dr.x, true, M);
     }
     // every row through the drafts' 4-bit head (this rank's vocabulary), its 16 best, gathered; rank 0's projections
-    try glue.rmsnorm(set(e), e.stream, dr.x, D, dr.norm, dr.hn, D, dr.xs, df.EPS, M, D);
+    // At S=1, row 0 is the anchor (never read by dflash_select): run head/top16/hproj on rows 1..7 only.
+    const r_off: usize = if (S == 1 and dr.world == 1) 1 else 0;
+    const m_out: usize = M - r_off;
+    try glue.rmsnorm(set(e), e.stream, dr.x + r_off * D * 2, D, dr.norm, dr.hn + r_off * D * 2, D, dr.xs + r_off * (D / 64) * 4, df.EPS, m_out, D);
     const head = e.w.draft.?;
-    var r0: usize = 0;
+    var r0: usize = r_off;
     while (r0 < M) : (r0 += 128) {
         const rows = @min(128, M - r0);
         try q4.matmul(&e.m.q4, e.stream, dr.hn + r0 * D * 2, D, dr.xs + r0 * (D / 64) * 4, head, dr.logits + r0 * head.n * 2, rows);
@@ -170,19 +179,19 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool) !void {
     const nw = M * df.CW;
     {
         var a: cuda.Args = .{};
-        a.add(dr.logits);
+        a.add(dr.logits + r_off * head.n * 2);
         a.add(@as(i32, @intCast(head.n)));
         a.add(@as(i32, @intCast(e.share.vocab.lo)));
-        a.add(dr.pv);
-        a.add(dr.pi);
-        try go(dr.k.top16_part, .{ .x = @intCast(M), .y = @intCast(chunks) }, 256, e, &a);
+        a.add(dr.pv + r_off * chunks * df.TOPK * 4);
+        a.add(dr.pi + r_off * chunks * df.TOPK * 4);
+        try go(dr.k.top16_part, .{ .x = @intCast(m_out), .y = @intCast(chunks) }, 256, e, &a);
         var b: cuda.Args = .{};
-        b.add(dr.pv);
-        b.add(dr.pi);
+        b.add(dr.pv + r_off * chunks * df.TOPK * 4);
+        b.add(dr.pi + r_off * chunks * df.TOPK * 4);
         b.add(@as(i32, @intCast(chunks)));
-        b.add(dr.gtk + e.share.rank * nw * 4);
-        try go(dr.k.top16_merge, .{ .x = @intCast(M) }, 256, e, &b);
+        b.add(dr.gtk + (e.share.rank * nw + r_off * df.CW) * 4);
+        try go(dr.k.top16_merge, .{ .x = @intCast(m_out) }, 256, e, &b);
     }
     try gather(e, dr.gtk, nw * 4);
-    if (rank0) try linB(dr, e, dr.hn, dr.hproj, dr.g, M, true);
+    if (rank0) try linB(dr, e, dr.hn + r_off * D * 2, dr.hproj, dr.g + r_off * df.RANK * 4, m_out, true);
 }
