@@ -28,6 +28,7 @@ pub const HeadCost = struct {
     row_ms: f64 = 0.0, // what each row past a stream's first costs past the table on this machine (below it: less)
     least_rows: u64 = 0, // a measuring round reaches this many rows, the likeliest nodes first, whatever they cost
     lambda_ms: f64 = 0.0, // >0: global opportunity-cost objective (expected - lambda_ms * total_ms) instead of local ratio
+    causal_stop: bool = false, // irrevocable left-to-right stopping: breaks on first non-improving step (zero-bias H_t MC)
 };
 
 /// allocate, each stream's drafts past its first costing one more head step.
@@ -81,6 +82,8 @@ pub fn allocateDrafts(gpa: Allocator, fixed: []const u32, probs: []const []const
         if (now > best or (!timed and head.step_ms == 0)) {
             best = now;
             @memcpy(best_counts, counts);
+        } else if (head.causal_stop) {
+            break;
         }
     }
     // a measuring round whose width is out of reach takes every node on offer

@@ -5,14 +5,25 @@ const engine = @import("cuda_engine.zig");
 /// With DFlash2: a window's ms by rows on two GB10s (EXL3, TF_GLM_PROF: 86 to 107 ms at 5 to 8), shared as glm_cuda's.
 pub const window_costs = costTable(@import("cuda_forward.zig").window_rows, 52.0, 6.8);
 pub const shared_costs = costTable(engine.shared_rows, 76.0, 4.1);
-/// On one GB10 (TP=1, EXL3 2.33bpw, v8): measured ~55.5 ms at 1 row, +6.20 ms/row (constant slope = causally prefix-separable).
-pub const window_costs_tp1 = costTable(@import("cuda_forward.zig").window_rows, 55.5, 6.20);
-/// Shared TP=1 verify table (v8 with EXL3 g_sk=1 + KDA W8/TR8): strictly convex constant slope 4.95 ms/row (zero w=8 kink).
-pub const shared_costs_tp1 = costTable(engine.shared_rows, 55.5, 4.95);
+/// On one GB10 (TP=1, EXL3 2.33bpw, v9): measured ~55.5 ms at 1 row, +6.50 ms/row (constant slope = causally prefix-separable).
+pub const window_costs_tp1 = costTable(@import("cuda_forward.zig").window_rows, 55.5, 6.50);
+/// Shared TP=1 verify table (v9, measured direct T(S, N)): 5.45 ms/row for w=1..8 (C=2, MR=8), 4.70 ms/row for w>=9 (C=4, MR=16).
+pub const shared_costs_tp1 = piecewiseCostTable(engine.shared_rows, 55.5, 8, 5.45, 4.70);
 
 fn costTable(comptime n: usize, comptime one: f64, comptime row: f64) [n]lanes.config.Cost {
     var c: [n]lanes.config.Cost = undefined;
     for (&c, 0..) |*x, i| x.* = .{ .width = i + 1, .ms = one + row * @as(f64, @floatFromInt(i)) };
+    return c;
+}
+
+fn piecewiseCostTable(comptime n: usize, comptime one: f64, comptime knee: usize, comptime row_lo: f64, comptime row_hi: f64) [n]lanes.config.Cost {
+    var c: [n]lanes.config.Cost = undefined;
+    const at_knee = one + row_lo * @as(f64, @floatFromInt(knee - 1));
+    for (&c, 0..) |*x, i| {
+        const w = i + 1;
+        const ms = if (w <= knee) one + row_lo * @as(f64, @floatFromInt(i)) else at_knee + row_hi * @as(f64, @floatFromInt(w - knee));
+        x.* = .{ .width = w, .ms = ms };
+    }
     return c;
 }
 

@@ -55,8 +55,14 @@ pub const Engine = struct {
     unread: std.ArrayList(Unread) = .empty, // queued draws the log reads at the step's end
     price_log: ?bool = null, // TF_SHARED_PRICE_LOG, read at the first priced shared round (lanes/price_log.zig)
     // Online dual-EMA of committed tokens / round_ms split by [sampled][ctx_band][streams] (zero Jensen bias, low C=4 variance).
-    lambda_tok: [2][3][8]f64 = @splat(@splat(.{ 0.0, 2.15, 4.45, 6.50, 8.70, 9.60, 10.50, 11.40 })),
-    lambda_ms: [2][3][8]f64 = @splat(@splat(.{ 1.0, 73.5, 98.0, 118.0, 136.0, 148.0, 160.0, 172.0 })),
+    lambda_tok: [2][3][8]f64 = .{
+        @splat(.{ 0.0, 2.30, 4.55, 6.60, 8.70, 9.60, 10.50, 11.40 }),
+        @splat(.{ 0.0, 2.23, 4.55, 6.55, 8.60, 9.50, 10.40, 11.30 }),
+    },
+    lambda_ms: [2][3][8]f64 = .{
+        @splat(.{ 1.0, 77.0, 99.5, 118.0, 134.0, 146.0, 158.0, 170.0 }),
+        @splat(.{ 1.0, 74.5, 99.5, 117.5, 134.0, 146.0, 158.0, 170.0 }),
+    },
     lambda_cnt: [2][3][8]u32 = @splat(@splat(@splat(0))),
     pub fn ctxBand(max_pos: u64) usize {
         if (max_pos < 4096) return 0;
