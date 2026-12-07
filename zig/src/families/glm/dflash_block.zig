@@ -169,34 +169,46 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool, nch: usize) !void {
         } else try linGs(dr, e, dr.act, l.down, dr.a, M, false, l.down == .q4);
         try conv(dr, e, dr.a, 1, l.m_base + 2 * D * 2, dr.x, true, M, false);
     }
-    // every row through the drafts' 4-bit head (this rank's vocabulary), its 16 best, gathered; rank 0's projections
-    // At S=1, row 0 is the anchor (never read by dflash_select): run head/top16/hproj on rows 1..7 only.
-    const r_off: usize = if (S == 1 and dr.world == 1) 1 else 0;
-    const m_out: usize = M - r_off;
-    try glue.rmsnorm(set(e), e.stream, dr.x + r_off * D * 2, D, dr.norm, dr.hn + r_off * D * 2, D, dr.xs + r_off * (D / 64) * 4, df.EPS, m_out, D);
+    // Every row through the drafts' 4-bit head (this rank's vocabulary), its 16 best, gathered; rank 0's projections.
+    // On TP=1 (world==1), anchor rows (0, 8, 16, 24) are never read by dflash_select: compact non-anchor rows (7*S).
+    const compact = dr.world == 1;
+    const m_out: usize = if (compact) S * (df.BLOCK - 1) else M;
+    const src_x: u64 = if (!compact) dr.x else if (S == 1) dr.x + D * 2 else blk: {
+        const m2d: cuda.abi.Memcpy2D = .{
+            .src = dr.x + D * 2,
+            .src_pitch = df.BLOCK * D * 2,
+            .dst = dr.a,
+            .dst_pitch = (df.BLOCK - 1) * D * 2,
+            .width = (df.BLOCK - 1) * D * 2,
+            .height = S,
+        };
+        try e.d.check(e.d.api.cuMemcpy2DAsync_v2(&m2d, e.stream.handle), "cuMemcpy2DAsync");
+        break :blk dr.a;
+    };
+    try glue.rmsnorm(set(e), e.stream, src_x, D, dr.norm, dr.hn, D, dr.xs, df.EPS, m_out, D);
     const head = e.w.draft.?;
-    var r0: usize = r_off;
-    while (r0 < M) : (r0 += 128) {
-        const rows = @min(128, M - r0);
+    var r0: usize = 0;
+    while (r0 < m_out) : (r0 += 128) {
+        const rows = @min(128, m_out - r0);
         try q4.matmul(&e.m.q4, e.stream, dr.hn + r0 * D * 2, D, dr.xs + r0 * (D / 64) * 4, head, dr.logits + r0 * head.n * 2, rows);
     }
     const chunks = (head.n + 4095) / 4096;
-    const nw = M * df.CW;
+    const nw = m_out * df.CW;
     {
         var a: cuda.Args = .{};
-        a.add(dr.logits + r_off * head.n * 2);
+        a.add(dr.logits);
         a.add(@as(i32, @intCast(head.n)));
         a.add(@as(i32, @intCast(e.share.vocab.lo)));
-        a.add(dr.pv + r_off * chunks * df.TOPK * 4);
-        a.add(dr.pi + r_off * chunks * df.TOPK * 4);
+        a.add(dr.pv);
+        a.add(dr.pi);
         try go(dr.k.top16_part, .{ .x = @intCast(m_out), .y = @intCast(chunks) }, 256, e, &a);
         var b: cuda.Args = .{};
-        b.add(dr.pv + r_off * chunks * df.TOPK * 4);
-        b.add(dr.pi + r_off * chunks * df.TOPK * 4);
+        b.add(dr.pv);
+        b.add(dr.pi);
         b.add(@as(i32, @intCast(chunks)));
-        b.add(dr.gtk + (e.share.rank * nw + r_off * df.CW) * 4);
+        b.add(dr.gtk + (e.share.rank * nw) * 4);
         try go(dr.k.top16_merge, .{ .x = @intCast(m_out) }, 256, e, &b);
     }
     try gather(e, dr.gtk, nw * 4);
-    if (rank0) try linB(dr, e, dr.hn + r_off * D * 2, dr.hproj, dr.g + r_off * df.RANK * 4, m_out, true);
+    if (rank0) try linB(dr, e, dr.hn, dr.hproj, dr.g, m_out, true);
 }

@@ -52,14 +52,42 @@ fn coupleScale() f32 {
 }
 
 var couple_ptemp_bits: std.atomic.Value(u32) = .init(0xFFFF_FFFF);
-fn couplePtemp() f32 {
-    const raw = couple_ptemp_bits.load(.monotonic);
+var couple_ptemp_override: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=default, 2=override
+fn couplePtemp(t: usize) f32 {
+    const mode = couple_ptemp_override.load(.monotonic);
+    if (mode == 1) return if (t == 1) 1.80 else 2.20;
+    if (mode == 2) return @bitCast(couple_ptemp_bits.load(.monotonic));
+    if (std.c.getenv("TF_GLM_DFLASH2_PTEMP")) |s| {
+        const val = std.fmt.parseFloat(f32, std.mem.span(s)) catch 1.80;
+        couple_ptemp_bits.store(@bitCast(val), .monotonic);
+        couple_ptemp_override.store(2, .monotonic);
+        return val;
+    }
+    couple_ptemp_override.store(1, .monotonic);
+    return if (t == 1) 1.80 else 2.20;
+}
+
+var wb1_bits: std.atomic.Value(u32) = .init(0xFFFF_FFFF);
+fn wbScale1() f32 {
+    const raw = wb1_bits.load(.monotonic);
     if (raw != 0xFFFF_FFFF) return @bitCast(raw);
-    const val: f32 = if (std.c.getenv("TF_GLM_DFLASH2_PTEMP")) |s|
-        std.fmt.parseFloat(f32, std.mem.span(s)) catch 1.05
+    const val: f32 = if (std.c.getenv("TF_GLM_DFLASH2_WB1")) |s|
+        std.fmt.parseFloat(f32, std.mem.span(s)) catch 0.0
     else
-        1.05;
-    couple_ptemp_bits.store(@bitCast(val), .monotonic);
+        0.0;
+    wb1_bits.store(@bitCast(val), .monotonic);
+    return val;
+}
+
+var wb2_bits: std.atomic.Value(u32) = .init(0xFFFF_FFFF);
+fn wbScale2() f32 {
+    const raw = wb2_bits.load(.monotonic);
+    if (raw != 0xFFFF_FFFF) return @bitCast(raw);
+    const val: f32 = if (std.c.getenv("TF_GLM_DFLASH2_WB2")) |s|
+        std.fmt.parseFloat(f32, std.mem.span(s)) catch 0.70
+    else
+        0.70;
+    wb2_bits.store(@bitCast(val), .monotonic);
     return val;
 }
 
@@ -70,7 +98,7 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, q: df.Req) void {
     const rl_opt: ?sampler.Rule = if (alpha > 0.0) q.rule else null;
     var prev: usize = q.anchor;
     for (1..df.BLOCK) |t| {
-        const r = i * df.BLOCK + t;
+        const r = if (dr.world == 1) i * (df.BLOCK - 1) + (t - 1) else i * df.BLOCK + t;
         var c: [TOPK]Cand = undefined;
         var n: usize = 0;
         for (0..dr.world) |rk| {
@@ -98,26 +126,34 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, q: df.Req) void {
             return;
         }
         if (prev >= df.VOCAB) prev = 0; // a corrupt anchor must not index past the codebook
-        const g = dr.gh[r * RANK ..][0..RANK];
-        const P = dr.pred[prev * RANK ..][0..RANK];
-        var pg: [RANK]f32 = undefined;
-        for (&pg, P, g) |*o, p, x| o.* = bf(p) * x;
+        const wb: f32 = if (t == 1) wbScale1() else wbScale2();
         var best: usize = 0;
         var sc: [TOPK]f32 = undefined;
-        for (0..n) |m| {
-            const Sc = dr.succ[@as(usize, c[m].id) * RANK ..][0..RANK];
-            var vsum: @Vector(8, f32) = @splat(0.0);
-            var k: usize = 0;
-            while (k < RANK) : (k += 8) {
-                const a: @Vector(8, f32) = pg[k..][0..8].*;
-                const b: @Vector(8, f32) = .{
-                    bf(Sc[k + 0]), bf(Sc[k + 1]), bf(Sc[k + 2]), bf(Sc[k + 3]),
-                    bf(Sc[k + 4]), bf(Sc[k + 5]), bf(Sc[k + 6]), bf(Sc[k + 7]),
-                };
-                vsum += a * b;
+        if (wb == 0.0) {
+            for (0..n) |m| {
+                sc[m] = c[m].v;
+                if (sc[m] > sc[best]) best = m;
             }
-            sc[m] = c[m].v + @reduce(.Add, vsum);
-            if (sc[m] > sc[best]) best = m;
+        } else {
+            const g = dr.gh[r * RANK ..][0..RANK];
+            const P = dr.pred[prev * RANK ..][0..RANK];
+            var pg: [RANK]f32 = undefined;
+            for (&pg, P, g) |*o, p, x| o.* = bf(p) * x;
+            for (0..n) |m| {
+                const Sc = dr.succ[@as(usize, c[m].id) * RANK ..][0..RANK];
+                var vsum: @Vector(8, f32) = @splat(0.0);
+                var k: usize = 0;
+                while (k < RANK) : (k += 8) {
+                    const a: @Vector(8, f32) = pg[k..][0..8].*;
+                    const b: @Vector(8, f32) = .{
+                        bf(Sc[k + 0]), bf(Sc[k + 1]), bf(Sc[k + 2]), bf(Sc[k + 3]),
+                        bf(Sc[k + 4]), bf(Sc[k + 5]), bf(Sc[k + 6]), bf(Sc[k + 7]),
+                    };
+                    vsum += a * b;
+                }
+                sc[m] = c[m].v + wb * @reduce(.Add, vsum);
+                if (sc[m] > sc[best]) best = m;
+            }
         }
 
         if (rl_opt) |rl| {
@@ -176,7 +212,7 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, q: df.Req) void {
                 }
             }
             const best_m = ord[best_j];
-            const ptemp = couplePtemp();
+            const ptemp = couplePtemp(t);
             const p_pick: f64 = if (ptemp > 0.0) blk: {
                 // Calibrated conditional acceptance prob P(target agrees | shared G) over all n candidates.
                 const denom: f64 = dr.temp * @as(f64, ptemp);
@@ -193,8 +229,9 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, q: df.Req) void {
             if (q.probs) |p| p[t - 1] = p_pick;
             prev = c[best_m].id;
         } else {
+            const g_denom: f64 = dr.temp * (if (t == 1) @as(f64, 1.45) else @as(f64, 1.75));
             var z: f64 = 0;
-            for (sc[0..n]) |x| z += @exp(@as(f64, x - sc[best]) / dr.temp);
+            for (sc[0..n]) |x| z += @exp(@as(f64, x - sc[best]) / g_denom);
             out[t - 1] = c[best].id;
             if (q.probs) |p| p[t - 1] = 1.0 / z;
             prev = c[best].id;

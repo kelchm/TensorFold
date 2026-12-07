@@ -295,7 +295,7 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
     };
     const untimed: @import("table.zig").Table = .{};
     const explicit = e.cfg.draft_confidence != null;
-    const live = plans.len == 1 and lone_costs.enabled(e, plans[0]);
+    const live = !e.cfg.global_lambda and plans.len == 1 and lone_costs.enabled(e, plans[0]);
     if (live and !plans[0].stream.prices_seeded) {
         const s = plans[0].stream;
         s.prices_seeded = true;
@@ -303,13 +303,20 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
         try lone_costs.seed(e.gpa, lone_costs.slot(&e.lone_kept, s).*, s);
     }
     const own = if (live) try lone_costs.prices(e, plans[0]) else untimed;
-    const costs = if (explicit) &untimed else if (live) &own else &e.cfg.shared_costs;
-    const overhead = if (explicit or live) 0 else e.rule.overheadMs(plans.len, anySampled(plans));
-    const paired = if (explicit or live) null else e.rule.verifyPrice(plans.len, anySampled(plans));
+    const costs = if (explicit) &untimed else if (live) &own else if (plans.len == 1 and !e.cfg.family_costs.empty()) &e.cfg.family_costs else &e.cfg.shared_costs;
+    var has_copy = false;
+    for (plans) |p| if (p.kind == .copy) {
+        has_copy = true;
+        break;
+    };
+    const lam: f64 = if (e.cfg.global_lambda and !explicit and !has_copy) e.lambdaFor(plans.len) else 0.0;
+    const lone_lam = plans.len == 1 and lam > 0.0;
+    const overhead = if (explicit or live or lone_lam) 0 else e.rule.overheadMs(plans.len, anySampled(plans));
+    const paired = if (explicit or live or lone_lam) null else e.rule.verifyPrice(plans.len, anySampled(plans));
     const counts = if (paired) |p|
-        try alloc.allocateDrafts(a, fixed, probs, costs, p.fixed, e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .plain_ms = p.plain, .row_ms = p.row, .least_rows = e.rule.row_cost.leastRows(plans.len, anySampled(plans)) })
+        try alloc.allocateDrafts(a, fixed, probs, costs, p.fixed, e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .plain_ms = p.plain, .row_ms = p.row, .least_rows = e.rule.row_cost.leastRows(plans.len, anySampled(plans)), .lambda_ms = lam })
     else
-        try alloc.allocateDrafts(a, fixed, probs, costs, overhead, if (explicit or live) @max(plans.len, e.cfg.batch_rows) else e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .row_ms = if (explicit or live) 0 else e.rule.row_cost.extraMs(plans.len, anySampled(plans)), .least_rows = if (explicit or live) 0 else e.rule.row_cost.leastRows(plans.len, anySampled(plans)) });
+        try alloc.allocateDrafts(a, fixed, probs, costs, overhead, if (explicit or live or lone_lam) @max(plans.len, e.cfg.batch_rows) else e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .row_ms = if (explicit or live or lone_lam) 0 else e.rule.row_cost.extraMs(plans.len, anySampled(plans)), .least_rows = if (explicit or live or lone_lam) 0 else e.rule.row_cost.leastRows(plans.len, anySampled(plans)), .lambda_ms = lam });
     const trial = if (live) lone_costs.probe(e, plans[0]) else null;
     if (trial) |count| {
         counts[0] = count;

@@ -319,9 +319,10 @@ pub const Drafter = struct {
         if (rank0) {
             try e.stream.synchronize();
             if (e.group) |g| try g.check();
-            try cuda.memory.download(e.d, dr.gtk, std.mem.sliceAsBytes(dr.cand[0..@import("dflash_candidates.zig").Layout.init(dr.world, M, CW).read]));
-            try cuda.memory.download(e.d, dr.g, std.mem.sliceAsBytes(dr.gh[0 .. M * RANK]));
-            for (active, 0..) |q, i| select.select(dr, i, M, q);
+            const m_sel = if (dr.world == 1) S * (BLOCK - 1) else M;
+            try cuda.memory.download(e.d, dr.gtk, std.mem.sliceAsBytes(dr.cand[0..@import("dflash_candidates.zig").Layout.init(dr.world, m_sel, CW).read]));
+            try cuda.memory.download(e.d, dr.g, std.mem.sliceAsBytes(dr.gh[0 .. m_sel * RANK]));
+            for (active, 0..) |q, i| select.select(dr, i, m_sel, q);
             if (dr.log > dr.calls) for (active) |q| std.log.info("dflash2 round {d}: slot {d} pos {d} kept {d} anchor {d} drafts {any}", .{ dr.calls, q.slot, q.pos, q.n, q.anchor, q.out.?[0 .. BLOCK - 1] });
             if (dr.calls % 256 == 255) std.log.info("dflash2: {d} rounds, {d} contexts restarted", .{ dr.calls + 1, dr.lost });
         }

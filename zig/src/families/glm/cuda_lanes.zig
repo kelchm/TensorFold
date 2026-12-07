@@ -93,6 +93,11 @@ pub const Lanes = struct {
         break :vt v;
     };
 
+fn allocLambdaOn() bool {
+    const v = std.c.getenv("TF_GLM_ALLOC_LAMBDA") orelse return true;
+    return v[0] != '0';
+}
+
     /// Round loop facts: copies up to max_rows, head chains to max_drafts, shared windows unless TF_GLM_SHARED=0.
     pub fn facts(self: *const Lanes) lanes.Model {
         const drafting = self.x.e.mtp;
@@ -101,6 +106,8 @@ pub const Lanes = struct {
         const sharing = drafting and !self.alone;
         const tp1 = self.x.e.share.world == 1;
         return .{
+            .fixed_draft_block = block,
+            .global_lambda = block and tp1 and allocLambdaOn(),
             .allocate_shared_drafts = drafting and !block, // cut chances would price a block's stream at none
             .exact_width = if (drafting) max_rows else 1,
             .first_copy_rows = 4, // a first copy starts narrow; it grows as its tokens land
@@ -587,14 +594,17 @@ pub const Lanes = struct {
             held[i] = l;
         }
         try self.x.block(reqs[0..requests.len]);
-        const cut = try dflash.confidenceFor(self.x.e.share.world);
+        const use_lambda = self.x.e.share.world == 1 and allocLambdaOn() and std.c.getenv("TF_GLM_DRAFT_CONFIDENCE") == null;
+        const cut = if (use_lambda) 0.23 else try dflash.confidenceFor(self.x.e.share.world);
         for (requests, held[0..requests.len]) |r, l| {
             l.held_n = @min(r.depth, max_held);
-            var chain: f64 = 1; // glm_cuda's rule: past the first, a chain stops where its product falls under the cut
-            for (l.chances[0..l.held_n], 0..) |*c, j| {
-                chain *= c.*;
-                if (j > 0 and chain < cut) c.* = 0; // held with chance 0: the window sizing leaves it out
-                if (c.* == 0) chain = 0;
+            if (cut > 0.0) {
+                var chain: f64 = 1; // glm_cuda's rule: past the first, a chain stops where its product falls under the cut
+                for (l.chances[0..l.held_n], 0..) |*c, j| {
+                    chain *= c.*;
+                    if (j > 0 and chain < cut) c.* = 0; // held with chance 0: the window sizing leaves it out
+                    if (c.* == 0) chain = 0;
+                }
             }
         }
     }

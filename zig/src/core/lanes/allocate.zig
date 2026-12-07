@@ -27,6 +27,7 @@ pub const HeadCost = struct {
     free_first: bool = false,
     row_ms: f64 = 0.0, // what each row past a stream's first costs past the table on this machine (below it: less)
     least_rows: u64 = 0, // a measuring round reaches this many rows, the likeliest nodes first, whatever they cost
+    lambda_ms: f64 = 0.0, // >0: global opportunity-cost objective (expected - lambda_ms * total_ms) instead of local ratio
 };
 
 /// allocate, each stream's drafts past its first costing one more head step.
@@ -51,7 +52,7 @@ pub fn allocateDrafts(gpa: Allocator, fixed: []const u32, probs: []const []const
     var live: u64 = 0;
     for (fixed) |f| live += @intFromBool(f > 0);
     const least = @min(head.least_rows, max_rows);
-    var best = if (rows >= least) rate(costs, timed, rows, expected, (head.plain_ms orelse overhead_ms) + rowTerm(costs, timed, head, rows, live)) else -std.math.inf(f64);
+    var best = if (rows >= least) score(costs, timed, rows, expected, (head.plain_ms orelse overhead_ms) + rowTerm(costs, timed, head, rows, live), head.lambda_ms) else -std.math.inf(f64);
     while (rows < max_rows) {
         // the likeliest next node, ties to the lowest stream (Python's heapq of (-p, stream))
         var pick: ?usize = null;
@@ -76,7 +77,7 @@ pub fn allocateDrafts(gpa: Allocator, fixed: []const u32, probs: []const []const
         const extra_steps: f64 = @floatFromInt(if (head.batched) deepest -| 1 else drafts - firsts);
         if (rows < least) continue;
         const block_ms = if (drafts > 0) head.block_ms else 0;
-        const now = rate(costs, timed, rows, expected, overhead_ms + block_ms + head.step_ms * steps + head.extra_step_ms * extra_steps + rowTerm(costs, timed, head, rows, live));
+        const now = score(costs, timed, rows, expected, overhead_ms + block_ms + head.step_ms * steps + head.extra_step_ms * extra_steps + rowTerm(costs, timed, head, rows, live), head.lambda_ms);
         if (now > best or (!timed and head.step_ms == 0)) {
             best = now;
             @memcpy(best_counts, counts);
@@ -94,6 +95,14 @@ pub fn rowTerm(costs: *const Table, timed: bool, head: HeadCost, rows: u64, live
     const at = costs.get(@intCast(rows)) orelse return term;
     const plain = costs.get(@intCast(@max(live, 1))) orelse return term;
     return @max(term, plain - at);
+}
+
+fn score(costs: *const Table, timed: bool, total: u64, expected: f64, overhead_ms: f64, lambda_ms: f64) f64 {
+    if (lambda_ms > 0.0 and timed) {
+        const cost = costs.get(@intCast(total)) orelse return -std.math.inf(f64);
+        return expected - lambda_ms * (cost + overhead_ms);
+    }
+    return rate(costs, timed, total, expected, overhead_ms);
 }
 
 fn rate(costs: *const Table, timed: bool, total: u64, expected: f64, overhead_ms: f64) f64 {

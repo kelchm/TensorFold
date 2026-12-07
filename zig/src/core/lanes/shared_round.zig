@@ -106,6 +106,9 @@ fn runPriced(e: *Engine, entries: []*Stream, comptime independent: bool, comptim
             try e.rule.observeSharedPrice(@intCast(plans.len), total, ms, sampled, head_ms, plain, calibration);
         }
         try e.rule.observeOverhead(@intCast(plans.len), total, ms, sampled, e.rule.headMs(budgets));
+        var committed_tot: usize = 0;
+        for (paths) |pt| committed_tot += pt.len;
+        e.observeLambda(plans.len, committed_tot, ms);
     }
     if (e.backend.round_observer != null) e.backend.observed(paths);
 }

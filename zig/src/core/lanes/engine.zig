@@ -54,6 +54,18 @@ pub const Engine = struct {
     arena: std.heap.ArenaAllocator, // a round's temporaries
     unread: std.ArrayList(Unread) = .empty, // queued draws the log reads at the step's end
     price_log: ?bool = null, // TF_SHARED_PRICE_LOG, read at the first priced shared round (lanes/price_log.zig)
+    // Online EMA of committed tokens / round_ms per active-stream count S (1..7), for global opportunity-cost allocation.
+    lambda_ema: [8]f64 = .{ 0.0, 0.0272, 0.0420, 0.0510, 0.0590, 0.0620, 0.0640, 0.0650 },
+    pub fn lambdaFor(e: *const Engine, streams: usize) f64 {
+        const idx = @min(streams, e.lambda_ema.len - 1);
+        return e.lambda_ema[idx];
+    }
+    pub fn observeLambda(e: *Engine, streams: usize, committed: usize, ms: f64) void {
+        if (!e.cfg.global_lambda or streams == 0 or committed == 0 or ms < 15.0 or ms > 500.0) return;
+        const idx = @min(streams, e.lambda_ema.len - 1);
+        const obs = std.math.clamp(@as(f64, @floatFromInt(committed)) / ms, 0.008, 0.15);
+        e.lambda_ema[idx] = 0.97 * e.lambda_ema[idx] + 0.03 * obs;
+    }
     pub fn init(gpa: Allocator, cfg: *const Config, backend: be.Backend, clock: be.Clock) Engine {
         return .{
             .gpa = gpa,
@@ -258,6 +270,9 @@ pub const Engine = struct {
             const ms = e.clock.elapsedMs(.overhead);
             try trail.event(e, &.{ f("ev", str("overhead")), f("streams", int(1)), f("rows", int(rows)), f("ms", ev.bits(ms)) });
             try e.rule.observeOverhead(1, rows, ms, s.sampling != null, 0.0);
+            e.observeLambda(1, o.path.len, ms);
+        } else if (e.cfg.timed and plan.kind == .none) {
+            e.observeLambda(1, o.path.len, e.clock.elapsedMs(.overhead));
         }
         if (e.backend.round_observer != null) e.backend.observed(&.{o.path});
         return .{ .rows = @intCast(rows), .keep = @intCast(o.path.len), .got = o.got };
