@@ -78,6 +78,7 @@ pub const Kernels = struct {
     chunks_16_fp8_paged: cuda.Function,
     chunks_32_fp8_paged: cuda.Function,
     chunks_64_fp8_paged: cuda.Function,
+    chunks_64_fp8_paged_direct: cuda.Function,
     merge: cuda.Function,
     scores: cuda.Function,
 
@@ -93,6 +94,7 @@ pub const Kernels = struct {
         try k.chunks_16_fp8_paged.allowDynamicShared(chunksSmemFp8(16));
         try k.chunks_32_fp8_paged.allowDynamicShared(chunksSmemFp8(32));
         try k.chunks_64_fp8_paged.allowDynamicShared(chunks64_fp8_smem);
+        try k.chunks_64_fp8_paged_direct.allowDynamicShared(chunks64_fp8_smem);
         return k;
     }
 };
@@ -185,8 +187,8 @@ pub fn chunksSmem(comptime hb: u32) u32 {
 pub fn chunksSmemFp8(comptime hb: u32) u32 {
     return (hb * 512 + 32 * 512 + hb * 32) * 2 + (hb * 4 + 2 * hb) * 4;
 }
-/// 64-head single-buffer FP8 paged MLA chunk kernel (KT=16, 512 threads, 2-way QK^T split): 89,088 B.
-pub const chunks64_fp8_smem: u32 = (64 * 512 + 16 * 512 + 64 * 16) * 2 + (64 * 16 + 64 * 2 + 2 * 64) * 4;
+/// 64-head FP8 paged MLA chunk/direct kernels (KT=16, 512 threads, async FP8 prefetch, ps aliased with qkp): 95,296 B.
+pub const chunks64_fp8_smem: u32 = (64 * 512 + 16 * 512) * 2 + 16 * 512 + (64 * 16 + 64 * 2 + 2 * 64 + 16) * 4;
 
 /// K slices of the router's dot (glue.ROUTER_KS): fixed by the shape, as the sliced and the single pass differ in bits.
 pub const router_ks = 8;

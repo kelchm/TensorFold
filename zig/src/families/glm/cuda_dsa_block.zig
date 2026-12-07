@@ -157,12 +157,13 @@ pub fn attend(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, 
     const t, const tk = try tables(l, c);
     const scale: f32 = @floatCast(std.math.pow(f64, @floatFromInt(l.qk), -0.5));
     if (host_pos < l.dense_limit) {
+        const dense_rows = @min(rows, l.dense_limit - host_pos);
         const stamp = prof.span(k.prof, stream, .mla);
         var dc = c;
         if (c.pks != 0) if (kv_host.active) |*g| { // host rows: the visible ones, in order, into the slots
-            dc = .{ .lc = try g.visible(k.ops, stream, c.lc, c.pt, t.page_rows, pos, rows, l.dense_limit + rows), .ik = c.ik, .ig = c.ig, .pk = c.pk, .pk_rows = c.pk_rows };
+            dc = .{ .lc = try g.visible(k.ops, stream, c.lc, c.pt, t.page_rows, pos, dense_rows, l.dense_limit + dense_rows), .ik = c.ik, .ig = c.ig, .pk = c.pk, .pk_rows = c.pk_rows };
         };
-        try denseAttention(k, stream, l, dc, v, pos, rows, nch, part_rows, scale);
+        try denseAttention(k, stream, l, dc, v, pos, dense_rows, nch, part_rows, scale);
         stamp.end();
     }
     if (sparseRows(l, host_pos, rows)) {
@@ -199,8 +200,9 @@ pub fn attendOnly(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scrat
     v.ol = ol;
     const scale: f32 = @floatCast(std.math.pow(f64, @floatFromInt(l.qk), -0.5));
     if (host_pos < l.dense_limit) {
+        const dense_rows = @min(rows, l.dense_limit - host_pos);
         const stamp = prof.span(k.prof, stream, .mla);
-        try denseAttention(k, stream, l, c, v, pos, rows, nch, part_rows, scale);
+        try denseAttention(k, stream, l, c, v, pos, dense_rows, nch, part_rows, scale);
         stamp.end();
     }
     if (sparseRows(l, host_pos, rows)) {
@@ -266,6 +268,11 @@ fn attendLastRow(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratc
 /// forward.dense_attention: latent.attention in `part_rows`-row blocks, each at its first row's position.
 fn denseAttention(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, pos: u64, rows: usize, nch: usize, part_rows: usize, scale: f32) !void {
     const hb = latent.headBlock(rows);
+    const t: latent.Table = .{ .pt = c.latPt(), .ps = c.latPs() };
+    // Direct 64-head FP8 paged attention writes BF16 directly without partials, so all rows run in one launch.
+    if (latent.useDirect64(c.ls, t, rows, l.heads)) {
+        return latent.attentionFormat(k.set, stream, s.qa, c.lc, c.ls, t, pos, s.partials, s.ol, s.dummy, rows, l.heads, l.lw, nch, scale, hb);
+    }
     var r0: usize = 0;
     while (r0 < rows) : (r0 += part_rows) {
         const n = @min(part_rows, rows - r0);
@@ -279,7 +286,7 @@ fn denseAttention(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scrat
             at = s.at;
         }
         const off = r0 * l.heads * l.lw * 2;
-        try latent.attentionFormat(k.set, stream, s.qa + off, c.lc, c.ls, .{ .pt = c.latPt(), .ps = c.latPs() }, at, s.partials, s.ol + off, s.dummy, n, l.heads, l.lw, nch, scale, hb);
+        try latent.attentionFormat(k.set, stream, s.qa + off, c.lc, c.ls, t, at, s.partials, s.ol + off, s.dummy, n, l.heads, l.lw, nch, scale, hb);
     }
 }
 

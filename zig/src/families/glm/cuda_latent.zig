@@ -117,7 +117,22 @@ pub fn attention(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, t: Tab
     return attentionFormat(set, stream, qa, cache, 0, t, pos, p, out, dummy, rows, heads, lw, nch, scale, hb);
 }
 
+pub fn useDirect64(scales: u64, t: Table, rows: usize, heads: usize) bool {
+    return scales != 0 and t.pt != 0 and heads == 64 and rows >= 64 and mla64On();
+}
+
+fn chunksDirect64(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, t: Table, pos: u64, tokens: u64, counts: u64, out: u64, rows: usize, heads: usize, lw: usize, w: usize, scale: f32, sparse: bool) !void {
+    if (lw != 512) return error.LatentShape;
+    if (sparse and !t.logical) return error.TokenUnits;
+    var a: cuda.Args = .{};
+    inline for (.{ qa, cache, scales, pos, tokens, counts, out, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)), @as(i64, @intCast(w)), scale, @as(c_int, @intFromBool(sparse)), t.pt, @as(i64, @intCast(t.ps)) }) |v| a.add(v);
+    try cuda_pdl.launch(set.glue.chunks_64_fp8_paged_direct, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 512 }, .shared = glue.chunks64_fp8_smem }, stream, &a);
+}
+
 pub fn attentionFormat(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, t: Table, pos: u64, p: Partials, out: u64, dummy: u64, rows: usize, heads: usize, lw: usize, nch: usize, scale: f32, hb: usize) !void {
+    if (useDirect64(scales, t, rows, heads)) {
+        return chunksDirect64(set, stream, qa, cache, scales, t, pos, 0, 0, out, rows, heads, lw, 0, scale, false);
+    }
     try chunks(set, stream, qa, cache, scales, t, pos, 0, 0, p, rows, heads, lw, nch, 0, scale, hb, false);
     try merge(set, stream, p, out, dummy, rows, heads, lw, nch, false);
 }
@@ -131,7 +146,10 @@ fn chunks(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, 
     // a paged sparse list's units are the kernel's: positions for E4M3 (Table.logical), the BF16 rows otherwise
     if (sparse and t.pt != 0 and t.logical != paged8) return error.TokenUnits;
     const use_64 = paged8 and heads == 64 and (rows >= 16 or (rows * nch >= 24)) and mla64On();
-    const f = if (use_64) set.glue.chunks_64_fp8_paged else switch (hb) {
+    // On 48-SM GB10, rows * nch in [14..23] (e.g. R=4..5 sparse decode with 4 chunks) spills chunks_16 (64 CTAs)
+    // into a partial 2nd wave; chunks_32 (32 CTAs) fits in 1 wave and saves ~0.8 ms/round.
+    const eff_hb = if (!use_64 and paged8 and heads == 64 and hb == heads_tile and rows * nch >= 14) heads_tile_wide else hb;
+    const f = if (use_64) set.glue.chunks_64_fp8_paged else switch (eff_hb) {
         heads_tile => if (!kv8) set.glue.chunks_16 else if (paged8) set.glue.chunks_16_fp8_paged else set.glue.chunks_16_fp8,
         heads_tile_wide => if (!kv8) set.glue.chunks_32 else if (paged8) set.glue.chunks_32_fp8_paged else set.glue.chunks_32_fp8,
         else => return error.HeadBlock,
@@ -148,8 +166,8 @@ fn chunks(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, 
     if (use_64) {
         return cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = @intCast(nch) }, .block = .{ .x = 512 }, .shared = glue.chunks64_fp8_smem }, stream, &a);
     }
-    const shared = if (kv8) (if (hb == heads_tile_wide) glue.chunksSmemFp8(heads_tile_wide) else glue.chunksSmemFp8(heads_tile)) else (if (hb == heads_tile_wide) glue.chunksSmem(heads_tile_wide) else glue.chunksSmem(heads_tile));
-    try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = cdiv(heads, hb), .z = @intCast(nch) }, .block = .{ .x = 256 }, .shared = shared }, stream, &a);
+    const shared = if (kv8) (if (eff_hb == heads_tile_wide) glue.chunksSmemFp8(heads_tile_wide) else glue.chunksSmemFp8(heads_tile)) else (if (eff_hb == heads_tile_wide) glue.chunksSmem(heads_tile_wide) else glue.chunksSmem(heads_tile));
+    try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = cdiv(heads, eff_hb), .z = @intCast(nch) }, .block = .{ .x = 256 }, .shared = shared }, stream, &a);
 }
 
 /// latent.sparse_attention: rows with counts > 0 over their selected tokens (i32 [rows][w]); others left alone.
@@ -158,6 +176,9 @@ pub fn sparseAttention(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, 
 }
 
 pub fn sparseAttentionFormat(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, t: Table, tokens: u64, counts: u64, w: usize, p: Partials, out: u64, rows: usize, heads: usize, lw: usize, scale: f32) !void {
+    if (useDirect64(scales, t, rows, heads)) {
+        return chunksDirect64(set, stream, qa, cache, scales, t, 0, tokens, counts, out, rows, heads, lw, w, scale, true);
+    }
     const nch = chunksFor(w);
     try chunks(set, stream, qa, cache, scales, t, 0, tokens, counts, p, rows, heads, lw, nch, w, scale, headBlock(rows), true);
     try merge(set, stream, p, out, counts, rows, heads, lw, nch, true);

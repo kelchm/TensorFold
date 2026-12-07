@@ -260,8 +260,8 @@ __device__ void chunks_wide(const __nv_bfloat16* qa, const __nv_bfloat16* lc, co
     }
 }
 
-// 64-head single-buffer FP8 paged MLA chunk kernel (512 threads = 2 warp-groups of 8 warps, KT=16, 89.1 KiB SMEM).
-// Reads and FP8-dequantizes each KV key ONCE for all 64 heads, with all 16 warps active in BOTH QK^T (2-way split-K) and PV!
+// 64-head FP8 paged MLA chunk kernel (512 threads = 2 warp-groups of 8 warps, KT=16, 95.3 KiB SMEM).
+// Reads and FP8-dequantizes each KV key ONCE for all 64 heads, with cp.async raw-FP8 prefetch overlapped with MMA!
 __device__ void chunks_64_fp8_paged(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales,
                                     const int* pos, const int* tok, const int* cnt, float* po, float* pm, float* pl,
                                     int64_t rows, int64_t heads, int64_t w, float scale, int sparse, const int* pt,
@@ -270,10 +270,12 @@ __device__ void chunks_64_fp8_paged(const __nv_bfloat16* qa, const unsigned char
   extern __shared__ __align__(16) unsigned char smem[];
   __nv_bfloat16* qs = reinterpret_cast<__nv_bfloat16*>(smem);              // 64 * 512 * 2 = 65536 B
   __nv_bfloat16* kvs = qs + HB * KW;                                      // 16 * 512 * 2 = 16384 B
-  __nv_bfloat16* ps = kvs + KT64 * KW;                                    // 64 * 16 * 2  =  2048 B
-  float* qkp = reinterpret_cast<float*>(ps + HB * KT64);                  // 64 * 16 * 4  =  4096 B (split-K QK^T half)
+  unsigned char* kv8 = reinterpret_cast<unsigned char*>(kvs + KT64 * KW); // 16 * 512     =  8192 B (async FP8 buf)
+  float* qkp = reinterpret_cast<float*>(kv8 + KT64 * KW);                 // 64 * 16 * 4  =  4096 B (disjoint with ps!)
+  __nv_bfloat16* ps = reinterpret_cast<__nv_bfloat16*>(qkp);              // 64 * 16 * 2  =  2048 B
   float* red = qkp + HB * KT64;                                           // 64 * 2 * 4   =   512 B
   float* stat = red + HB * 2;                                             // 2 * 64 * 4   =   512 B
+  float* ksc = stat + HB * 2;                                             // 16 * 4       =    64 B
   const int t = threadIdx.x, lane = t & 31, warp = t >> 5, g = lane >> 2, q = lane & 3;
   const int wg = warp >> 3, lw = warp & 7;  // wg in 0..1 (32 heads each), lw in 0..7 (8 warps per group)
   const int kg = lw & 1, hh = (lw >> 1) & 1, ks = lw >> 2;  // all 16 warps active in QK^T (ks=0: k 0..255, ks=1: k 256..511)
@@ -289,32 +291,44 @@ __device__ void chunks_64_fp8_paged(const __nv_bfloat16* qa, const unsigned char
     scales8 = reinterpret_cast<const float*>(reinterpret_cast<const unsigned char*>(scales) + page) - start;
   }
   auto narrow16 = [](int row, int u) { return row * KT64 + ((u ^ (row & 1)) << 3); };
-  auto load_kv = [&](int tile) {
+  auto prefetch_kv8 = [&](int tile) {
     const int64_t first = start + tile * KT64;
-    for (int idx = t; idx < KT64 * (KW / 8); idx += 512) {
-      const int key = idx / (KW / 8), u = idx % (KW / 8);
-      const int64_t ki = first + key;
-      const bool ok = sparse ? ki < n : ki <= limit;
-      const int64_t src = ok ? (sparse ? (int64_t)tok[r * w + ki] : ki) : 0;
-      const unsigned char* code_base = codes8;
-      int64_t code_row = src;
-      float row_scale = 1.0f;
-      if (sparse) {
-        const int s = ok ? (int)src : 0;
-        const int64_t page = ok ? (int64_t)pt[s >> 9] * pstep : 0;
-        const int row = s & (CH - 1);
-        code_base = codes8 + page;
-        code_row = row;
-        row_scale = ok ? *reinterpret_cast<const float*>(reinterpret_cast<const unsigned char*>(scales) + page + row * 4) : 1.0f;
-      } else {
-        row_scale = ok ? scales8[src] : 1.0f;
-      }
-      const uint2 raw = ok ? *reinterpret_cast<const uint2*>(code_base + code_row * LW + u * 8) : make_uint2(0u, 0u);
+    const int key = t >> 5;
+    const int col16 = t & 31;
+    const int64_t ki = first + key;
+    const bool ok = sparse ? ki < n : ki <= limit;
+    const int64_t src = ok ? (sparse ? (int64_t)tok[r * w + ki] : ki) : 0;
+    const unsigned char* code_base = codes8;
+    int64_t code_row = src;
+    float row_scale = 0.0f;
+    if (sparse) {
+      const int s = ok ? (int)src : 0;
+      const int64_t page = ok ? (int64_t)pt[s >> 9] * pstep : 0;
+      const int row = s & (CH - 1);
+      code_base = codes8 + page;
+      code_row = row;
+      if (col16 == 0) row_scale = ok ? *reinterpret_cast<const float*>(reinterpret_cast<const unsigned char*>(scales) + page + row * 4) : 0.0f;
+    } else {
+      if (col16 == 0) row_scale = ok ? scales8[src] : 0.0f;
+    }
+    cp16(kv8 + key * KW + col16 * 16, code_base + code_row * LW + col16 * 16, ok);
+    if (col16 == 0) ksc[key] = row_scale;
+    commit();
+  };
+  auto dequant_kv = [&]() {
+    const int key = t >> 5;
+    const int col16 = t & 31;
+    const float row_scale = ksc[key];
+    const uint4 raw4 = *reinterpret_cast<const uint4*>(kv8 + key * KW + col16 * 16);
+    const uint32_t words[4] = {raw4.x, raw4.y, raw4.z, raw4.w};
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
       uint4 out_vec;
       __nv_bfloat162* out2 = reinterpret_cast<__nv_bfloat162*>(&out_vec);
+      const uint32_t w0 = words[half * 2], w1 = words[half * 2 + 1];
       const uint16_t pairs[4] = {
-          static_cast<uint16_t>(raw.x & 0xffffu), static_cast<uint16_t>(raw.x >> 16),
-          static_cast<uint16_t>(raw.y & 0xffffu), static_cast<uint16_t>(raw.y >> 16),
+          static_cast<uint16_t>(w0 & 0xffffu), static_cast<uint16_t>(w0 >> 16),
+          static_cast<uint16_t>(w1 & 0xffffu), static_cast<uint16_t>(w1 >> 16),
       };
 #pragma unroll
       for (int p = 0; p < 4; ++p) {
@@ -322,7 +336,7 @@ __device__ void chunks_64_fp8_paged(const __nv_bfloat16* qa, const unsigned char
         out2[p] = __halves2bfloat162(__float2bfloat16_rn(__fmul_rn(v.x, row_scale)),
                                      __float2bfloat16_rn(__fmul_rn(v.y, row_scale)));
       }
-      *reinterpret_cast<uint4*>(kvs + wide(key, u)) = out_vec;
+      *reinterpret_cast<uint4*>(kvs + wide(key, col16 * 2 + half)) = out_vec;
     }
   };
   float m[MT][2], l[MT][2], o[MT][8][4];
@@ -344,11 +358,14 @@ __device__ void chunks_64_fp8_paged(const __nv_bfloat16* qa, const unsigned char
       cp16(qs + wide<KW>(hd, u), qa + (r * heads + (ok ? h0 + hd : 0)) * KW + u * 8, ok);
     }
     commit();
-    load_kv(0);
+    prefetch_kv8(0);
+    wait<0>();
+    __syncwarp();
+    dequant_kv();
   }
   for (int tile = 0; live && tile < tiles; ++tile) {
-    if (tile == 0) wait<0>();
     __syncthreads();
+    if (tile + 1 < tiles) prefetch_kv8(tile + 1);
     const int64_t first = start + tile * KT64;
     // QK^T: all 16 warps active! Each warp computes 16 heads x 8 keys over half of LW (256 dims).
     const int h16 = wg * 32 + hh * 16;
@@ -441,7 +458,11 @@ __device__ void chunks_64_fp8_paged(const __nv_bfloat16* qa, const unsigned char
     __syncthreads();
     for (int i = 0; i < MT; ++i)
       for (int hf = 0; hf < 2; ++hf) l[i][hf] = __fmaf_rn(l[i][hf], alpha[i][hf], stat[HB + wg * 32 + i * 16 + hf * 8 + g]);
-    if (tile + 1 < tiles) load_kv(tile + 1);
+    if (tile + 1 < tiles) {
+      wait<0>();
+      __syncwarp();
+      dequant_kv();
+    }
   }
   for (int i = 0; i < MT; ++i)
     for (int e = 0; e < 4; ++e) {
@@ -454,6 +475,200 @@ __device__ void chunks_64_fp8_paged(const __nv_bfloat16* qa, const unsigned char
         pl[base] = l[i][e / 2];
       }
     }
+}
+
+// Single-pass 64-head FP8 paged MLA for prefill (rows >= 64): loops over ALL keys for row r, writes BF16 directly
+// to ol (eliminates FP32 po partials, tf_glm_merge, and repeated qa reads), with overlapped cp.async FP8 prefetch.
+__device__ void chunks_64_fp8_paged_direct(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales,
+                                           const int* pos, const int* tok, const int* cnt, __nv_bfloat16* ol,
+                                           int64_t rows, int64_t heads, int64_t w, float scale, int sparse,
+                                           const int* pt, int64_t pstep) {
+  constexpr int HB = 64, KT64 = 16, MT = 2, KW = LW;
+  extern __shared__ __align__(16) unsigned char smem[];
+  __nv_bfloat16* qs = reinterpret_cast<__nv_bfloat16*>(smem);
+  __nv_bfloat16* kvs = qs + HB * KW;
+  unsigned char* kv8 = reinterpret_cast<unsigned char*>(kvs + KT64 * KW);
+  float* qkp = reinterpret_cast<float*>(kv8 + KT64 * KW);
+  __nv_bfloat16* ps = reinterpret_cast<__nv_bfloat16*>(qkp);
+  float* red = qkp + HB * KT64;
+  float* stat = red + HB * 2;
+  float* ksc = stat + HB * 2;
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5, g = lane >> 2, q = lane & 3;
+  const int wg = warp >> 3, lw = warp & 7;
+  const int kg = lw & 1, hh = (lw >> 1) & 1, ks = lw >> 2;
+  // Reverse row order for dense causal attention so the longest rows launch first and fill the tail wave evenly.
+  const int64_t r = sparse ? (int64_t)blockIdx.x : (rows - 1 - (int64_t)blockIdx.x);
+  const int64_t n = sparse ? (int64_t)cnt[r] : ((int64_t)pos[0] + r + 1);
+  if (n <= 0) return;  // sparse count-0 rows stay untouched (dense pass already wrote them)
+  const int64_t tiles = (n + KT64 - 1) / KT64;
+  auto narrow16 = [](int row, int u) { return row * KT64 + ((u ^ (row & 1)) << 3); };
+  auto prefetch_kv8 = [&](int64_t tile) {
+    const int64_t first = tile * KT64;
+    const int key = t >> 5;
+    const int col16 = t & 31;
+    const int64_t ki = first + key;
+    const bool ok = ki < n;
+    const int s = ok ? (sparse ? tok[r * w + ki] : (int)ki) : 0;
+    const int64_t page = ok ? (int64_t)pt[s >> 9] * pstep : 0;
+    const int row = s & (CH - 1);
+    cp16(kv8 + key * KW + col16 * 16, lc + page + (int64_t)row * LW + col16 * 16, ok);
+    if (col16 == 0) {
+      ksc[key] = ok ? *reinterpret_cast<const float*>(reinterpret_cast<const unsigned char*>(scales) + page + row * 4) : 0.0f;
+    }
+    commit();
+  };
+  auto dequant_kv = [&]() {
+    const int key = t >> 5;
+    const int col16 = t & 31;
+    const float row_scale = ksc[key];
+    const uint4 raw4 = *reinterpret_cast<const uint4*>(kv8 + key * KW + col16 * 16);
+    const uint32_t words[4] = {raw4.x, raw4.y, raw4.z, raw4.w};
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      uint4 out_vec;
+      __nv_bfloat162* out2 = reinterpret_cast<__nv_bfloat162*>(&out_vec);
+      const uint32_t w0 = words[half * 2], w1 = words[half * 2 + 1];
+      const uint16_t pairs[4] = {
+          static_cast<uint16_t>(w0 & 0xffffu), static_cast<uint16_t>(w0 >> 16),
+          static_cast<uint16_t>(w1 & 0xffffu), static_cast<uint16_t>(w1 >> 16),
+      };
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        const float2 v = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(pairs[p], __NV_E4M3)));
+        out2[p] = __halves2bfloat162(__float2bfloat16_rn(__fmul_rn(v.x, row_scale)),
+                                     __float2bfloat16_rn(__fmul_rn(v.y, row_scale)));
+      }
+      *reinterpret_cast<uint4*>(kvs + wide(key, col16 * 2 + half)) = out_vec;
+    }
+  };
+  float m[MT][2], l[MT][2], o[MT][8][4];
+#pragma unroll
+  for (int i = 0; i < MT; ++i)
+#pragma unroll
+    for (int e = 0; e < 2; ++e) m[i][e] = -INFINITY, l[i][e] = 0.0f;
+#pragma unroll
+  for (int i = 0; i < MT; ++i)
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) o[i][j][e] = 0.0f;
+  for (int idx = t; idx < HB * (KW / 8); idx += 512) {
+    const int hd = idx / (KW / 8), u = idx % (KW / 8);
+    cp16(qs + wide<KW>(hd, u), qa + (r * heads + hd) * KW + u * 8, true);
+  }
+  commit();
+  prefetch_kv8(0);
+  wait<0>();
+  __syncwarp();
+  dequant_kv();
+  for (int64_t tile = 0; tile < tiles; ++tile) {
+    __syncthreads();
+    if (tile + 1 < tiles) prefetch_kv8(tile + 1);
+    const int64_t first = tile * KT64;
+    const int h16 = wg * 32 + hh * 16;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const int k_start = ks * (KW / 2);
+#pragma unroll 4
+    for (int kk = 0; kk < KW / 2; kk += 32) {
+      const int k_at = k_start + kk;
+      uint32_t a0[4], a1[4], b[4];
+      ldm4<false>(a0, qs + wide<KW>(h16 + (lane & 15), (k_at >> 3) + (lane >> 4)));
+      ldm4<false>(a1, qs + wide<KW>(h16 + (lane & 15), ((k_at + 16) >> 3) + (lane >> 4)));
+      ldm4<false>(b, kvs + wide<KW>(kg * 8 + (lane & 7), (k_at >> 3) + (lane >> 3)));
+      glm_router::mma16816(acc, a0, b);
+      glm_router::mma16816(acc, a1, b + 2);
+    }
+    if (ks == 1) {
+      const int col = kg * 8 + q * 2;
+      qkp[(h16 + g) * KT64 + col] = acc[0];
+      qkp[(h16 + g) * KT64 + col + 1] = acc[1];
+      qkp[(h16 + 8 + g) * KT64 + col] = acc[2];
+      qkp[(h16 + 8 + g) * KT64 + col + 1] = acc[3];
+    }
+    __syncthreads();
+    float sc[4];
+    if (ks == 0) {
+      const int col = kg * 8 + q * 2;
+      acc[0] += qkp[(h16 + g) * KT64 + col];
+      acc[1] += qkp[(h16 + g) * KT64 + col + 1];
+      acc[2] += qkp[(h16 + 8 + g) * KT64 + col];
+      acc[3] += qkp[(h16 + 8 + g) * KT64 + col + 1];
+      for (int e = 0; e < 2; ++e) {
+        const int64_t ki = first + kg * 8 + q * 2 + e;
+        const bool ok = ki < n;
+        sc[e] = ok ? __fmul_rn(acc[e], scale) : -INFINITY;
+        sc[e + 2] = ok ? __fmul_rn(acc[e + 2], scale) : -INFINITY;
+      }
+      for (int hf = 0; hf < 2; ++hf) {
+        const float mx = quad_max(fmaxf(sc[hf * 2], sc[hf * 2 + 1]));
+        if (q == 0) red[(h16 + hf * 8 + g) * 2 + kg] = mx;
+      }
+    }
+    __syncthreads();
+    if (t < HB) stat[t] = fmaxf(red[t * 2], red[t * 2 + 1]);
+    __syncthreads();
+    float alpha[MT][2];
+    for (int i = 0; i < MT; ++i)
+      for (int hf = 0; hf < 2; ++hf) {
+        const int hr = wg * 32 + i * 16 + hf * 8 + g;
+        const float tm = stat[hr];
+        const bool active = tm != -INFINITY;
+        const float nm = active ? fmaxf(m[i][hf], tm) : m[i][hf];
+        alpha[i][hf] = active ? (m[i][hf] == -INFINITY ? 0.0f : glm_triton::exp_approx(m[i][hf] - nm)) : 1.0f;
+        if (ks == 0 && i == hh) {
+          float p[2];
+          for (int e = 0; e < 2; ++e) {
+            const int64_t ki = first + kg * 8 + q * 2 + e;
+            const bool ok = ki < n;
+            p[e] = active && ok ? glm_triton::exp_approx(sc[hf * 2 + e] - nm) : 0.0f;
+          }
+          const int col = kg * 8 + q * 2;
+          *reinterpret_cast<__nv_bfloat162*>(ps + narrow16(hr, col >> 3) + (col & 7)) = __floats2bfloat162_rn(p[0], p[1]);
+          const float s = quad_sum(p[0] + p[1]);
+          if (q == 0) red[hr * 2 + kg] = s;
+        }
+        m[i][hf] = nm;
+      }
+    __syncthreads();
+    if (t < HB) stat[HB + t] = red[t * 2] + red[t * 2 + 1];
+    for (int i = 0; i < MT; ++i)
+      for (int j = 0; j < 8; ++j)
+        for (int e = 0; e < 4; ++e) o[i][j][e] = __fmul_rn(o[i][j][e], alpha[i][e / 2]);
+    {
+      uint32_t a[MT][4];
+      for (int i = 0; i < MT; ++i) ldm4<false>(a[i], ps + narrow16(wg * 32 + i * 16 + (lane & 15), (lane >> 4)));
+#pragma unroll
+      for (int j = 0; j < 8; j += 2) {
+        uint32_t b[4];
+        ldm4<true>(b, kvs + wide<KW>(lane & 15, ((lw * 64 + j * 8) >> 3) + (lane >> 4)));
+        for (int i = 0; i < MT; ++i) {
+          glm_router::mma16816(o[i][j], a[i], b);
+          glm_router::mma16816(o[i][j + 1], a[i], b + 2);
+        }
+      }
+    }
+    __syncthreads();
+    for (int i = 0; i < MT; ++i)
+      for (int hf = 0; hf < 2; ++hf) l[i][hf] = __fmaf_rn(l[i][hf], alpha[i][hf], stat[HB + wg * 32 + i * 16 + hf * 8 + g]);
+    if (tile + 1 < tiles) {
+      wait<0>();
+      __syncwarp();
+      dequant_kv();
+    }
+  }
+  for (int i = 0; i < MT; ++i) {
+    const float l0 = l[i][0], l1 = l[i][1];
+    const int64_t hd0 = wg * 32 + i * 16 + g, hd1 = hd0 + 8;
+    __nv_bfloat16* dst0 = ol + (r * heads + hd0) * LW + lw * 64;
+    __nv_bfloat16* dst1 = ol + (r * heads + hd1) * LW + lw * 64;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      *reinterpret_cast<__nv_bfloat162*>(dst0 + j * 8 + q * 2) =
+          __floats2bfloat162_rn(glm_triton::div_full(o[i][j][0], l0), glm_triton::div_full(o[i][j][1], l0));
+      *reinterpret_cast<__nv_bfloat162*>(dst1 + j * 8 + q * 2) =
+          __floats2bfloat162_rn(glm_triton::div_full(o[i][j][2], l1), glm_triton::div_full(o[i][j][3], l1));
+    }
+  }
 }
 
 // Sparse / decode chunked attention: one warp per key tile...
