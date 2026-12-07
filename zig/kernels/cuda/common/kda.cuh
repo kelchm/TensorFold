@@ -293,15 +293,17 @@ __device__ __forceinline__ void update4(float (&s)[4][4], const float (&kk)[4], 
     }
 }
 
-// Block (head, part): a warp owns 4 value rows; TR rows of saved k, q, decay, v, beta staged in smem at a time.
-template <int WARPS, int TR>
+// Block (head, part) or swapped (part, head) when SWAP=true so all parts of a head share k/q/g in L2.
+template <int WARPS, int TR, bool SWAP = false>
 __device__ __forceinline__ void step_kernel_body(
         int H, const float* __restrict__ state_in, const float* __restrict__ q_in, const float* __restrict__ k_save,
         const __nv_bfloat16* __restrict__ v_save, const float* __restrict__ g_save, const float* __restrict__ b_save,
         int rows, __nv_bfloat16* __restrict__ y_out, float* __restrict__ state_out) {
     constexpr int NT = WARPS * 32, VR = WARPS * 4;
-    const int h = blockIdx.x, v0 = blockIdx.y * VR;
-    const int lw = threadIdx.x >> 5, lane = threadIdx.x & 31, warp = blockIdx.y * WARPS + lw;
+    const int h = SWAP ? blockIdx.y : blockIdx.x;
+    const int part = SWAP ? blockIdx.x : blockIdx.y;
+    const int v0 = part * VR;
+    const int lw = threadIdx.x >> 5, lane = threadIdx.x & 31, warp = part * WARPS + lw;
     __shared__ __align__(16) float kt[TR][DK];
     __shared__ __align__(16) float qt[TR][DK];
     __shared__ __align__(16) float gt[TR][DK];

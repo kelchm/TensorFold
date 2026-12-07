@@ -23,12 +23,18 @@ pub const Kernels = struct {
     replay_layers: cuda.Function,
     prep: cuda.Function,
     step: cuda.Function,
+    step_wide: ?cuda.Function = null,
     out: cuda.Function,
     pdl: bool, // dependent launches (each entry opens with glm_pdl::enter()); the loader's caller opts in
 
     pub fn load(m: cuda.Module) !Kernels {
         var k: Kernels = undefined;
         inline for (.{ "chain", "replay", "replay_layers", "prep", "step", "out" }) |name| @field(k, name) = try m.function("tf_glm_kda_" ++ name);
+        var sw_handle: cuda.abi.Function = null;
+        k.step_wide = if (m.d.api.cuModuleGetFunction(&sw_handle, m.handle, "tf_glm_kda_step_wide") == 0)
+            .{ .d = m.d, .handle = sw_handle }
+        else
+            null;
         k.pdl = false;
         return k;
     }
@@ -84,7 +90,11 @@ pub fn chain(ks: *const Kernels, stream: cuda.Stream, c: Chain, rows: usize, s: 
         b.add(@as(c_int, @intCast(rows)));
         b.add(w.y);
         b.add(s.state_out);
-        try cuda.launch.launch(ks.step, .{ .grid = .{ .x = @intCast(c.heads), .y = dv / 4 / 8 }, .block = .{ .x = 8 * 32 }, .pdl = pdl }, stream, &b);
+        if (ks.step_wide) |sw| {
+            try cuda.launch.launch(sw, .{ .grid = .{ .x = dv / 4 / 16, .y = @intCast(c.heads) }, .block = .{ .x = 16 * 32 }, .pdl = pdl }, stream, &b);
+        } else {
+            try cuda.launch.launch(ks.step, .{ .grid = .{ .x = @intCast(c.heads), .y = dv / 4 / 8 }, .block = .{ .x = 8 * 32 }, .pdl = pdl }, stream, &b);
+        }
         var o: cuda.Args = .{};
         o.add(h);
         o.add(w.y);
