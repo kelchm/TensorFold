@@ -5,20 +5,10 @@ const engine = @import("cuda_engine.zig");
 /// With DFlash2: a window's ms by rows on two GB10s (EXL3, TF_GLM_PROF: 86 to 107 ms at 5 to 8), shared as glm_cuda's.
 pub const window_costs = costTable(@import("cuda_forward.zig").window_rows, 52.0, 6.8);
 pub const shared_costs = costTable(engine.shared_rows, 76.0, 4.1);
-/// On one GB10 (TP=1, EXL3 2.33bpw, v7): measured ~56.9 ms at 1 row, +6.45 ms/row.
-pub const window_costs_tp1 = costTable(@import("cuda_forward.zig").window_rows, 56.9, 6.45);
-/// Shared TP=1 verify slopes (v7 with L2PF_RMAX=16 & contiguous glm_mm8): ~5.75 ms/row (w<=8) and ~5.05 ms/row (w>8).
-pub const shared_costs_tp1 = sharedTableTp1(engine.shared_rows);
-
-fn sharedTableTp1(comptime n: usize) [n]lanes.config.Cost {
-    var c: [n]lanes.config.Cost = undefined;
-    var ms: f64 = 56.5;
-    for (&c, 0..) |*x, i| {
-        if (i > 0) ms += if (i < 8) 5.75 else 5.05;
-        x.* = .{ .width = i + 1, .ms = ms };
-    }
-    return c;
-}
+/// On one GB10 (TP=1, EXL3 2.33bpw, v8): measured ~55.5 ms at 1 row, +6.20 ms/row (constant slope = causally prefix-separable).
+pub const window_costs_tp1 = costTable(@import("cuda_forward.zig").window_rows, 55.5, 6.20);
+/// Shared TP=1 verify table (v8 with EXL3 g_sk=1 + KDA W8/TR8): strictly convex constant slope 4.95 ms/row (zero w=8 kink).
+pub const shared_costs_tp1 = costTable(engine.shared_rows, 55.5, 4.95);
 
 fn costTable(comptime n: usize, comptime one: f64, comptime row: f64) [n]lanes.config.Cost {
     var c: [n]lanes.config.Cost = undefined;

@@ -595,7 +595,7 @@ fn allocLambdaOn() bool {
         }
         try self.x.block(reqs[0..requests.len]);
         const use_lambda = self.x.e.share.world == 1 and allocLambdaOn() and std.c.getenv("TF_GLM_DRAFT_CONFIDENCE") == null;
-        const cut = if (use_lambda) 0.23 else try dflash.confidenceFor(self.x.e.share.world);
+        const cut = if (use_lambda) 0.0 else try dflash.confidenceFor(self.x.e.share.world);
         for (requests, held[0..requests.len]) |r, l| {
             l.held_n = @min(r.depth, max_held);
             if (cut > 0.0) {

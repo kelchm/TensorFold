@@ -58,16 +58,16 @@ var mc_qtemp_bits: std.atomic.Value(u32) = .init(0xFFFF_FFFF);
 var mc_qtemp_override: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=default, 2=override
 fn mcQTemp(t: usize) f32 {
     const mode = mc_qtemp_override.load(.monotonic);
-    if (mode == 1) return if (t == 1) 1.05 else 1.15;
+    if (mode == 1) return if (t == 1) 0.96 else 1.08;
     if (mode == 2) return @bitCast(mc_qtemp_bits.load(.monotonic));
     if (std.c.getenv("TF_GLM_MC_QTEMP")) |s| {
-        const val = std.fmt.parseFloat(f32, std.mem.span(s)) catch 1.05;
+        const val = std.fmt.parseFloat(f32, std.mem.span(s)) catch 0.96;
         mc_qtemp_bits.store(@bitCast(val), .monotonic);
         mc_qtemp_override.store(2, .monotonic);
         return val;
     }
     mc_qtemp_override.store(1, .monotonic);
-    return if (t == 1) 1.05 else 1.15;
+    return if (t == 1) 0.96 else 1.08;
 }
 
 var mc_ptemp_bits: std.atomic.Value(u32) = .init(0xFFFF_FFFF);
@@ -187,6 +187,7 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, S: usize, q: df.Req) vo
             var pg: [RANK]f32 = undefined;
             for (&pg, P, g) |*o, p, x| o.* = bf(p) * x;
             for (0..n) |m| {
+                if (m + 1 < n) @prefetch(dr.succ.ptr + @as(usize, c[m + 1].id) * RANK, .{ .rw = .read, .locality = 1 });
                 const Sc = dr.succ[@as(usize, c[m].id) * RANK ..][0..RANK];
                 var vsum: @Vector(8, f32) = @splat(0.0);
                 var k: usize = 0;

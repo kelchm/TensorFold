@@ -54,8 +54,9 @@ pub const Engine = struct {
     arena: std.heap.ArenaAllocator, // a round's temporaries
     unread: std.ArrayList(Unread) = .empty, // queued draws the log reads at the step's end
     price_log: ?bool = null, // TF_SHARED_PRICE_LOG, read at the first priced shared round (lanes/price_log.zig)
-    // Online EMA of committed tokens / round_ms split by [sampled][ctx_band][streams] with fast warmup (no cross-workload poisoning).
-    lambda_ema: [2][3][8]f64 = @splat(@splat(.{ 0.0, 0.0280, 0.0430, 0.0520, 0.0595, 0.0625, 0.0645, 0.0660 })),
+    // Online dual-EMA of committed tokens / round_ms split by [sampled][ctx_band][streams] (zero Jensen bias, low C=4 variance).
+    lambda_tok: [2][3][8]f64 = @splat(@splat(.{ 0.0, 2.15, 4.45, 6.50, 8.70, 9.60, 10.50, 11.40 })),
+    lambda_ms: [2][3][8]f64 = @splat(@splat(.{ 1.0, 73.5, 98.0, 118.0, 136.0, 148.0, 160.0, 172.0 })),
     lambda_cnt: [2][3][8]u32 = @splat(@splat(@splat(0))),
     pub fn ctxBand(max_pos: u64) usize {
         if (max_pos < 4096) return 0;
@@ -66,17 +67,18 @@ pub const Engine = struct {
         const m: usize = @intFromBool(sampled);
         const b = ctxBand(max_pos);
         const idx = @min(streams, 7);
-        return e.lambda_ema[m][b][idx];
+        const denom = e.lambda_ms[m][b][idx];
+        return if (denom > 1.0) std.math.clamp(e.lambda_tok[m][b][idx] / denom, 0.008, 0.18) else 0.028;
     }
     pub fn observeLambda(e: *Engine, streams: usize, sampled: bool, max_pos: u64, committed: usize, ms: f64) void {
         if (!e.cfg.global_lambda or streams == 0 or committed == 0 or ms < 15.0 or ms > 500.0) return;
         const m: usize = @intFromBool(sampled);
         const b = ctxBand(max_pos);
         const idx = @min(streams, 7);
-        const obs = std.math.clamp(@as(f64, @floatFromInt(committed)) / ms, 0.008, 0.18);
         const n = e.lambda_cnt[m][b][idx];
-        const alpha: f64 = @max(0.08, 1.0 / @as(f64, @floatFromInt(n + 4)));
-        e.lambda_ema[m][b][idx] = (1.0 - alpha) * e.lambda_ema[m][b][idx] + alpha * obs;
+        const alpha: f64 = @max(0.04, 1.0 / @as(f64, @floatFromInt(n + 8)));
+        e.lambda_tok[m][b][idx] = (1.0 - alpha) * e.lambda_tok[m][b][idx] + alpha * @as(f64, @floatFromInt(committed));
+        e.lambda_ms[m][b][idx] = (1.0 - alpha) * e.lambda_ms[m][b][idx] + alpha * ms;
         if (n < 1000) e.lambda_cnt[m][b][idx] = n + 1;
     }
     pub fn init(gpa: Allocator, cfg: *const Config, backend: be.Backend, clock: be.Clock) Engine {
