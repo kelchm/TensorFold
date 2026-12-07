@@ -33,6 +33,7 @@ pub const Sampler = struct {
     d: *const cuda.Driver,
     module: cuda.Module,
     tf_draw: cuda.Function,
+    tf_draw_rows: cuda.Function,
     tf_logprob_rows: cuda.Function,
     tf_grammar_mask: cuda.Function,
     vocab: usize,
@@ -48,20 +49,22 @@ pub const Sampler = struct {
         var m = try cuda.Module.load(d, cuda.kernels.sample);
         errdefer m.unload();
         const f = try m.function("tf_draw");
+        const fr = try m.function("tf_draw_rows");
         const lp = try m.function("tf_logprob_rows");
         const gm = try m.function("tf_grammar_mask");
         var full = try cuda.DeviceBuffer.alloc(d, rows * vocab * 2);
         errdefer full.free();
         var stage = try cuda.DeviceBuffer.alloc(d, stagingBytes(vocab, rows));
         errdefer stage.free();
-        var r = try cuda.DeviceBuffer.alloc(d, 16 * @sizeOf(Rule));
+        const slots = @max(rows, 16);
+        var r = try cuda.DeviceBuffer.alloc(d, slots * @sizeOf(Rule));
         errdefer r.free();
-        var meta = try cuda.DeviceBuffer.alloc(d, 16 * 16);
+        var meta = try cuda.DeviceBuffer.alloc(d, slots * 16);
         errdefer meta.free();
         var tok = try cuda.DeviceBuffer.alloc(d, rows * 4);
         errdefer tok.free();
         const prob = try cuda.DeviceBuffer.alloc(d, rows * 4);
-        return .{ .d = d, .module = m, .tf_draw = f, .tf_logprob_rows = lp, .tf_grammar_mask = gm, .vocab = vocab, .rows = rows, .full = full, .stage = stage, .rule = r, .meta = meta, .tok = tok, .prob = prob };
+        return .{ .d = d, .module = m, .tf_draw = f, .tf_draw_rows = fr, .tf_logprob_rows = lp, .tf_grammar_mask = gm, .vocab = vocab, .rows = rows, .full = full, .stage = stage, .rule = r, .meta = meta, .tok = tok, .prob = prob };
     }
 
     pub fn deinit(s: *Sampler) void {
@@ -102,36 +105,33 @@ pub const Sampler = struct {
         args.add(s.meta.ptr);
         args.add(@as(i32, 0));
         args.add(s.tok.ptr);
-        args.add(s.prob.ptr);
+        args.add(@as(u64, 0)); // PROB unused: skips full-vocab expf mass() pass in sample_full
         try cuda.launch.launch(s.tf_draw, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, stream, &args);
         try stream.synchronize();
         try s.tok.download(0, std.mem.sliceAsBytes(out[0..rows]));
     }
 
-    /// Batched TP=1 sampled draw across multiple streams in one shared verify: 1 rule H2D, 1 meta H2D, 1 sync, 1 D2H.
+    /// Batched TP=1 sampled draw across multiple streams in one shared verify: 1 rule H2D, 1 meta H2D, 1 kernel launch, 1 sync, 1 D2H.
     pub const BatchPart = struct { row0: usize, rows: usize, first: u64, rule: Rule };
     pub fn drawBatch(s: *Sampler, stream: cuda.Stream, logits: u64, total_rows: usize, parts: []const BatchPart, out: []u32) !void {
-        std.debug.assert(total_rows <= s.rows and out.len >= total_rows and parts.len <= 16);
-        var rules: [16]Rule = undefined;
-        var metas: [16][4]i32 = undefined;
-        for (parts, 0..) |p, i| {
-            rules[i] = p.rule;
-            metas[i] = .{ @intCast(p.first - 1), 0, 0, 0 };
+        std.debug.assert(total_rows <= s.rows and total_rows <= 64 and out.len >= total_rows and parts.len <= 16);
+        var rules: [64]Rule = undefined;
+        var metas: [64]i32 = undefined;
+        for (parts) |p| {
+            for (0..p.rows) |j| {
+                rules[p.row0 + j] = p.rule;
+                metas[p.row0 + j] = @intCast(p.first - 1 + j);
+            }
         }
-        try s.rule.uploadAsync(0, std.mem.sliceAsBytes(rules[0..parts.len]), stream.handle);
-        try s.meta.uploadAsync(0, std.mem.sliceAsBytes(metas[0..parts.len]), stream.handle);
-        const V = s.vocab;
-        for (parts, 0..) |p, i| {
-            var args: cuda.Args = .{};
-            args.add(logits + p.row0 * V * 2);
-            args.add(@as(u32, @intCast(V)));
-            args.add(s.rule.ptr + i * @sizeOf(Rule));
-            args.add(s.meta.ptr + i * 16);
-            args.add(@as(i32, 0));
-            args.add(s.tok.ptr + p.row0 * 4);
-            args.add(s.prob.ptr + p.row0 * 4);
-            try cuda.launch.launch(s.tf_draw, .{ .grid = .{ .x = @intCast(p.rows) }, .block = .{ .x = 1024 } }, stream, &args);
-        }
+        try s.rule.uploadAsync(0, std.mem.sliceAsBytes(rules[0..total_rows]), stream.handle);
+        try s.meta.uploadAsync(0, std.mem.sliceAsBytes(metas[0..total_rows]), stream.handle);
+        var args: cuda.Args = .{};
+        args.add(logits);
+        args.add(@as(u32, @intCast(s.vocab)));
+        args.add(s.rule.ptr);
+        args.add(s.meta.ptr);
+        args.add(s.tok.ptr);
+        try cuda.launch.launch(s.tf_draw_rows, .{ .grid = .{ .x = @intCast(total_rows) }, .block = .{ .x = 1024 } }, stream, &args);
         try stream.synchronize();
         try s.tok.download(0, std.mem.sliceAsBytes(out[0..total_rows]));
     }

@@ -123,7 +123,19 @@ __device__ __forceinline__ float group_sum(float x, const Row& r, Shared& s) {
 
 __device__ __forceinline__ float row_max(const Row& r, Shared& s) {
     float lm = -INFINITY;
-    for (unsigned i = r.t; i < r.V; i += TG) lm = fmaxf(lm, r.v(i));
+    if ((reinterpret_cast<uintptr_t>(r.L) & 15u) == 0u) {
+        const unsigned V8 = r.V >> 3;
+        const uint4* L4 = reinterpret_cast<const uint4*>(r.L);
+        for (unsigned i = r.t; i < V8; i += TG) {
+            const uint4 v4 = L4[i];
+            const __nv_bfloat16* h = reinterpret_cast<const __nv_bfloat16*>(&v4);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) lm = fmaxf(lm, __bfloat162float(h[j]) * r.inv_t);
+        }
+        for (unsigned i = (V8 << 3) + r.t; i < r.V; i += TG) lm = fmaxf(lm, r.v(i));
+    } else {
+        for (unsigned i = r.t; i < r.V; i += TG) lm = fmaxf(lm, r.v(i));
+    }
     lm = warp_max(lm);
     if (r.lane == 0) s.fsh[r.sg] = lm;
     __syncthreads();
@@ -447,16 +459,52 @@ __device__ void race(const Row& r, float lo, Mark top, Mark cut, unsigned long l
                      unsigned* TOK, Shared& s) {
     float bs = -INFINITY;
     unsigned bk = 0u, bi = 0xFFFFFFFFu;
-    for (unsigned i = r.t; i < r.V; i += TG) {
-        const float v = r.v(i);
-        if (!(v >= lo)) continue;
-        const unsigned k = key(v);
-        if (!at_or_before(k, i, top) || !at_or_before(k, i, cut)) continue;
-        const float score = v - logf(-logf(race_uniform(seed, position, MAP ? static_cast<unsigned>(IDS[i]) : i)));
-        if (beats(score, k, i, bs, bk, bi)) {
-            bs = score;
-            bk = k;
-            bi = i;
+    if ((reinterpret_cast<uintptr_t>(r.L) & 15u) == 0u) {
+        const unsigned V8 = r.V >> 3;
+        const uint4* L4 = reinterpret_cast<const uint4*>(r.L);
+        for (unsigned idx = r.t; idx < V8; idx += TG) {
+            const uint4 v4 = L4[idx];
+            const __nv_bfloat16* h = reinterpret_cast<const __nv_bfloat16*>(&v4);
+            const unsigned base = idx << 3;
+#pragma unroll
+            for (unsigned j = 0; j < 8; ++j) {
+                const float v = __bfloat162float(h[j]) * r.inv_t;
+                if (!(v >= lo)) continue;
+                const unsigned i = base + j;
+                const unsigned k = key(v);
+                if (!at_or_before(k, i, top) || !at_or_before(k, i, cut)) continue;
+                const float score = v - logf(-logf(race_uniform(seed, position, MAP ? static_cast<unsigned>(IDS[i]) : i)));
+                if (beats(score, k, i, bs, bk, bi)) {
+                    bs = score;
+                    bk = k;
+                    bi = i;
+                }
+            }
+        }
+        for (unsigned i = (V8 << 3) + r.t; i < r.V; i += TG) {
+            const float v = r.v(i);
+            if (!(v >= lo)) continue;
+            const unsigned k = key(v);
+            if (!at_or_before(k, i, top) || !at_or_before(k, i, cut)) continue;
+            const float score = v - logf(-logf(race_uniform(seed, position, MAP ? static_cast<unsigned>(IDS[i]) : i)));
+            if (beats(score, k, i, bs, bk, bi)) {
+                bs = score;
+                bk = k;
+                bi = i;
+            }
+        }
+    } else {
+        for (unsigned i = r.t; i < r.V; i += TG) {
+            const float v = r.v(i);
+            if (!(v >= lo)) continue;
+            const unsigned k = key(v);
+            if (!at_or_before(k, i, top) || !at_or_before(k, i, cut)) continue;
+            const float score = v - logf(-logf(race_uniform(seed, position, MAP ? static_cast<unsigned>(IDS[i]) : i)));
+            if (beats(score, k, i, bs, bk, bi)) {
+                bs = score;
+                bk = k;
+                bi = i;
+            }
         }
     }
 #pragma unroll
