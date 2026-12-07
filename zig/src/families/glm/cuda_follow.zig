@@ -141,6 +141,7 @@ pub const Leader = struct {
 
     /// The step on the bound stream's sequence (its slot) to every rank.
     fn send(x: Leader, h: Header, ids: []const u32) !void {
+        if (x.e.share.world <= 1) return;
         var hh = h;
         hh.slot = x.e.slot;
         if (x.link.asleep) { // the other ranks wait on their lines, not in NCCL: wake them for this step

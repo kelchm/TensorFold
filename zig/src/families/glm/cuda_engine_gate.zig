@@ -21,6 +21,7 @@ pub fn gate(e: *Engine, cancel: ?Cancel) !void {
 
 /// The ranks' maximum of `v` (an all-reduce on the engine's stream).
 pub fn shared(e: *Engine, v: f64) !f64 {
+    if (e.share.world <= 1) return v;
     var x = v;
     try e.shared_buf.uploadAsync(0, std.mem.asBytes(&x), e.stream.handle);
     const stamp = prof_mod.span(e.profiling_prompt, e.stream, .control_reduce);

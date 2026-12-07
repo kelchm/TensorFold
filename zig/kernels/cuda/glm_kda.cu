@@ -117,6 +117,84 @@ extern "C" __global__ void __launch_bounds__(512) tf_glm_kda_step_lazy_batched(
         d.q_in, d.k_save, d.v_save, d.g_save, d.b_save, d.rows, d.y_out, d.state_out);
 }
 
+struct KdaPrepSeg {
+    const __nv_bfloat16* p_src;
+    __nv_bfloat16* p_dst;
+    const __nv_bfloat16* a;
+    const __nv_bfloat16* conv_state;
+    float* q_out;
+    float* k_save;
+    __nv_bfloat16* v_save;
+    float* g_save;
+    float* b_save;
+    int rows;
+    int pad;
+};
+struct KdaPrepBatch {
+    KdaPrepSeg s[4];
+    int count;
+    int pad;
+};
+
+// Batched multi-segment decode prep + inline q/k/v copy to st.proj (eliminates 4x cuMemcpyDtoDAsync & 4x prep/layer).
+extern "C" __global__ void __launch_bounds__(512) tf_glm_kda_prep_batched(
+        int H, int p_stride, int b_off, int a_stride, const float* __restrict__ cw,
+        const float* __restrict__ a_log, const float* __restrict__ dt_bias, float lower,
+        const __grid_constant__ KdaPrepBatch batch) {
+    glm_pdl::enter();
+    const int seg = blockIdx.z;
+    if (seg >= batch.count) return;
+    const KdaPrepSeg d = batch.s[seg];
+    const int r = blockIdx.x;
+    if (r >= d.rows) return;
+    if (d.p_dst != nullptr && threadIdx.x < 3 * DK) {
+        const int c = (threadIdx.x / DK) * H * DK + blockIdx.y * DK + (threadIdx.x % DK);
+        d.p_dst[(size_t)r * p_stride + c] = d.p_src[(size_t)r * p_stride + c];
+    }
+    prep_kernel_body(
+        H, d.p_src, p_stride, b_off, d.a, a_stride, d.conv_state, cw, a_log, dt_bias, lower,
+        d.q_out, d.k_save, d.v_save, d.g_save, d.b_save);
+}
+
+struct KdaOutSeg {
+    const __nv_bfloat16* y_in;
+    const __nv_bfloat16* g;
+    __nv_bfloat16* out;
+    const float* k_src;
+    const __nv_bfloat16* v_src;
+    const float* g_src;
+    const float* b_src;
+    float* k_dst;
+    __nv_bfloat16* v_dst;
+    float* g_dst;
+    float* b_dst;
+    int rows;
+    int has_save;
+};
+struct KdaOutBatch {
+    KdaOutSeg s[4];
+    int count;
+    int pad;
+};
+
+// Batched multi-segment decode gated RMSNorm + optional lazy save copy (grid=(max_rows, H, count)).
+extern "C" __global__ void __launch_bounds__(128) tf_glm_kda_out_batched(
+        int H, int g_stride, const __nv_bfloat16* __restrict__ norm_w, float eps,
+        const __grid_constant__ KdaOutBatch batch) {
+    glm_pdl::enter();
+    const int seg = blockIdx.z;
+    if (seg >= batch.count) return;
+    const KdaOutSeg d = batch.s[seg];
+    if ((int)blockIdx.x >= d.rows) return;
+    if (d.has_save) {
+        out_save_kernel_body(
+            H, d.y_in, d.g, g_stride, norm_w, eps, d.out,
+            d.k_src, d.v_src, d.g_src, d.b_src, d.k_dst, d.v_dst, d.g_dst, d.b_dst);
+    } else {
+        out_kernel_body(H, d.y_in, d.g, g_stride, norm_w, eps, d.out);
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(128) tf_glm_kda_out(
         int H, const __nv_bfloat16* __restrict__ y_in, const __nv_bfloat16* __restrict__ G, int g_stride,
         const __nv_bfloat16* __restrict__ norm_w, float eps, __nv_bfloat16* __restrict__ out) {

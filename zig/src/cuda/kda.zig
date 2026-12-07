@@ -29,6 +29,8 @@ pub const Kernels = struct {
     step_wy16_out: ?cuda.Function = null,
     step_lazy: ?cuda.Function = null,
     step_lazy_batched: ?cuda.Function = null,
+    prep_batched: ?cuda.Function = null,
+    out_batched: ?cuda.Function = null,
     out: cuda.Function,
     out_save: ?cuda.Function = null,
     pdl: bool, // dependent launches (each entry opens with glm_pdl::enter()); the loader's caller opts in
@@ -42,6 +44,8 @@ pub const Kernels = struct {
         k.step_wy16_out = loadOptional(m, "tf_glm_kda_step_wy16_out");
         k.step_lazy = loadOptional(m, "tf_glm_kda_step_lazy");
         k.step_lazy_batched = loadOptional(m, "tf_glm_kda_step_lazy_batched");
+        k.prep_batched = loadOptional(m, "tf_glm_kda_prep_batched");
+        k.out_batched = loadOptional(m, "tf_glm_kda_out_batched");
         k.out_save = loadOptional(m, "tf_glm_kda_out_save");
         k.pdl = false;
         return k;
@@ -120,8 +124,85 @@ pub const SegStep = extern struct {
     rows: c_int,
 };
 pub const SegBatch = extern struct { s: [4]SegStep, count: c_int, pad: c_int = 0 };
+pub const PrepSeg = extern struct {
+    p_src: u64,
+    p_dst: u64,
+    a: u64,
+    conv_state: u64,
+    q_out: u64,
+    k_save: u64,
+    v_save: u64,
+    g_save: u64,
+    b_save: u64,
+    rows: c_int,
+    pad: c_int = 0,
+};
+pub const PrepBatch = extern struct { s: [4]PrepSeg, count: c_int, pad: c_int = 0 };
+pub const OutSeg = extern struct {
+    y_in: u64,
+    g: u64,
+    out: u64,
+    k_src: u64,
+    v_src: u64,
+    g_src: u64,
+    b_src: u64,
+    k_dst: u64,
+    v_dst: u64,
+    g_dst: u64,
+    b_dst: u64,
+    rows: c_int,
+    has_save: c_int,
+};
+pub const OutBatch = extern struct { s: [4]OutSeg, count: c_int, pad: c_int = 0 };
 comptime {
     std.debug.assert(@sizeOf(SegStep) == 104 and @sizeOf(SegBatch) == 424);
+    std.debug.assert(@sizeOf(PrepSeg) == 80 and @sizeOf(PrepBatch) == 328);
+    std.debug.assert(@sizeOf(OutSeg) == 96 and @sizeOf(OutBatch) == 392);
+}
+
+pub fn prepBatched(ks: *const Kernels, stream: cuda.Stream, heads: usize, p_stride: usize, b_off: usize, a_stride: usize, conv_w: u64, a_log: u64, dt_bias: u64, lower: f32, max_rows: usize, batch: PrepBatch) !void {
+    var a: cuda.Args = .{};
+    a.add(@as(c_int, @intCast(heads)));
+    a.add(@as(c_int, @intCast(p_stride)));
+    a.add(@as(c_int, @intCast(b_off)));
+    a.add(@as(c_int, @intCast(a_stride)));
+    for ([_]u64{ conv_w, a_log, dt_bias }) |v| a.add(v);
+    a.add(lower);
+    a.add(batch);
+    try cuda.launch.launch(ks.prep_batched.?, .{ .grid = .{ .x = @intCast(max_rows), .y = @intCast(heads), .z = @intCast(batch.count) }, .block = .{ .x = 512 }, .pdl = ks.pdl }, stream, &a);
+}
+
+pub fn stepLazyOnly(ks: *const Kernels, stream: cuda.Stream, heads: usize, d: SegStep) !void {
+    const h: c_int = @intCast(heads);
+    if (d.prev_rows > 0) {
+        var b: cuda.Args = .{};
+        b.add(h);
+        b.add(d.state_in);
+        for ([_]u64{ d.prev_k, d.prev_v, d.prev_g, d.prev_b }) |v| b.add(v);
+        b.add(d.prev_rows);
+        for ([_]u64{ d.q_in, d.k_save, d.v_save, d.g_save, d.b_save }) |v| b.add(v);
+        b.add(d.rows);
+        b.add(d.y_out);
+        b.add(d.state_out);
+        return cuda.launch.launch(ks.step_lazy.?, .{ .grid = .{ .x = dv / 4 / 16, .y = @intCast(heads) }, .block = .{ .x = 16 * 32 }, .pdl = ks.pdl }, stream, &b);
+    }
+    var b: cuda.Args = .{};
+    b.add(h);
+    for ([_]u64{ d.state_in, d.q_in, d.k_save, d.v_save, d.g_save, d.b_save }) |v| b.add(v);
+    b.add(d.rows);
+    b.add(d.y_out);
+    b.add(@as(u64, 0));
+    return cuda.launch.launch(ks.step_wide.?, .{ .grid = .{ .x = dv / 4 / 16, .y = @intCast(heads) }, .block = .{ .x = 16 * 32 }, .pdl = ks.pdl }, stream, &b);
+}
+
+pub fn outBatched(ks: *const Kernels, stream: cuda.Stream, heads: usize, g_stride: usize, norm_w: u64, eps: f32, max_rows: usize, batch: OutBatch) !void {
+    var o: cuda.Args = .{};
+    o.add(@as(c_int, @intCast(heads)));
+    o.add(@as(c_int, @intCast(g_stride)));
+    o.add(norm_w);
+    o.add(eps);
+    o.add(batch);
+    try cuda.launch.launch(ks.out_batched.?, .{ .grid = .{ .x = @intCast(max_rows), .y = @intCast(heads), .z = @intCast(batch.count) }, .block = .{ .x = dv }, .pdl = ks.pdl }, stream, &o);
 }
 
 pub fn prepOnly(ks: *const Kernels, stream: cuda.Stream, c: Chain, rows: usize, s: Saves, w: Wide) !void {

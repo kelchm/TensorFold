@@ -201,8 +201,17 @@ pub const Forward = struct {
         defer stamp.end();
         const c = &r.w.config;
         const b = r.b;
-        const y_f32 = !(b.prefill and m.exl3 == null);
+        const y_f32 = !b.prefill or m.exl3 != null;
         try glue.hcPostPreCombine(f.set(), f.stream, b.x, b.moe.ey, y_f32, b.moe.sy, b.moe.wts, m.top_k + 1, b.post, b.comb, hc.fn_w, hc.base, hc.scale, norm, b.normed, b.xs, b.post, b.comb, b.hcpart, c.eps, c.hc_eps, c.sinkhorn, rows, c.hidden, c.hc);
+    }
+
+    fn postCombine(f: *const Forward, r: Rank, m: moe.Layer, rows: usize) !void {
+        const stamp = prof_mod.span(f.prof, f.stream, .glue);
+        defer stamp.end();
+        const c = &r.w.config;
+        const b = r.b;
+        const y_f32 = !b.prefill or m.exl3 != null;
+        try glue.combineHcPost(f.set(), f.stream, b.moe.ey, y_f32, b.moe.sy, b.moe.wts, b.x, b.x, b.post, b.comb, rows, c.hidden, m.top_k + 1);
     }
 
     fn post(f: *const Forward, r: Rank, rows: usize) !void {
@@ -464,6 +473,7 @@ pub const Forward = struct {
             if (f.prof) |p| p.mark(f.stream, .gather_a);
             prof_mod.context(f.prof, j, null, .ffn);
             const fuse_moe_hc = fuse_hc and j + 1 < layers.len and layers[j].ffn == .moe;
+            const fuse_dec_combine = !fuse_hc and f.ranks.len == 1 and f.ranks[0].w.share.world == 1 and layers[j].ffn == .moe and c.hc == 4;
             for (f.ranks) |r| {
                 const l = r.w.layers[j];
                 if (fuse_hc) {
@@ -472,7 +482,7 @@ pub const Forward = struct {
                     try f.post(r, R);
                     try f.pre(r, l.ffn_hc, l.post_norm, R);
                 }
-                if (fuse_moe_hc) {
+                if (fuse_moe_hc or fuse_dec_combine) {
                     const stamp = prof_mod.span(f.prof, f.stream, .ffn);
                     defer stamp.end();
                     const m = l.ffn.moe;
@@ -487,6 +497,8 @@ pub const Forward = struct {
             try f.resolve(R);
             if (fuse_moe_hc) {
                 try f.postPreCombine(f.ranks[0], layers[j].ffn.moe, layers[j + 1].attn_hc, layers[j + 1].in_norm, R);
+            } else if (fuse_dec_combine) {
+                try f.postCombine(f.ranks[0], layers[j].ffn.moe, R);
             } else if (fuse_hc and j + 1 < layers.len) {
                 try f.postPre(f.ranks[0], layers[j + 1].attn_hc, layers[j + 1].in_norm, R);
             } else {

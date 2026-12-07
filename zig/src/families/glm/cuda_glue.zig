@@ -34,8 +34,11 @@ pub const Kernels = struct {
     hc_post: cuda.Function,
     hc_post_partial: cuda.Function,
     hc_post_partial_combine: cuda.Function,
+    hc_post_partial_mma: cuda.Function,
+    hc_post_partial_combine_mma: cuda.Function,
     combine: cuda.Function,
     combine_shared: cuda.Function,
+    combine_hc_post: cuda.Function,
     slice_sum: cuda.Function,
     top1: cuda.Function,
     top1_sums: cuda.Function,
@@ -270,12 +273,25 @@ pub fn hcPre(set: Set, stream: cuda.Stream, x: u64, fn_w: u64, base: u64, scale:
     try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, stream, &b);
 }
 
+var hc_mma_state: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=off, 2=on
+fn hcMmaOn() bool {
+    const v = hc_mma_state.load(.monotonic);
+    if (v != 0) return v == 2;
+    const on = if (std.c.getenv("TF_GLM_HC_MMA")) |s| s[0] != '0' else true;
+    hc_mma_state.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
 /// Fused hc_post + hc_pre for TP=1 prefill (world==1, S=4, D=4096): skips redundant global reads of x in hc_partial.
 pub fn hcPostPre(set: Set, stream: cuda.Stream, x: u64, g: u64, prev_post: u64, prev_comb: u64, fn_w: u64, base: u64, scale: u64, norm: Norm, out: u64, xs: u64, post: u64, comb: u64, part: u64, eps: f32, hc_eps: f32, iters: usize, rows: usize, d: usize, s: usize) !void {
     if (d != 4096 or s != 4) return error.HcShape;
     var a: cuda.Args = .{};
     inline for (.{ x, x, g, prev_post, prev_comb, fn_w, part, i64of(d), i64of(rows) }) |v| a.add(v);
-    try cuda_pdl.launch(set.glue.hc_post_partial, .{ .grid = .{ .x = 4, .y = cdiv(rows, 4) }, .block = .{ .x = 128 } }, stream, &a);
+    if (rows >= 64 and hcMmaOn()) {
+        try cuda_pdl.launch(set.glue.hc_post_partial_mma, .{ .grid = .{ .x = 4, .y = cdiv(rows, 16) }, .block = .{ .x = 256 } }, stream, &a);
+    } else {
+        try cuda_pdl.launch(set.glue.hc_post_partial, .{ .grid = .{ .x = 4, .y = cdiv(rows, 4) }, .block = .{ .x = 128 } }, stream, &a);
+    }
     const f, const w = switch (norm) {
         .bf16 => |p| .{ set.glue.hc_finish, p },
         .f32 => |p| .{ set.glue.hc_finish_f32w, p },
@@ -290,7 +306,11 @@ pub fn hcPostPreCombine(set: Set, stream: cuda.Stream, x: u64, ey: u64, y_f32: b
     if (d != 4096 or s != 4) return error.HcShape;
     var a: cuda.Args = .{};
     inline for (.{ x, x, ey, @as(c_int, @intFromBool(y_f32)), sy, wts, cint(slots), prev_post, prev_comb, fn_w, part, i64of(d), i64of(rows) }) |v| a.add(v);
-    try cuda_pdl.launch(set.glue.hc_post_partial_combine, .{ .grid = .{ .x = 4, .y = cdiv(rows, 4) }, .block = .{ .x = 128 } }, stream, &a);
+    if (rows >= 64 and hcMmaOn()) {
+        try cuda_pdl.launch(set.glue.hc_post_partial_combine_mma, .{ .grid = .{ .x = 4, .y = cdiv(rows, 16) }, .block = .{ .x = 256 } }, stream, &a);
+    } else {
+        try cuda_pdl.launch(set.glue.hc_post_partial_combine, .{ .grid = .{ .x = 4, .y = cdiv(rows, 4) }, .block = .{ .x = 128 } }, stream, &a);
+    }
     const f, const w = switch (norm) {
         .bf16 => |p| .{ set.glue.hc_finish, p },
         .f32 => |p| .{ set.glue.hc_finish_f32w, p },
@@ -298,6 +318,13 @@ pub fn hcPostPreCombine(set: Set, stream: cuda.Stream, x: u64, ey: u64, y_f32: b
     var b: cuda.Args = .{};
     inline for (.{ x, part, base, scale, w, out, xs, post, comb, eps, hc_eps, @as(c_int, hc_blocks), cint(iters) }) |v| b.add(v);
     try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, stream, &b);
+}
+
+/// Fused combineShared + hc_post for TP=1 decode (world==1, S=4): skips b.gathered write/read & 42 launches/round.
+pub fn combineHcPost(set: Set, stream: cuda.Stream, ey: u64, y_f32: bool, sy: u64, wts: u64, x: u64, xout: u64, post: u64, comb: u64, rows: usize, d: usize, slots: usize) !void {
+    var a: cuda.Args = .{};
+    inline for (.{ ey, @as(c_int, @intFromBool(y_f32)), sy, wts, x, xout, post, comb, i64of(d), cint(slots) }) |v| a.add(v);
+    try rows8Launch(set.glue.combine_hc_post, stream, &a, rows, d, .{ ey, sy, xout });
 }
 
 /// glue.hc_post: branch = bf16(`g`, rank 0 first); xout[s] = bf16(post[s] branch + sum_t comb[t][s] x[t]); x may alias.

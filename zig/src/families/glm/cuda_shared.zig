@@ -48,19 +48,19 @@ pub fn mixer(f: *const fw.Forward, r: fw.Rank, l: weights.Layer, li: usize, di: 
             s.p = b.kproj;
             try kda_block.project(f.set(), f.stream, k, s, b.normed, c.hidden, rows);
             if (f.prefetch()) |p| try p.fork(f.stream, l.index, .o); // TF_GLM_L2PF: o read into L2 while the chains run
-            if (!b.prefill and f.kda_wide and f.m.kda.lazyReady() and f.m.kda.step_lazy_batched != null and r.segs.len >= 3 and r.segs.len <= 4) {
+            if (!b.prefill and f.kda_wide and f.m.kda.lazyReady() and f.m.kda.step_lazy_batched != null and f.m.kda.prep_batched != null and f.m.kda.out_batched != null and r.segs.len >= 2 and r.segs.len <= 4) {
                 const fa = 3 * n;
+                var prep_b: kda.PrepBatch = std.mem.zeroes(kda.PrepBatch);
                 var batch: kda.SegBatch = std.mem.zeroes(kda.SegBatch);
+                var out_b: kda.OutBatch = std.mem.zeroes(kda.OutBatch);
+                prep_b.count = @intCast(r.segs.len);
                 batch.count = @intCast(r.segs.len);
-                var seg_c: [4]kda.Chain = undefined;
-                var seg_s: [4]kda.Saves = undefined;
-                var seg_w: [4]kda.Wide = undefined;
-                var seg_lz: [4]?kda.Lazy = undefined;
+                out_b.count = @intCast(r.segs.len);
+                var max_rows: usize = 0;
                 for (r.segs, 0..) |g, idx| {
                     const st = g.st;
                     const cur = st.cur[li];
                     const vp = st.proj + li * st.proj_layer * 2;
-                    try f.d.check(f.d.api.cuMemcpyDtoDAsync_v2(vp, b.kproj + g.row0 * w * 2, g.rows * w * 2, f.stream.handle), "cuMemcpyDtoDAsync");
                     const kv = li * fw.window_rows * st.heads * kda.dk;
                     const sk = st.save_k + kv * 4;
                     const sv = st.save_v + kv * 2;
@@ -76,38 +76,51 @@ pub fn mixer(f: *const fw.Forward, r: fw.Rank, l: weights.Layer, li: usize, di: 
                         .g = s.saves.g + g.row0 * n * 4,
                         .b = s.saves.b + g.row0 * k.heads * 4,
                     };
-                    if (st.deferred_keep == 0) {
+                    const has_lazy = st.deferred_keep > 0;
+                    if (!has_lazy) {
                         saves_slice.k = sk;
                         saves_slice.v = sv;
                         saves_slice.g = sg;
                         saves_slice.b = sb;
                     }
-                    const ch: kda.Chain = .{
-                        .p = vp, .p_stride = w, .b_off = fa + 2 * kda.dk,
-                        .a = s.ka + g.row0 * n * 2, .a_stride = n,
-                        .g = s.kg + g.row0 * n * 2, .g_stride = n,
-                        .conv_state = conv, .conv_w = k.conv_w, .state_in = st.recAt(cur, li),
-                        .a_log = k.a_log, .dt_bias = k.dt_bias, .norm_w = k.norm_w,
-                        .eps = k.eps, .lower = k.lower, .heads = k.heads,
+                    max_rows = @max(max_rows, g.rows);
+                    prep_b.s[idx] = .{
+                        .p_src = b.kproj + g.row0 * w * 2,
+                        .p_dst = vp,
+                        .a = s.ka + g.row0 * n * 2,
+                        .conv_state = conv,
+                        .q_out = w_slice.q,
+                        .k_save = saves_slice.k,
+                        .v_save = saves_slice.v,
+                        .g_save = saves_slice.g,
+                        .b_save = saves_slice.b,
+                        .rows = @intCast(g.rows),
                     };
-                    try kda.prepOnly(&f.m.kda, f.stream, ch, g.rows, saves_slice, w_slice);
-                    seg_c[idx] = ch;
-                    seg_s[idx] = saves_slice;
-                    seg_w[idx] = w_slice;
-                    seg_lz[idx] = if (st.deferred_keep > 0) .{ .prev_k = sk, .prev_v = sv, .prev_g = sg, .prev_b = sb, .prev_rows = st.deferred_keep } else null;
                     batch.s[idx] = .{
                         .state_in = st.recAt(cur, li),
                         .prev_k = sk, .prev_v = sv, .prev_g = sg, .prev_b = sb,
                         .q_in = w_slice.q, .k_save = saves_slice.k, .v_save = saves_slice.v, .g_save = saves_slice.g, .b_save = saves_slice.b,
-                        .y_out = w_slice.y, .state_out = if (st.deferred_keep > 0) saves_slice.state_out else 0,
+                        .y_out = w_slice.y, .state_out = if (has_lazy) saves_slice.state_out else 0,
                         .prev_rows = @intCast(st.deferred_keep), .rows = @intCast(g.rows),
                     };
-                    if (st.deferred_keep > 0) st.cur[li] = 1 - cur;
+                    out_b.s[idx] = .{
+                        .y_in = w_slice.y,
+                        .g = s.kg + g.row0 * n * 2,
+                        .out = saves_slice.out,
+                        .k_src = saves_slice.k, .v_src = saves_slice.v, .g_src = saves_slice.g, .b_src = saves_slice.b,
+                        .k_dst = sk, .v_dst = sv, .g_dst = sg, .b_dst = sb,
+                        .rows = @intCast(g.rows),
+                        .has_save = @intFromBool(has_lazy),
+                    };
+                    if (has_lazy) st.cur[li] = 1 - cur;
                 }
-                try kda.stepLazyBatched(&f.m.kda, f.stream, k.heads, batch);
-                for (r.segs, 0..) |g, idx| {
-                    try kda.outOnly(&f.m.kda, f.stream, seg_c[idx], g.rows, seg_s[idx], seg_w[idx], seg_lz[idx]);
+                try kda.prepBatched(&f.m.kda, f.stream, k.heads, w, fa + 2 * kda.dk, n, k.conv_w, k.a_log, k.dt_bias, k.lower, max_rows, prep_b);
+                if (r.segs.len >= 3) {
+                    try kda.stepLazyBatched(&f.m.kda, f.stream, k.heads, batch);
+                } else {
+                    for (0..r.segs.len) |idx| try kda.stepLazyOnly(&f.m.kda, f.stream, k.heads, batch.s[idx]);
                 }
+                try kda.outBatched(&f.m.kda, f.stream, k.heads, n, k.norm_w, k.eps, max_rows, out_b);
             } else for (r.segs) |g| {
                 const st = g.st;
                 const cur = st.cur[li];

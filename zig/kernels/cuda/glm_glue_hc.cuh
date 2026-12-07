@@ -526,3 +526,186 @@ extern "C" __global__ void __launch_bounds__(128)
     }
   }
 }
+
+__device__ __forceinline__ void hc_mma16816_bf16(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+template <bool COMBINE>
+__device__ __forceinline__ void hc_post_partial_r16_mma_body(
+    const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ xout,
+    const void* __restrict__ g_or_ey, int y_f32, const float* __restrict__ sy, const float* __restrict__ wts, int slots,
+    const float* __restrict__ post, const float* __restrict__ comb,
+    const __nv_bfloat16* __restrict__ fn, float* __restrict__ part, int64_t d, int64_t rows) {
+  using glm_glue::bf;
+  using glm_glue::rbf;
+  constexpr int R = 16, KB = 1024, NB = 16, S = 4;
+  const int64_t by = blockIdx.x;
+  const int64_t r0 = static_cast<int64_t>(blockIdx.y) * R;
+  const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+  const int64_t wide = S * d;
+  const int q_t = t >> 4, c_t = t & 15;
+  __shared__ __align__(16) __nv_bfloat16 x_tile[S][R][128];
+  __shared__ __align__(16) __nv_bfloat16 w_tile[24][128];
+  float ss_acc[S] = {};
+  const int ws = warp >> 1, wk = warp & 1;
+  float acc[3][4] = {};
+  for (int step = 0; step < KB / 128; ++step) {
+    const int64_t c = by * KB + step * 128 + c_t * 8;
+    const int64_t r = r0 + q_t;
+    if (r < rows) {
+      float branch[8] = {};
+      if constexpr (COMBINE) {
+        for (int k = 0; k < slots - 1; ++k) {
+          const int64_t i = (r * slots + k) * d + c;
+          float v[8];
+          if (y_f32)
+            glm_glue::ld8(static_cast<const float*>(g_or_ey) + i, v);
+          else
+            glm_glue::ld8(static_cast<const __nv_bfloat16*>(g_or_ey) + i, v);
+          const float w = wts[r * slots + k];
+#pragma unroll
+          for (int j = 0; j < 8; ++j) branch[j] = __fmaf_rn(v[j], w, branch[j]);
+        }
+        {
+          float v[8];
+          glm_glue::ld8(sy + r * d + c, v);
+          const float w = wts[r * slots + (slots - 1)];
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            const float sv = y_f32 ? v[j] : rbf(v[j]);
+            branch[j] = __fmaf_rn(sv, w, branch[j]);
+          }
+        }
+      } else {
+        glm_glue::ld8(static_cast<const float*>(g_or_ey) + r * d + c, branch);
+      }
+      float xv[S][8];
+#pragma unroll
+      for (int s = 0; s < S; ++s) glm_glue::ld8(x + r * wide + s * d + c, xv[s]);
+#pragma unroll
+      for (int s = 0; s < S; ++s) {
+        const float* cm = comb + r * 16 + s;
+        const float c0 = cm[0], c1 = cm[4], c2 = cm[8], c3 = cm[12], p = post[r * 4 + s];
+        uint4 ou;
+        __nv_bfloat16* oh = reinterpret_cast<__nv_bfloat16*>(&ou);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          float m = __fmul_rn(xv[1][j], c1);
+          m = __fmaf_rn(xv[0][j], c0, m);
+          m = __fmaf_rn(xv[2][j], c2, m);
+          m = __fmaf_rn(xv[3][j], c3, m);
+          const __nv_bfloat16 ov = __float2bfloat16_rn(__fmaf_rn(rbf(branch[j]), p, m));
+          oh[j] = ov;
+          const float f = bf(ov);
+          ss_acc[s] = __fmaf_rn(f, f, ss_acc[s]);
+        }
+        *reinterpret_cast<uint4*>(xout + r * wide + s * d + c) = ou;
+        *reinterpret_cast<uint4*>(x_tile[s][q_t] + ((c_t ^ (q_t & 7)) * 8)) = ou;
+      }
+    } else {
+      uint4 z = make_uint4(0, 0, 0, 0);
+#pragma unroll
+      for (int s = 0; s < S; ++s)
+        *reinterpret_cast<uint4*>(x_tile[s][q_t] + ((c_t ^ (q_t & 7)) * 8)) = z;
+    }
+    __syncthreads();
+    for (int s = 0; s < S; ++s) {
+      const int64_t b = s * 4 + by;
+      const int64_t base = b * KB + step * 128;
+      {
+        const int wr = t >> 4, wc = t & 15;
+        *reinterpret_cast<uint4*>(w_tile[wr] + ((wc ^ (wr & 7)) * 8)) =
+            __ldg(reinterpret_cast<const uint4*>(fn + static_cast<int64_t>(wr) * wide + base + wc * 8));
+        if (t < 128) {
+          const int wr2 = 16 + (t >> 4);
+          *reinterpret_cast<uint4*>(w_tile[wr2] + ((wc ^ (wr2 & 7)) * 8)) =
+              __ldg(reinterpret_cast<const uint4*>(fn + static_cast<int64_t>(wr2) * wide + base + wc * 8));
+        }
+      }
+      __syncthreads();
+      if (ws == s) {
+        const int k0 = wk * 64;
+#pragma unroll
+        for (int kk = 0; kk < 64; kk += 16) {
+          const int row_a = lane & 15;
+          const int ch_a = ((k0 + kk) >> 3) + (lane >> 4);
+          uint32_t a[4];
+          unsigned addr_a = static_cast<unsigned>(__cvta_generic_to_shared(&x_tile[s][row_a][(ch_a ^ (row_a & 7)) * 8]));
+          asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                       : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(addr_a));
+#pragma unroll
+          for (int nt = 0; nt < 3; ++nt) {
+            const int row_b = nt * 8 + (lane & 7);
+            const int ch_b = ((k0 + kk) >> 3) + ((lane >> 3) & 1);
+            uint32_t b2[2];
+            unsigned addr_b = static_cast<unsigned>(__cvta_generic_to_shared(&w_tile[row_b][(ch_b ^ (row_b & 7)) * 8]));
+            asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                         : "=r"(b2[0]), "=r"(b2[1]) : "r"(addr_b));
+            hc_mma16816_bf16(acc[nt], a, b2);
+          }
+        }
+      }
+      __syncthreads();
+    }
+  }
+  for (int s = 0; s < S; ++s) {
+    float v = ss_acc[s];
+    for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    if (c_t == 0 && r0 + q_t < rows) {
+      part[((r0 + q_t) * NB + s * 4 + by) * 32 + 24] = v;
+    }
+  }
+  __shared__ float red_out[S][R][24];
+  const int g = lane >> 2, qt = lane & 3;
+  if (wk == 1) {
+#pragma unroll
+    for (int nt = 0; nt < 3; ++nt) {
+      red_out[ws][g][nt * 8 + qt * 2] = acc[nt][0];
+      red_out[ws][g][nt * 8 + qt * 2 + 1] = acc[nt][1];
+      red_out[ws][g + 8][nt * 8 + qt * 2] = acc[nt][2];
+      red_out[ws][g + 8][nt * 8 + qt * 2 + 1] = acc[nt][3];
+    }
+  }
+  __syncthreads();
+  if (wk == 0) {
+    const int64_t b = ws * 4 + by;
+#pragma unroll
+    for (int nt = 0; nt < 3; ++nt) {
+      if (r0 + g < rows) {
+        float* o0 = part + ((r0 + g) * NB + b) * 32;
+        o0[nt * 8 + qt * 2] = acc[nt][0] + red_out[ws][g][nt * 8 + qt * 2];
+        o0[nt * 8 + qt * 2 + 1] = acc[nt][1] + red_out[ws][g][nt * 8 + qt * 2 + 1];
+      }
+      if (r0 + g + 8 < rows) {
+        float* o1 = part + ((r0 + g + 8) * NB + b) * 32;
+        o1[nt * 8 + qt * 2] = acc[nt][2] + red_out[ws][g + 8][nt * 8 + qt * 2];
+        o1[nt * 8 + qt * 2 + 1] = acc[nt][3] + red_out[ws][g + 8][nt * 8 + qt * 2 + 1];
+      }
+    }
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+    tf_glm_hc_post_partial_mma(const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ xout,
+                               const float* __restrict__ g, const float* __restrict__ post,
+                               const float* __restrict__ comb, const __nv_bfloat16* __restrict__ fn,
+                               float* __restrict__ part, int64_t d, int64_t rows) {
+  glm_pdl::enter();
+  hc_post_partial_r16_mma_body<false>(x, xout, g, 1, nullptr, nullptr, 0, post, comb, fn, part, d, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+    tf_glm_hc_post_partial_combine_mma(const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ xout,
+                                       const void* __restrict__ ey, int y_f32, const float* __restrict__ sy,
+                                       const float* __restrict__ wts, int slots,
+                                       const float* __restrict__ post, const float* __restrict__ comb,
+                                       const __nv_bfloat16* __restrict__ fn, float* __restrict__ part,
+                                       int64_t d, int64_t rows) {
+  glm_pdl::enter();
+  hc_post_partial_r16_mma_body<true>(x, xout, ey, y_f32, sy, wts, slots, post, comb, fn, part, d, rows);
+}

@@ -174,6 +174,57 @@ extern "C" __global__ void tf_glm_combine_shared(
   *reinterpret_cast<float4*>(o + 4) = make_float4(a[4], a[5], a[6], a[7]);
 }
 
+// Fused combine_shared + hc_post for TP=1 decode (bit-identical to separate kernels, eliminates b.gathered & 42 launches/r).
+extern "C" __global__ void __launch_bounds__(128) tf_glm_combine_hc_post(
+    const void* __restrict__ ey, int y_f32, const float* __restrict__ sy, const float* __restrict__ wts,
+    const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ xout,
+    const float* __restrict__ post, const float* __restrict__ comb, int64_t d, int slots) {
+  glm_pdl::enter();
+  const int64_t c = glm_glue::col8();
+  if (c >= d) return;
+  const int64_t r = blockIdx.x;
+  float branch[8] = {};
+  for (int k = 0; k < slots - 1; ++k) {
+    const int64_t i = (r * slots + k) * d + c;
+    float v[8];
+    if (y_f32)
+      glm_glue::ld8(static_cast<const float*>(ey) + i, v);
+    else
+      glm_glue::ld8(static_cast<const __nv_bfloat16*>(ey) + i, v);
+    const float w = wts[r * slots + k];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) branch[j] = __fmaf_rn(v[j], w, branch[j]);
+  }
+  {
+    float v[8];
+    glm_glue::ld8(sy + r * d + c, v);
+    const float w = wts[r * slots + (slots - 1)];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float sv = y_f32 ? v[j] : rbf(v[j]);
+      branch[j] = __fmaf_rn(sv, w, branch[j]);
+    }
+  }
+  float xv[4][8];
+#pragma unroll
+  for (int t = 0; t < 4; ++t) glm_glue::ld8(x + r * 4 * d + t * d + c, xv[t]);
+#pragma unroll
+  for (int s = 0; s < 4; ++s) {
+    const float* cm = comb + r * 16 + s;
+    const float c0 = cm[0], c1 = cm[4], c2 = cm[8], c3 = cm[12], p = post[r * 4 + s];
+    float o[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      float m = __fmul_rn(xv[1][j], c1);
+      m = __fmaf_rn(xv[0][j], c0, m);
+      m = __fmaf_rn(xv[2][j], c2, m);
+      m = __fmaf_rn(xv[3][j], c3, m);
+      o[j] = __fmaf_rn(rbf(branch[j]), p, m);
+    }
+    glm_glue::st8(xout + r * 4 * d + s * d + c, o);
+  }
+}
+
 // glue._router_sum and qmm._reduce: ks slices of `total` fp32 added in order (fp32 or bf16 out), 8 values a thread.
 extern "C" __global__ void tf_glm_slice_sum(const float* part, void* out, int64_t total, int ks, int f32) {
   glm_pdl::enter();

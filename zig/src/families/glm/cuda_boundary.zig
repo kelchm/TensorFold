@@ -14,6 +14,7 @@ comptime {
 
 /// Every rank's partial of `rows` rows into every rank's gathered buffer, rank order (reduce.sums' gather).
 pub fn resolve(f: *const Forward, rows: usize) !void {
+    if (f.ranks.len == 1 and f.ranks[0].w.share.world <= 1) return;
     const stamp = prof_mod.span(f.prof, f.stream, .all_gather);
     defer stamp.end();
     const c = &f.ranks[0].w.config;
