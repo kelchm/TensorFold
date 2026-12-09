@@ -21,6 +21,14 @@ pub const shared_costs_tp1_mul1 = piecewiseCostTable(engine.shared_rows, 58.7, 8
 pub const shared_costs_tp1_mul1_s2 = costTable(engine.shared_rows, 47.7, 6.65);
 pub const shared_costs_tp1_mul1_s3 = costTable(engine.shared_rows, 53.7, 6.22);
 pub const shared_costs_tp1_mul1_s4 = costTable(engine.shared_rows, 58.7, 6.04);
+/// On two GB10s (TP=2, EXL3 2.5bpw mul1 + native 5/6-bit EXL3 dense + BF16 head, patches 0074-0075):
+/// Measured TF_GLM_PROF=1 + DFlash2 (~3.8 ms):
+/// C=1: 37.5 + 3.90*(w-1); shared: S=2 41.0 + 3.75*(R-1), S=3 44.5 + 3.50*(R-1), S>=4 48.0 + 3.30*(R-1).
+pub const window_costs_tp2_mul1 = costTable(@import("cuda_forward.zig").window_rows, 37.5, 3.90);
+pub const shared_costs_tp2_mul1 = piecewiseCostTable(engine.shared_rows, 48.0, 8, 3.50, 3.30);
+pub const shared_costs_tp2_mul1_s2 = costTable(engine.shared_rows, 41.0, 3.75);
+pub const shared_costs_tp2_mul1_s3 = costTable(engine.shared_rows, 44.5, 3.50);
+pub const shared_costs_tp2_mul1_s4 = costTable(engine.shared_rows, 48.0, 3.30);
 
 fn costTable(comptime n: usize, comptime one: f64, comptime row: f64) [n]lanes.config.Cost {
     var c: [n]lanes.config.Cost = undefined;
