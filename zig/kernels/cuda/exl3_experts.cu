@@ -1095,9 +1095,124 @@ extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_prompt_rot_in_inter
     st_global_cs_u2(xgu + base + K, pu);
 }
 
+// Compile-time NB_ (1..4) K-loop specialization for tf_exl3_prompt_gu_k5_mul1_nsx:
+// eliminates per-instruction `if (jb < nblocks)` predication and dead rx/ldmatrix/mma slots on Zipf tail tiles.
+template <int NB_>
+__device__ __forceinline__ void gu_k5_mul1_nsx_loop(
+        half* stage, const half* const (&x_src_base)[2], const uint32_t (&x_dst_off)[2],
+        const bool (&x_valid)[2], const bool (&x_live)[2],
+        const uint32_t* w_src_base, uint32_t w_dst_off, bool w_live,
+        size_t w_chunk_stride, int chunks, int warp, int mat, int lword, int w1_idx, int loff,
+        const uint32_t (&ld_off0)[4], const uint32_t (&ld_off1)[4],
+        float (&acc)[TMT][TNB][4], bool full_x) {
+    constexpr int TBK_ = 32, TKT_ = 2, ST_ = 4, TW = tile_words<5>(), XR = 2 * TPM, TXS_ = 32;
+    constexpr int SH = XR * TXS_ + 2 * 16 * TKT_ * TW;
+    auto dec_tile = [&](const uint32_t* tile, uint32_t (&ai)[4]) {
+        const uint32_t a0 = tile[lword], a1 = tile[w1_idx];
+        const uint32_t hi = __funnelshift_l(a1, a0, loff);
+        const uint32_t mid = a1 << loff;
+        uint32_t s[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) s[j] = window16(hi, mid, 0u, stream_end<5>(j) - stream_end<5>(0));
+        ai[0] = decode2<CB_MUL1>(s[0], s[1]);
+        ai[1] = decode2<CB_MUL1>(s[4], s[5]);
+        ai[2] = decode2<CB_MUL1>(s[2], s[3]);
+        ai[3] = decode2<CB_MUL1>(s[6], s[7]);
+    };
+    auto load = [&](int chunk) {
+        half* dst = stage + (size_t)(chunk & 3) * SH;
+        const int k0 = chunk * TBK_;
+        if constexpr (NB_ == 4) {
+            if (full_x) {
+                cp_async16_l2(dst + x_dst_off[0], x_src_base[0] + k0);
+                cp_async16_l2(dst + x_dst_off[1], x_src_base[1] + k0);
+            } else {
+                if (x_live[0]) {
+                    if (x_valid[0]) cp_async16_l2(dst + x_dst_off[0], x_src_base[0] + k0);
+                    else cp_async16(dst + x_dst_off[0], x_src_base[0] + k0, false);
+                }
+                if (x_live[1]) {
+                    if (x_valid[1]) cp_async16_l2(dst + x_dst_off[1], x_src_base[1] + k0);
+                    else cp_async16(dst + x_dst_off[1], x_src_base[1] + k0, false);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                if (x_live[u]) {
+                    if (x_valid[u]) cp_async16_l2(dst + x_dst_off[u], x_src_base[u] + k0);
+                    else cp_async16(dst + x_dst_off[u], x_src_base[u] + k0, false);
+                }
+            }
+        }
+        uint32_t* wdst = reinterpret_cast<uint32_t*>(dst + (size_t)XR * TXS_);
+        if (w_live) cp_async16_l2(wdst + w_dst_off, w_src_base + (size_t)chunk * w_chunk_stride);
+    };
+#pragma unroll
+    for (int c = 0; c < ST_ - 1; ++c) {
+        if (c < chunks) load(c);
+        cp_commit();
+    }
+#pragma unroll 1
+    for (int c = 0; c < chunks; ++c) {
+        cp_wait<ST_ - 2>();
+        __syncthreads();
+        if (c + ST_ - 1 < chunks) load(c + ST_ - 1);
+        cp_commit();
+        const half* base = stage + (size_t)(c & 3) * SH;
+        const half* xs = base + (size_t)mat * TPM * TXS_;
+        const uint32_t* ws = reinterpret_cast<const uint32_t*>(base + (size_t)XR * TXS_);
+        uint32_t rx[NB_][4], ai0[4], ai1[4];
+#pragma unroll
+        for (int jb = 0; jb < NB_; ++jb) ldmatrix4(rx[jb], xs + ld_off0[jb]);
+        dec_tile(ws + (size_t)(warp * 2) * TW, ai0);
+        constexpr int MID = (NB_ >= 2) ? 2 : 1;
+#pragma unroll
+        for (int jb = 0; jb < MID; ++jb) {
+            qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
+            qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
+        }
+        dec_tile(ws + (size_t)(warp * 2 + 1) * TW, ai1);
+#pragma unroll
+        for (int jb = MID; jb < NB_; ++jb) {
+            qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
+            qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
+        }
+#pragma unroll
+        for (int jb = 0; jb < MID; ++jb) {
+            qmm_frag::mma_f16(acc[1][2 * jb], ai1, rx[jb][0], rx[jb][1]);
+            qmm_frag::mma_f16(acc[1][2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
+        }
+        dec_tile(ws + (size_t)(16 + warp * 2) * TW, ai0);
+#pragma unroll
+        for (int jb = MID; jb < NB_; ++jb) {
+            qmm_frag::mma_f16(acc[1][2 * jb], ai1, rx[jb][0], rx[jb][1]);
+            qmm_frag::mma_f16(acc[1][2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
+        }
+#pragma unroll
+        for (int jb = 0; jb < NB_; ++jb) ldmatrix4(rx[jb], xs + ld_off1[jb]);
+#pragma unroll
+        for (int jb = 0; jb < MID; ++jb) {
+            qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
+            qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
+        }
+        dec_tile(ws + (size_t)(16 + warp * 2 + 1) * TW, ai1);
+#pragma unroll
+        for (int jb = MID; jb < NB_; ++jb) {
+            qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
+            qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
+        }
+#pragma unroll
+        for (int jb = 0; jb < NB_; ++jb) {
+            qmm_frag::mma_f16(acc[1][2 * jb], ai1, rx[jb][0], rx[jb][1]);
+            qmm_frag::mma_f16(acc[1][2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
+        }
+    }
+}
+
 // Specialized single-instantiation 2.5-bit mul1 non-shared-X gate/up:
 // TBK=32, ST=4, OCC=2 (43,008 B SMEM, 0 spills), XOR-swizzled TXS=32, L2::256B on interleaved Xgu & weights,
-// double-buffered dec_tile overlapped across kk=0..1, optional contiguous Xd[first + i].
+// 4-way compile-time nblocks (1..4) tail specialization, optional contiguous Xd[first + i].
 extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k5_mul1_nsx(
         const half* __restrict__ Xgu,
         const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu,
@@ -1171,18 +1286,6 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k5_mul1_n
     int lword, loff;
     lane_start<5>(lane, lword, loff);
     const int w1_idx = (lword + 1 >= TW) ? 0 : (lword + 1);
-    auto dec_tile = [&](const uint32_t* tile, uint32_t (&ai)[4]) {
-        const uint32_t a0 = tile[lword], a1 = tile[w1_idx];
-        const uint32_t hi = __funnelshift_l(a1, a0, loff);
-        const uint32_t mid = a1 << loff;
-        uint32_t s[8];
-#pragma unroll
-        for (int j = 0; j < 8; ++j) s[j] = window16(hi, mid, 0u, stream_end<5>(j) - stream_end<5>(0));
-        ai[0] = decode2<CB_MUL1>(s[0], s[1]);
-        ai[1] = decode2<CB_MUL1>(s[4], s[5]);
-        ai[2] = decode2<CB_MUL1>(s[2], s[3]);
-        ai[3] = decode2<CB_MUL1>(s[6], s[7]);
-    };
     uint32_t ld_off0[4], ld_off1[4];
 #pragma unroll
     for (int jb = 0; jb < 4; ++jb) {
@@ -1193,146 +1296,20 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k5_mul1_n
         ld_off1[jb] = (uint32_t)((size_t)row * TXS_ + (ch1 ^ ((row >> 1) & 3)) * 8);
     }
     if (full) {
-        auto load_full = [&](int chunk) {
-            half* dst = stage + (size_t)(chunk & 3) * SH;
-            const int k0 = chunk * TBK_;
-            cp_async16_l2(dst + x_dst_off[0], x_src_base[0] + k0);
-            cp_async16_l2(dst + x_dst_off[1], x_src_base[1] + k0);
-            uint32_t* wdst = reinterpret_cast<uint32_t*>(dst + (size_t)XR * TXS_);
-            if (w_live) cp_async16_l2(wdst + w_dst_off, w_src_base + (size_t)chunk * w_chunk_stride);
-        };
-#pragma unroll
-        for (int c = 0; c < ST_ - 1; ++c) {
-            if (c < chunks) load_full(c);
-            cp_commit();
-        }
-#pragma unroll 1
-        for (int c = 0; c < chunks; ++c) {
-            cp_wait<ST_ - 2>();
-            __syncthreads();
-            if (c + ST_ - 1 < chunks) load_full(c + ST_ - 1);
-            cp_commit();
-            const half* base = stage + (size_t)(c & 3) * SH;
-            const half* xs = base + (size_t)mat * TPM * TXS_;
-            const uint32_t* ws = reinterpret_cast<const uint32_t*>(base + (size_t)XR * TXS_);
-            uint32_t rx[4][4], ai0[4], ai1[4];
-#pragma unroll
-            for (int jb = 0; jb < 4; ++jb) ldmatrix4(rx[jb], xs + ld_off0[jb]);
-            dec_tile(ws + (size_t)(warp * 2) * TW, ai0);
-#pragma unroll
-            for (int jb = 0; jb < 2; ++jb) {
-                qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
-                qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
-            }
-            dec_tile(ws + (size_t)(warp * 2 + 1) * TW, ai1);
-#pragma unroll
-            for (int jb = 2; jb < 4; ++jb) {
-                qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
-                qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
-            }
-#pragma unroll
-            for (int jb = 0; jb < 2; ++jb) {
-                qmm_frag::mma_f16(acc[1][2 * jb], ai1, rx[jb][0], rx[jb][1]);
-                qmm_frag::mma_f16(acc[1][2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
-            }
-            dec_tile(ws + (size_t)(16 + warp * 2) * TW, ai0);
-#pragma unroll
-            for (int jb = 2; jb < 4; ++jb) {
-                qmm_frag::mma_f16(acc[1][2 * jb], ai1, rx[jb][0], rx[jb][1]);
-                qmm_frag::mma_f16(acc[1][2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
-            }
-#pragma unroll
-            for (int jb = 0; jb < 4; ++jb) ldmatrix4(rx[jb], xs + ld_off1[jb]);
-#pragma unroll
-            for (int jb = 0; jb < 2; ++jb) {
-                qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
-                qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
-            }
-            dec_tile(ws + (size_t)(16 + warp * 2 + 1) * TW, ai1);
-#pragma unroll
-            for (int jb = 2; jb < 4; ++jb) {
-                qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
-                qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
-            }
-#pragma unroll
-            for (int jb = 0; jb < 4; ++jb) {
-                qmm_frag::mma_f16(acc[1][2 * jb], ai1, rx[jb][0], rx[jb][1]);
-                qmm_frag::mma_f16(acc[1][2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
-            }
-        }
+        gu_k5_mul1_nsx_loop<4>(stage, x_src_base, x_dst_off, x_valid, x_live, w_src_base, w_dst_off, w_live,
+            w_chunk_stride, chunks, warp, mat, lword, w1_idx, loff, ld_off0, ld_off1, acc, true);
+    } else if (nblocks == 1) {
+        gu_k5_mul1_nsx_loop<1>(stage, x_src_base, x_dst_off, x_valid, x_live, w_src_base, w_dst_off, w_live,
+            w_chunk_stride, chunks, warp, mat, lword, w1_idx, loff, ld_off0, ld_off1, acc, false);
+    } else if (nblocks == 2) {
+        gu_k5_mul1_nsx_loop<2>(stage, x_src_base, x_dst_off, x_valid, x_live, w_src_base, w_dst_off, w_live,
+            w_chunk_stride, chunks, warp, mat, lword, w1_idx, loff, ld_off0, ld_off1, acc, false);
+    } else if (nblocks == 3) {
+        gu_k5_mul1_nsx_loop<3>(stage, x_src_base, x_dst_off, x_valid, x_live, w_src_base, w_dst_off, w_live,
+            w_chunk_stride, chunks, warp, mat, lword, w1_idx, loff, ld_off0, ld_off1, acc, false);
     } else {
-        auto load_tail = [&](int chunk) {
-            half* dst = stage + (size_t)(chunk & 3) * SH;
-            const int k0 = chunk * TBK_;
-#pragma unroll
-            for (int u = 0; u < X_ITERS; ++u) {
-                if (x_live[u]) {
-                    if (x_valid[u]) cp_async16_l2(dst + x_dst_off[u], x_src_base[u] + k0);
-                    else cp_async16(dst + x_dst_off[u], x_src_base[u] + k0, false);
-                }
-            }
-            uint32_t* wdst = reinterpret_cast<uint32_t*>(dst + (size_t)XR * TXS_);
-            if (w_live) cp_async16_l2(wdst + w_dst_off, w_src_base + (size_t)chunk * w_chunk_stride);
-        };
-#pragma unroll
-        for (int c = 0; c < ST_ - 1; ++c) {
-            if (c < chunks) load_tail(c);
-            cp_commit();
-        }
-#pragma unroll 1
-        for (int c = 0; c < chunks; ++c) {
-            cp_wait<ST_ - 2>();
-            __syncthreads();
-            if (c + ST_ - 1 < chunks) load_tail(c + ST_ - 1);
-            cp_commit();
-            const half* base = stage + (size_t)(c & 3) * SH;
-            const half* xs = base + (size_t)mat * TPM * TXS_;
-            const uint32_t* ws = reinterpret_cast<const uint32_t*>(base + (size_t)XR * TXS_);
-            uint32_t rx[4][4], ai0[4], ai1[4];
-#pragma unroll
-            for (int jb = 0; jb < 4; ++jb) if (jb < nblocks) ldmatrix4(rx[jb], xs + ld_off0[jb]);
-            dec_tile(ws + (size_t)(warp * 2) * TW, ai0);
-#pragma unroll
-            for (int jb = 0; jb < 2; ++jb) if (jb < nblocks) {
-                qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
-                qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
-            }
-            dec_tile(ws + (size_t)(warp * 2 + 1) * TW, ai1);
-#pragma unroll
-            for (int jb = 2; jb < 4; ++jb) if (jb < nblocks) {
-                qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
-                qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
-            }
-#pragma unroll
-            for (int jb = 0; jb < 2; ++jb) if (jb < nblocks) {
-                qmm_frag::mma_f16(acc[1][2 * jb], ai1, rx[jb][0], rx[jb][1]);
-                qmm_frag::mma_f16(acc[1][2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
-            }
-            dec_tile(ws + (size_t)(16 + warp * 2) * TW, ai0);
-#pragma unroll
-            for (int jb = 2; jb < 4; ++jb) if (jb < nblocks) {
-                qmm_frag::mma_f16(acc[1][2 * jb], ai1, rx[jb][0], rx[jb][1]);
-                qmm_frag::mma_f16(acc[1][2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
-            }
-#pragma unroll
-            for (int jb = 0; jb < 4; ++jb) if (jb < nblocks) ldmatrix4(rx[jb], xs + ld_off1[jb]);
-#pragma unroll
-            for (int jb = 0; jb < 2; ++jb) if (jb < nblocks) {
-                qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
-                qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
-            }
-            dec_tile(ws + (size_t)(16 + warp * 2 + 1) * TW, ai1);
-#pragma unroll
-            for (int jb = 2; jb < 4; ++jb) if (jb < nblocks) {
-                qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
-                qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
-            }
-#pragma unroll
-            for (int jb = 0; jb < 4; ++jb) if (jb < nblocks) {
-                qmm_frag::mma_f16(acc[1][2 * jb], ai1, rx[jb][0], rx[jb][1]);
-                qmm_frag::mma_f16(acc[1][2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
-            }
-        }
+        gu_k5_mul1_nsx_loop<4>(stage, x_src_base, x_dst_off, x_valid, x_live, w_src_base, w_dst_off, w_live,
+            w_chunk_stride, chunks, warp, mat, lword, w1_idx, loff, ld_off0, ld_off1, acc, false);
     }
     cp_wait<0>();
     __syncthreads();
@@ -1510,8 +1487,115 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k5_m1_a
     }
 }
 
-// 256 cols/CTA (2 x 128-col Hadamard blocks per CTA), TMT=2, TBK=64, ST=3 (39,936 B SMEM, 124 regs, 0 spills, 2 CTAs/SM),
-// fused 2-block epilogue (2 barriers total) + G=8 L2-tiled sy_i32 atomics (bit-exact vs down_k5_m1_atomic_mul1).
+// Compile-time NB_ (1..4) K-loop specialization for tf_exl3_prompt_down_k5_m2_atomic_mul1:
+// removes runtime `jb < nblocks` branches on Zipf tail tiles and keeps 0 spills at 2 CTAs/SM.
+template <int NB_>
+__device__ __forceinline__ void down_k5_m2_mul1_loop(
+        half* stage, const half* const (&x_src)[2], const uint32_t (&x_dst)[2],
+        const bool (&x_valid)[2], const bool (&x_live)[2],
+        const uint32_t* const (&w_src)[2], const uint32_t (&w_dst)[2], const bool (&w_live)[2],
+        size_t w_chunk_stride, int chunks, int warp, int lane, int lword, int w1_k5, int loff,
+        float (&acc)[2][TNB][4], bool full_x) {
+    constexpr int TKT_ = 4, ST_ = 3, TW = tile_words<5>();
+    constexpr int SH_H = TPM * 64 + 2 * 16 * TKT_ * TW;
+    auto dec_w = [&](const uint32_t* tile, uint32_t (&ai)[4]) {
+        const uint32_t a0 = tile[lword], a1 = tile[w1_k5];
+        const uint32_t hi = __funnelshift_l(a1, a0, loff);
+        const uint32_t mid = a1 << loff;
+        uint32_t s[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) s[j] = window16(hi, mid, 0u, stream_end<5>(j) - stream_end<5>(0));
+        ai[0] = decode2<CB_MUL1>(s[0], s[1]);
+        ai[1] = decode2<CB_MUL1>(s[4], s[5]);
+        ai[2] = decode2<CB_MUL1>(s[2], s[3]);
+        ai[3] = decode2<CB_MUL1>(s[6], s[7]);
+    };
+    auto load = [&](int chunk, int st) {
+        half* dst = stage + (size_t)st * SH_H;
+        const int k0 = chunk * 64;
+        if constexpr (NB_ == 4) {
+            if (full_x) {
+                cp_async16_l2(dst + x_dst[0], x_src[0] + k0);
+                cp_async16_l2(dst + x_dst[1], x_src[1] + k0);
+            } else {
+                if (x_live[0]) {
+                    if (x_valid[0]) cp_async16_l2(dst + x_dst[0], x_src[0] + k0);
+                    else cp_async16(dst + x_dst[0], x_src[0] + k0, false);
+                }
+                if (x_live[1]) {
+                    if (x_valid[1]) cp_async16_l2(dst + x_dst[1], x_src[1] + k0);
+                    else cp_async16(dst + x_dst[1], x_src[1] + k0, false);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                if (x_live[u]) {
+                    if (x_valid[u]) cp_async16_l2(dst + x_dst[u], x_src[u] + k0);
+                    else cp_async16(dst + x_dst[u], x_src[u] + k0, false);
+                }
+            }
+        }
+        uint32_t* wdst = reinterpret_cast<uint32_t*>(dst + TPM * 64);
+        const size_t w_off = (size_t)chunk * w_chunk_stride;
+        cp_async16_l2(wdst + w_dst[0], w_src[0] + w_off);
+        if (w_live[1]) cp_async16_l2(wdst + w_dst[1], w_src[1] + w_off);
+    };
+#pragma unroll
+    for (int c = 0; c < ST_ - 1; ++c) {
+        if (c < chunks) load(c, c);
+        cp_commit();
+    }
+    int st = 0, st_n = ST_ - 1;
+#pragma unroll 1
+    for (int c = 0; c < chunks; ++c) {
+        cp_wait<ST_ - 2>();
+        __syncthreads();
+        if (c + ST_ - 1 < chunks) load(c + ST_ - 1, st_n);
+        cp_commit();
+        const half* base = stage + (size_t)st * SH_H;
+        const uint32_t* ws = reinterpret_cast<const uint32_t*>(base + TPM * 64);
+        uint32_t ai0[4], ai1[4], rx[NB_][4];
+        dec_w(ws + (size_t)warp * TW, ai0);
+#pragma unroll
+        for (int kk = 0; kk < TKT_; ++kk) {
+#pragma unroll
+            for (int jb = 0; jb < NB_; ++jb) {
+                const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
+                const int ch = kk * 2 + ((lane >> 3) & 1);
+                ldmatrix4(rx[jb], base + (size_t)row * 64 + (ch ^ (row & 7)) * 8);
+            }
+            constexpr int MID = (NB_ >= 2) ? 2 : 1;
+#pragma unroll
+            for (int jb = 0; jb < MID; ++jb) {
+                qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
+                qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
+            }
+            dec_w(ws + ((size_t)kk * 16 + 8 + warp) * TW, ai1);
+#pragma unroll
+            for (int jb = MID; jb < NB_; ++jb) {
+                qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
+                qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
+            }
+#pragma unroll
+            for (int jb = 0; jb < MID; ++jb) {
+                qmm_frag::mma_f16(acc[1][2 * jb], ai1, rx[jb][0], rx[jb][1]);
+                qmm_frag::mma_f16(acc[1][2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
+            }
+            if (kk + 1 < TKT_) dec_w(ws + ((size_t)(kk + 1) * 16 + warp) * TW, ai0);
+#pragma unroll
+            for (int jb = MID; jb < NB_; ++jb) {
+                qmm_frag::mma_f16(acc[1][2 * jb], ai1, rx[jb][0], rx[jb][1]);
+                qmm_frag::mma_f16(acc[1][2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
+            }
+        }
+        if (++st == ST_) st = 0;
+        if (++st_n == ST_) st_n = 0;
+    }
+}
+
+// 256 cols/CTA (2 x 128-col Hadamard blocks per CTA), TMT=2, TBK=64, ST=3 (39,936 B SMEM, 0 spills, 2 CTAs/SM),
+// 4-way compile-time nblocks (1..4) tail specialization, fused 2-block epilogue + G=1 sy_i32 atomics (bit-exact).
 extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k5_m2_atomic_mul1(
         const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
         const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
@@ -1587,143 +1671,22 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k5_m2_a
     int lword, loff;
     lane_start<5>(lane, lword, loff);
     const int w1_k5 = (lword + 1 >= TW) ? 0 : (lword + 1);
-    auto dec_w = [&](const uint32_t* tile, uint32_t (&ai)[4]) {
-        const uint32_t a0 = tile[lword], a1 = tile[w1_k5];
-        const uint32_t hi = __funnelshift_l(a1, a0, loff);
-        const uint32_t mid = a1 << loff;
-        uint32_t s[8];
-#pragma unroll
-        for (int j = 0; j < 8; ++j) s[j] = window16(hi, mid, 0u, stream_end<5>(j) - stream_end<5>(0));
-        ai[0] = decode2<CB_MUL1>(s[0], s[1]);
-        ai[1] = decode2<CB_MUL1>(s[4], s[5]);
-        ai[2] = decode2<CB_MUL1>(s[2], s[3]);
-        ai[3] = decode2<CB_MUL1>(s[6], s[7]);
-    };
 
-    const bool full = (cnt == TPM);
-    if (full) {
-        auto load_full = [&](int chunk, int st) {
-            half* dst = stage + (size_t)st * SH_H;
-            const int k0 = chunk * 64;
-            cp_async16_l2(dst + x_dst[0], x_src[0] + k0);
-            cp_async16_l2(dst + x_dst[1], x_src[1] + k0);
-            uint32_t* wdst = reinterpret_cast<uint32_t*>(dst + TPM * 64);
-            const size_t w_off = (size_t)chunk * w_chunk_stride;
-            cp_async16_l2(wdst + w_dst[0], w_src[0] + w_off);
-            if (w_live[1]) cp_async16_l2(wdst + w_dst[1], w_src[1] + w_off);
-        };
-#pragma unroll
-        for (int c = 0; c < ST_ - 1; ++c) {
-            if (c < chunks) load_full(c, c);
-            cp_commit();
-        }
-        int st = 0, st_n = ST_ - 1;
-#pragma unroll 1
-        for (int c = 0; c < chunks; ++c) {
-            cp_wait<ST_ - 2>();
-            __syncthreads();
-            if (c + ST_ - 1 < chunks) load_full(c + ST_ - 1, st_n);
-            cp_commit();
-            const half* base = stage + (size_t)st * SH_H;
-            const uint32_t* ws = reinterpret_cast<const uint32_t*>(base + TPM * 64);
-            uint32_t ai0[4], ai1[4], rx[4][4];
-            dec_w(ws + (size_t)warp * TW, ai0);
-#pragma unroll
-            for (int kk = 0; kk < TKT_; ++kk) {
-#pragma unroll
-                for (int jb = 0; jb < 4; ++jb) {
-                    const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
-                    const int ch = kk * 2 + ((lane >> 3) & 1);
-                    ldmatrix4(rx[jb], base + (size_t)row * 64 + (ch ^ (row & 7)) * 8);
-                }
-#pragma unroll
-                for (int jb = 0; jb < 2; ++jb) {
-                    qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
-                    qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
-                }
-                dec_w(ws + ((size_t)kk * 16 + 8 + warp) * TW, ai1);
-#pragma unroll
-                for (int jb = 2; jb < 4; ++jb) {
-                    qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
-                    qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
-                }
-#pragma unroll
-                for (int jb = 0; jb < 2; ++jb) {
-                    qmm_frag::mma_f16(acc[1][2 * jb], ai1, rx[jb][0], rx[jb][1]);
-                    qmm_frag::mma_f16(acc[1][2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
-                }
-                if (kk + 1 < TKT_) dec_w(ws + ((size_t)(kk + 1) * 16 + warp) * TW, ai0);
-#pragma unroll
-                for (int jb = 2; jb < 4; ++jb) {
-                    qmm_frag::mma_f16(acc[1][2 * jb], ai1, rx[jb][0], rx[jb][1]);
-                    qmm_frag::mma_f16(acc[1][2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
-                }
-            }
-            if (++st == ST_) st = 0;
-            if (++st_n == ST_) st_n = 0;
-        }
+    if (cnt == TPM) {
+        down_k5_m2_mul1_loop<4>(stage, x_src, x_dst, x_valid, x_live, w_src, w_dst, w_live,
+            w_chunk_stride, chunks, warp, lane, lword, w1_k5, loff, acc, true);
+    } else if (nblocks == 1) {
+        down_k5_m2_mul1_loop<1>(stage, x_src, x_dst, x_valid, x_live, w_src, w_dst, w_live,
+            w_chunk_stride, chunks, warp, lane, lword, w1_k5, loff, acc, false);
+    } else if (nblocks == 2) {
+        down_k5_m2_mul1_loop<2>(stage, x_src, x_dst, x_valid, x_live, w_src, w_dst, w_live,
+            w_chunk_stride, chunks, warp, lane, lword, w1_k5, loff, acc, false);
+    } else if (nblocks == 3) {
+        down_k5_m2_mul1_loop<3>(stage, x_src, x_dst, x_valid, x_live, w_src, w_dst, w_live,
+            w_chunk_stride, chunks, warp, lane, lword, w1_k5, loff, acc, false);
     } else {
-        auto load_tail = [&](int chunk, int st) {
-            half* dst = stage + (size_t)st * SH_H;
-            const int k0 = chunk * 64;
-#pragma unroll
-            for (int u = 0; u < 2; ++u)
-                if (x_live[u]) cp_async16(dst + x_dst[u], x_src[u] + k0, x_valid[u]);
-            uint32_t* wdst = reinterpret_cast<uint32_t*>(dst + TPM * 64);
-            const size_t w_off = (size_t)chunk * w_chunk_stride;
-            cp_async16_l2(wdst + w_dst[0], w_src[0] + w_off);
-            if (w_live[1]) cp_async16_l2(wdst + w_dst[1], w_src[1] + w_off);
-        };
-#pragma unroll
-        for (int c = 0; c < ST_ - 1; ++c) {
-            if (c < chunks) load_tail(c, c);
-            cp_commit();
-        }
-        int st = 0, st_n = ST_ - 1;
-#pragma unroll 1
-        for (int c = 0; c < chunks; ++c) {
-            cp_wait<ST_ - 2>();
-            __syncthreads();
-            if (c + ST_ - 1 < chunks) load_tail(c + ST_ - 1, st_n);
-            cp_commit();
-            const half* base = stage + (size_t)st * SH_H;
-            const uint32_t* ws = reinterpret_cast<const uint32_t*>(base + TPM * 64);
-            uint32_t ai0[4], ai1[4], rx[4][4];
-            dec_w(ws + (size_t)warp * TW, ai0);
-#pragma unroll
-            for (int kk = 0; kk < TKT_; ++kk) {
-#pragma unroll
-                for (int jb = 0; jb < 4; ++jb) if (jb < nblocks) {
-                    const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
-                    const int ch = kk * 2 + ((lane >> 3) & 1);
-                    ldmatrix4(rx[jb], base + (size_t)row * 64 + (ch ^ (row & 7)) * 8);
-                }
-#pragma unroll
-                for (int jb = 0; jb < 2; ++jb) if (jb < nblocks) {
-                    qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
-                    qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
-                }
-                dec_w(ws + ((size_t)kk * 16 + 8 + warp) * TW, ai1);
-#pragma unroll
-                for (int jb = 2; jb < 4; ++jb) if (jb < nblocks) {
-                    qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
-                    qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
-                }
-#pragma unroll
-                for (int jb = 0; jb < 2; ++jb) if (jb < nblocks) {
-                    qmm_frag::mma_f16(acc[1][2 * jb], ai1, rx[jb][0], rx[jb][1]);
-                    qmm_frag::mma_f16(acc[1][2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
-                }
-                if (kk + 1 < TKT_) dec_w(ws + ((size_t)(kk + 1) * 16 + warp) * TW, ai0);
-#pragma unroll
-                for (int jb = 2; jb < 4; ++jb) if (jb < nblocks) {
-                    qmm_frag::mma_f16(acc[1][2 * jb], ai1, rx[jb][0], rx[jb][1]);
-                    qmm_frag::mma_f16(acc[1][2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
-                }
-            }
-            if (++st == ST_) st = 0;
-            if (++st_n == ST_) st_n = 0;
-        }
+        down_k5_m2_mul1_loop<4>(stage, x_src, x_dst, x_valid, x_live, w_src, w_dst, w_live,
+            w_chunk_stride, chunks, warp, lane, lword, w1_k5, loff, acc, false);
     }
     cp_wait<0>();
     __syncthreads();

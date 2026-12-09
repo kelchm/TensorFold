@@ -45,6 +45,15 @@ pub fn mla64On() bool {
     return on;
 }
 
+var mla_fp8_tc_state: std.atomic.Value(u8) = .init(0); // 0 unread, 1 off, 2 on (default on)
+pub fn mlaFp8TcOn() bool {
+    const v = mla_fp8_tc_state.load(.monotonic);
+    if (v != 0) return v == 2;
+    const on = if (std.c.getenv("TF_GLM_MLA_FP8_TC")) |raw| !std.mem.eql(u8, std.mem.span(raw), "0") else true;
+    mla_fp8_tc_state.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
 /// latent.absorb_q (BF16 kv_b): out [rows][heads][lw] bf16 = q [rows][heads][d] . wk [heads][d][lw], fp32 sums.
 pub fn absorbQ(set: glue.Set, stream: cuda.Stream, q: u64, wk: u64, out: u64, rows: usize, heads: usize, d: usize, lw: usize) !void {
     if (d != 256 or lw != 512) return error.LatentShape;
@@ -178,7 +187,11 @@ fn chunksDirect64(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scale
     if (sparse and !t.logical) return error.TokenUnits;
     var a: cuda.Args = .{};
     inline for (.{ qa, cache, scales, pos, tokens, counts, out, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)), @as(i64, @intCast(w)), scale, @as(c_int, @intFromBool(sparse)), t.pt, @as(i64, @intCast(t.ps)) }) |v| a.add(v);
-    try cuda_pdl.launch(set.glue.chunks_64_fp8_paged_direct, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 512 }, .shared = glue.chunks64_fp8_smem }, stream, &a);
+    if (mlaFp8TcOn()) {
+        try cuda_pdl.launch(set.glue.chunks_64_fp8_tc_direct, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 512 }, .shared = glue.chunks64_fp8_tc_smem }, stream, &a);
+    } else {
+        try cuda_pdl.launch(set.glue.chunks_64_fp8_paged_direct, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 512 }, .shared = glue.chunks64_fp8_smem }, stream, &a);
+    }
 }
 
 pub fn attentionFormat(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, t: Table, pos: u64, p: Partials, out: u64, dummy: u64, rows: usize, heads: usize, lw: usize, nch: usize, scale: f32, hb: usize) !void {
