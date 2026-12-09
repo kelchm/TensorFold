@@ -1125,7 +1125,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k5_mul1_n
     const uint32_t* T0 = reinterpret_cast<const uint32_t*>(Tg[e]);
     const uint32_t* T1 = reinterpret_cast<const uint32_t*>(Tu[e]);
     const int nblocks = (cnt + 15) >> 4;
-    const bool full = (nblocks == TPM / 16);
+    const bool full = (cnt == TPM);
 
     float acc[TMT][TNB][4];
 #pragma unroll
@@ -1168,19 +1168,6 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k5_mul1_n
     }
     const size_t w_chunk_stride = (size_t)TKT_ * NTILES * TW;
     half* stage = reinterpret_cast<half*>(smem_raw);
-    auto load = [&](int chunk) {
-        half* dst = stage + (size_t)(chunk % ST_) * SH;
-        const int k0 = chunk * TBK_;
-#pragma unroll
-        for (int u = 0; u < X_ITERS; ++u) {
-            if (x_live[u]) {
-                if (x_valid[u]) cp_async16_l2(dst + x_dst_off[u], x_src_base[u] + k0);
-                else cp_async16(dst + x_dst_off[u], x_src_base[u] + k0, false);
-            }
-        }
-        uint32_t* wdst = reinterpret_cast<uint32_t*>(dst + (size_t)XR * TXS_);
-        if (w_live) cp_async16_l2(wdst + w_dst_off, w_src_base + (size_t)chunk * w_chunk_stride);
-    };
     int lword, loff;
     lane_start<5>(lane, lword, loff);
     const int w1_idx = (lword + 1 >= TW) ? 0 : (lword + 1);
@@ -1196,27 +1183,41 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k5_mul1_n
         ai[2] = decode2<CB_MUL1>(s[2], s[3]);
         ai[3] = decode2<CB_MUL1>(s[6], s[7]);
     };
+    uint32_t ld_off0[4], ld_off1[4];
 #pragma unroll
-    for (int c = 0; c < ST_ - 1; ++c) {
-        if (c < chunks) load(c);
-        cp_commit();
+    for (int jb = 0; jb < 4; ++jb) {
+        const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
+        const int ch0 = (lane >> 3) & 1;
+        const int ch1 = 2 + ch0;
+        ld_off0[jb] = (uint32_t)((size_t)row * TXS_ + (ch0 ^ ((row >> 1) & 3)) * 8);
+        ld_off1[jb] = (uint32_t)((size_t)row * TXS_ + (ch1 ^ ((row >> 1) & 3)) * 8);
     }
-    for (int c = 0; c < chunks; ++c) {
-        cp_wait<ST_ - 2>();
-        __syncthreads();
-        if (c + ST_ - 1 < chunks) load(c + ST_ - 1);
-        cp_commit();
-        const half* base = stage + (size_t)(c % ST_) * SH;
-        const half* xs = base + (size_t)mat * TPM * TXS_;
-        const uint32_t* ws = reinterpret_cast<const uint32_t*>(base + (size_t)XR * TXS_);
-        if (full) {
+    if (full) {
+        auto load_full = [&](int chunk) {
+            half* dst = stage + (size_t)(chunk & 3) * SH;
+            const int k0 = chunk * TBK_;
+            cp_async16_l2(dst + x_dst_off[0], x_src_base[0] + k0);
+            cp_async16_l2(dst + x_dst_off[1], x_src_base[1] + k0);
+            uint32_t* wdst = reinterpret_cast<uint32_t*>(dst + (size_t)XR * TXS_);
+            if (w_live) cp_async16_l2(wdst + w_dst_off, w_src_base + (size_t)chunk * w_chunk_stride);
+        };
+#pragma unroll
+        for (int c = 0; c < ST_ - 1; ++c) {
+            if (c < chunks) load_full(c);
+            cp_commit();
+        }
+#pragma unroll 1
+        for (int c = 0; c < chunks; ++c) {
+            cp_wait<ST_ - 2>();
+            __syncthreads();
+            if (c + ST_ - 1 < chunks) load_full(c + ST_ - 1);
+            cp_commit();
+            const half* base = stage + (size_t)(c & 3) * SH;
+            const half* xs = base + (size_t)mat * TPM * TXS_;
+            const uint32_t* ws = reinterpret_cast<const uint32_t*>(base + (size_t)XR * TXS_);
             uint32_t rx[4][4], ai0[4], ai1[4];
 #pragma unroll
-            for (int jb = 0; jb < 4; ++jb) {
-                const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
-                const int ch = ((lane >> 3) & 1);
-                ldmatrix4(rx[jb], xs + (size_t)row * TXS_ + (ch ^ ((row >> 1) & 3)) * 8);
-            }
+            for (int jb = 0; jb < 4; ++jb) ldmatrix4(rx[jb], xs + ld_off0[jb]);
             dec_tile(ws + (size_t)(warp * 2) * TW, ai0);
 #pragma unroll
             for (int jb = 0; jb < 2; ++jb) {
@@ -1241,11 +1242,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k5_mul1_n
                 qmm_frag::mma_f16(acc[1][2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
             }
 #pragma unroll
-            for (int jb = 0; jb < 4; ++jb) {
-                const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
-                const int ch = 2 + ((lane >> 3) & 1);
-                ldmatrix4(rx[jb], xs + (size_t)row * TXS_ + (ch ^ ((row >> 1) & 3)) * 8);
-            }
+            for (int jb = 0; jb < 4; ++jb) ldmatrix4(rx[jb], xs + ld_off1[jb]);
 #pragma unroll
             for (int jb = 0; jb < 2; ++jb) {
                 qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
@@ -1262,16 +1259,38 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k5_mul1_n
                 qmm_frag::mma_f16(acc[1][2 * jb], ai1, rx[jb][0], rx[jb][1]);
                 qmm_frag::mma_f16(acc[1][2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
             }
-        } else {
-            uint32_t rx[4][4], ai0[4], ai1[4];
+        }
+    } else {
+        auto load_tail = [&](int chunk) {
+            half* dst = stage + (size_t)(chunk & 3) * SH;
+            const int k0 = chunk * TBK_;
 #pragma unroll
-            for (int jb = 0; jb < 4; ++jb) {
-                if (jb < nblocks) {
-                    const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
-                    const int ch = ((lane >> 3) & 1);
-                    ldmatrix4(rx[jb], xs + (size_t)row * TXS_ + (ch ^ ((row >> 1) & 3)) * 8);
+            for (int u = 0; u < X_ITERS; ++u) {
+                if (x_live[u]) {
+                    if (x_valid[u]) cp_async16_l2(dst + x_dst_off[u], x_src_base[u] + k0);
+                    else cp_async16(dst + x_dst_off[u], x_src_base[u] + k0, false);
                 }
             }
+            uint32_t* wdst = reinterpret_cast<uint32_t*>(dst + (size_t)XR * TXS_);
+            if (w_live) cp_async16_l2(wdst + w_dst_off, w_src_base + (size_t)chunk * w_chunk_stride);
+        };
+#pragma unroll
+        for (int c = 0; c < ST_ - 1; ++c) {
+            if (c < chunks) load_tail(c);
+            cp_commit();
+        }
+#pragma unroll 1
+        for (int c = 0; c < chunks; ++c) {
+            cp_wait<ST_ - 2>();
+            __syncthreads();
+            if (c + ST_ - 1 < chunks) load_tail(c + ST_ - 1);
+            cp_commit();
+            const half* base = stage + (size_t)(c & 3) * SH;
+            const half* xs = base + (size_t)mat * TPM * TXS_;
+            const uint32_t* ws = reinterpret_cast<const uint32_t*>(base + (size_t)XR * TXS_);
+            uint32_t rx[4][4], ai0[4], ai1[4];
+#pragma unroll
+            for (int jb = 0; jb < 4; ++jb) if (jb < nblocks) ldmatrix4(rx[jb], xs + ld_off0[jb]);
             dec_tile(ws + (size_t)(warp * 2) * TW, ai0);
 #pragma unroll
             for (int jb = 0; jb < 2; ++jb) if (jb < nblocks) {
@@ -1296,11 +1315,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k5_mul1_n
                 qmm_frag::mma_f16(acc[1][2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
             }
 #pragma unroll
-            for (int jb = 0; jb < 4; ++jb) if (jb < nblocks) {
-                const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
-                const int ch = 2 + ((lane >> 3) & 1);
-                ldmatrix4(rx[jb], xs + (size_t)row * TXS_ + (ch ^ ((row >> 1) & 3)) * 8);
-            }
+            for (int jb = 0; jb < 4; ++jb) if (jb < nblocks) ldmatrix4(rx[jb], xs + ld_off1[jb]);
 #pragma unroll
             for (int jb = 0; jb < 2; ++jb) if (jb < nblocks) {
                 qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
@@ -1333,8 +1348,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k5_mul1_n
     float fsg[4], fsu[4], fsd[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        fsg[j] = __half2float(hsg[j]);
-        fsu[j] = __half2float(hsu[j]);
+        fsg[j] = __half2float(hsg[j]) * HAD_SCALE;
+        fsu[j] = __half2float(hsu[j]) * HAD_SCALE;
         fsd[j] = __half2float(hsd[j]);
     }
     for (int hf = 0; hf < 2 && hf * TPH < cnt; ++hf) {
@@ -1352,8 +1367,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k5_mul1_n
             float v[4];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                float gg = bf16r(gv[j] * HAD_SCALE * fsg[j]);
-                float uu = bf16r(uv[j] * HAD_SCALE * fsu[j]);
+                float gg = bf16r(gv[j] * fsg[j]);
+                float uu = bf16r(uv[j] * fsu[j]);
                 if (limit > 0) { gg = upTo(gg, limit); uu = within(uu, limit); }
                 float act = bf16r(gg / (1.f + expf(-gg)));
                 act = bf16r(act * uu);

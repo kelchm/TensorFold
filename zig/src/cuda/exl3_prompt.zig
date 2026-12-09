@@ -226,7 +226,7 @@ pub const Kernels = struct {
             const gu_fn = if (l.codebook == .mul1) (if (w.gu == 5) k.gateup_k5_mul1 else k.gateup_k4_mul1) else if (w.gu == 4) k.gateup_k4 else if (w.gu == 6) k.gateup_k6 else k.gateup;
             try goSmem(gu_fn, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id });
         }
-        const groups: usize = if (l.codebook == .mul1) (if (rows > 1024) 2 else 1) else if (rows > 2048) 4 else if (rows > 1024) 2 else 1;
+        const groups: usize = if (l.codebook == .mul1) 1 else if (rows > 2048) 4 else if (rows > 1024) 2 else 1;
         const cb_per_g: usize = (l.dims / 128) / groups;
         if (zero_sy) try s.d.check(s.d.api.cuMemsetD32Async(sy, 0, rows * l.dims, s.handle), "cuMemsetD32Async");
         const dn_atomic_fn = if (l.codebook == .mul1) (if (w.d == 5) k.down_k5_m1_atomic_mul1 else k.down_k4_m1_atomic_mul1) else k.down_k6_m1_atomic;

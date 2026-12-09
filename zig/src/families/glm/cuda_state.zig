@@ -541,6 +541,7 @@ pub const Buffers = struct {
         out.exl3_buf = buf;
         out.exl3 = .{
             .xh = base,
+            .xh_elems = xh_b / 2,
             .z = base + xh_b,
             .counters = base + xh_b + z_b,
             .x_tmp = base + xh_b + z_b + c_b,

@@ -356,6 +356,21 @@ pub const Linear = struct {
         };
         try launch_.launch(l.group[hidx + @as(usize, if (wk == 4) 0 else 1)], .{ .grid = .{ .x = @intCast(end), .y = 1, .z = 1 }, .block = .{ .x = wk * 32, .y = 1, .z = 1 }, .shared = sharedBytes(ws[0], m), .pdl = l.pdl }, s, &ga);
     }
+
+    /// Single-pass rotation of `x` [m, k] for 2 or 3 weights sharing `x` into contiguous `xh` slots (`m * k` fp16 each).
+    pub fn rotGroup(l: *const Linear, s: Stream, ws: []const Weight, x: u64, x_dtype: DType, m: usize, xh: u64) !void {
+        if (ws.len < 2 or ws.len > 3 or m == 0 or xh == 0) return error.Exl3Shape;
+        const k = ws[0].k;
+        var rot: RotGroupC = .{ .x = x, .suh = @splat(0), .xh = @splat(0), .x_dtype = @backingInt(x_dtype), .m = @intCast(m), .k = @intCast(k), .count = @intCast(ws.len) };
+        for (ws, 0..) |w, i| {
+            if (w.k != k) return error.Exl3Shape;
+            rot.suh[i] = w.suh;
+            rot.xh[i] = xh + i * m * k * 2;
+        }
+        var ra: launch_.Args = .{};
+        ra.add(rot);
+        try launch_.launch(l.rot_group, .{ .grid = .{ .x = @intCast((k / 128 + 3) / 4), .y = @intCast(m), .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = l.pdl }, s, &ra);
+    }
 };
 
 /// Prefill dense EXL3 GEMM (pfdense cfg=5: BM=128, WM=2, WN=4, KS=2, NST=2) for 5-bit (k2=10) and 6-bit (k2=12) mul1.
@@ -409,6 +424,10 @@ pub const Pfdense = struct {
         return p.matmulRaw(lin, s, w, x, x_dtype, m, y, 3, o_stride, xh); // OUT_Q16_I32
     }
 
+    pub fn matmulPreRot(p: *const Pfdense, s: Stream, w: Weight, m: usize, y: u64, y_dtype: DType, o_stride: usize, xh: u64, pdl: bool) !void {
+        return p.launchPreRot(s, w, m, y, @backingInt(y_dtype), o_stride, xh, pdl);
+    }
+
     fn matmulRaw(p: *const Pfdense, lin: *const Linear, s: Stream, w: Weight, x: u64, x_dtype: DType, m: usize, y: u64, out_type: c_int, o_stride: usize, xh: u64) !void {
         if (!supports(w) or m == 0 or xh == 0) return error.Exl3Shape;
         var r: launch_.Args = .{};
@@ -424,9 +443,13 @@ pub const Pfdense = struct {
             .shared = 0,
             .pdl = lin.pdl,
         }, s, &r);
+        return p.launchPreRot(s, w, m, y, out_type, o_stride, xh, lin.pdl);
+    }
 
+    fn launchPreRot(p: *const Pfdense, s: Stream, w: Weight, m: usize, y: u64, out_type: c_int, o_stride: usize, xh: u64, pdl: bool) !void {
+        if (!supports(w) or m == 0 or xh == 0) return error.Exl3Shape;
         const fn_k = if (w.halves == 10) p.fn_k10 else p.fn_k12;
-        const smem: u32 = if (w.halves == 10) 37888 else 38912; // Lay<K2, false, Cfg<128,2,4,2,2>>::SMEM
+        const smem: u32 = if (w.halves == 10) 37888 else 38912; // Lay<K2, false, Cfg<128,4,2,2,2>>::SMEM
         const group: c_int = if (w.n >= 16384) 8 else if (w.n >= 4096) 4 else 1;
         var args: launch_.Args = .{};
         args.add(ArgsC{
@@ -448,7 +471,7 @@ pub const Pfdense = struct {
             .grid = .{ .x = @intCast(((m + 127) / 128) * (w.n >> 7)), .y = 1, .z = 1 },
             .block = .{ .x = 256, .y = 1, .z = 1 },
             .shared = smem,
-            .pdl = lin.pdl,
+            .pdl = pdl,
         }, s, &args);
     }
 };

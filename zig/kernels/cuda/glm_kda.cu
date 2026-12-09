@@ -233,3 +233,17 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_glm_kda_step_wy16_out(
     glm_pdl::enter();
     step_wy16_out_kernel_body(H, state_in, q_in, k_in, v_in, log_g_in, b_in, G, g_stride, norm_w, eps, rows, out, state_out);
 }
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_glm_kda_prep_wy16_out(
+        int H, const __nv_bfloat16* __restrict__ P, int p_stride, int b_off,
+        const __nv_bfloat16* __restrict__ A, int a_stride, const __nv_bfloat16* __restrict__ cs,
+        const float* __restrict__ cw, const float* __restrict__ state_in,
+        const float* __restrict__ a_log, const float* __restrict__ dt_bias,
+        const __nv_bfloat16* __restrict__ G, int g_stride, const __nv_bfloat16* __restrict__ norm_w,
+        float eps, float lower, int rows,
+        __nv_bfloat16* __restrict__ out, float* __restrict__ state_out) {
+    glm_pdl::enter();
+    prep_wy16_out_kernel_body(
+        H, P, p_stride, b_off, A, a_stride, cs, cw, state_in, a_log, dt_bias,
+        G, g_stride, norm_w, eps, lower, rows, out, state_out);
+}

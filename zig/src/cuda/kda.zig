@@ -27,6 +27,7 @@ pub const Kernels = struct {
     step: cuda.Function,
     step_wide: ?cuda.Function = null,
     step_wy16_out: ?cuda.Function = null,
+    prep_wy16_out: ?cuda.Function = null,
     step_lazy: ?cuda.Function = null,
     step_lazy_batched: ?cuda.Function = null,
     prep_batched: ?cuda.Function = null,
@@ -42,6 +43,7 @@ pub const Kernels = struct {
         k.prep_tile = loadOptional(m, "tf_glm_kda_prep_tile");
         k.prep_tile_wy = loadOptional(m, "tf_glm_kda_prep_tile_wy");
         k.step_wy16_out = loadOptional(m, "tf_glm_kda_step_wy16_out");
+        k.prep_wy16_out = loadOptional(m, "tf_glm_kda_prep_wy16_out");
         k.step_lazy = loadOptional(m, "tf_glm_kda_step_lazy");
         k.step_lazy_batched = loadOptional(m, "tf_glm_kda_step_lazy_batched");
         k.prep_batched = loadOptional(m, "tf_glm_kda_prep_batched");
@@ -321,6 +323,24 @@ pub fn chain(ks: *const Kernels, stream: cuda.Stream, c: Chain, rows: usize, s: 
     const h: c_int = @intCast(c.heads);
     if (wide) |w| {
         const pdl = ks.pdl and rows < wide_rows; // a prompt chunk's chain launches plain: dependent, its first token comes later
+        if (rows >= wide_rows and ks.prep_wy16_out != null and kdaWyOn()) {
+            var f: cuda.Args = .{};
+            f.add(h);
+            f.add(c.p);
+            f.add(@as(c_int, @intCast(c.p_stride)));
+            f.add(@as(c_int, @intCast(c.b_off)));
+            f.add(c.a);
+            f.add(@as(c_int, @intCast(c.a_stride)));
+            for ([_]u64{ c.conv_state, c.conv_w, c.state_in, c.a_log, c.dt_bias, c.g }) |v| f.add(v);
+            f.add(@as(c_int, @intCast(c.g_stride)));
+            f.add(c.norm_w);
+            f.add(c.eps);
+            f.add(c.lower);
+            f.add(@as(c_int, @intCast(rows)));
+            f.add(s.out);
+            f.add(s.state_out);
+            return cuda.launch.launch(ks.prep_wy16_out.?, .{ .grid = .{ .x = @intCast(c.heads) }, .block = .{ .x = 256 }, .pdl = pdl }, stream, &f);
+        }
         if (rows >= wide_rows and ks.wyReady()) {
             var a: cuda.Args = .{};
             a.add(h);

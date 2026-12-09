@@ -71,6 +71,24 @@ pub fn matmulStrided(set: glue.Set, stream: cuda.Stream, w: Proj, x: u64, x_stri
                 try lin.matmulGroupStrided(stream, parts, x_in, .bf16, m, ys[0..ex.len], y_dtype, o_stride, sc.xh, sc.z, sc.counters);
                 return;
             }
+            if (m > 128 and ex.len > 1 and ex.len <= 3 and ex.len * m * k <= sc.xh_elems) {
+                if (set.exl3_pfd) |pfd| {
+                    var all_pfd = true;
+                    for (parts) |pw| {
+                        if (!cuda.exl3.Pfdense.supports(pw)) all_pfd = false;
+                    }
+                    if (all_pfd) {
+                        try lin.rotGroup(stream, parts, x_in, .bf16, m, sc.xh);
+                        var n_off: usize = 0;
+                        for (parts, 0..) |pw, j| {
+                            const out_p = out + n_off * elem_bytes;
+                            try pfd.matmulPreRot(stream, pw, m, out_p, y_dtype, o_stride, sc.xh + j * m * k * 2, j == 0 and lin.pdl);
+                            n_off += pw.n;
+                        }
+                        return;
+                    }
+                }
+            }
             var n_off: usize = 0;
             for (parts) |pw| {
                 const out_p = out + n_off * elem_bytes;

@@ -161,13 +161,13 @@ extern "C" __global__ void __launch_bounds__(128)
 }
 
 // Tensor Core MMA prefill absorb_q: qa[rows, heads, 512] = q[rows, heads, 256] @ wk[heads, 256, 512].
-// Grid (cdiv(rows, 128), 8 [BN=64], heads): row blocks fastest so all row blocks share wk[h, :, n0:n0+64] in L2.
+// Grid (cdiv(rows, 128), 4 [BN=128], heads): BM=128, BN=128, KS=32, WM=4, WN=2 (32 KiB SMEM, 2 CTAs/SM, halves q DRAM reads).
 extern "C" __global__ void __launch_bounds__(256, 2)
     tf_glm_absorb_q_mma(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ wk,
                         __nv_bfloat16* __restrict__ qa, int64_t rows, int64_t heads) {
   glm_pdl::enter();
-  constexpr int BM = 128, BN = 64, KS = 32, D = 256, LW = 512;
-  constexpr int WM = 2, WN = 4, MT = BM / WM / 16, NT = BN / WN / 8;  // MT=4, NT=2
+  constexpr int BM = 128, BN = 128, KS = 32, D = 256, LW = 512;
+  constexpr int WM = 4, WN = 2, MT = BM / WM / 16, NT = BN / WN / 8;  // MT=2, NT=8
   __shared__ __align__(128) __nv_bfloat16 sa[2][BM * KS];
   __shared__ __align__(128) __nv_bfloat16 sb[2][KS * BN];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -176,7 +176,6 @@ extern "C" __global__ void __launch_bounds__(256, 2)
   auto swzA = [](int r, int ch) { return ch ^ ((r >> 1) & 3); };
   auto swzB = [](int k, int ch) { return ch ^ (k & 7); };
   auto load = [&](int st, int k0) {
-    // sa: 128 * 4 = 512 chunks of 8 bf16 -> 2 per thread
 #pragma unroll
     for (int u = 0; u < 2; ++u) {
       const int idx = tid + u * 256;
@@ -185,9 +184,13 @@ extern "C" __global__ void __launch_bounds__(256, 2)
       tf_common::cp16z(&sa[st][r * KS + swzA(r, ch) * 8],
                        q + ((row < rows ? row : 0) * heads + h) * D + k0 + ch * 8, row < rows);
     }
-    // sb: 32 * 8 = 256 chunks of 8 bf16 -> 1 per thread
-    const int k = tid >> 3, ch = tid & 7;
-    tf_common::cp16(&sb[st][k * BN + swzB(k, ch) * 8], wk + (h * D + k0 + k) * LW + n0 + ch * 8);
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+      const int idx = tid + u * 256;
+      const int kr = idx >> 4, nch = idx & 15;
+      tf_common::cp16(&sb[st][kr * BN + swzB(kr, nch) * 8],
+                      wk + (h * D + k0 + kr) * LW + n0 + nch * 8);
+    }
   };
   float acc[MT][NT][4] = {};
   load(0, 0);
@@ -205,10 +208,7 @@ extern "C" __global__ void __launch_bounds__(256, 2)
     const __nv_bfloat16* B = sb[step & 1];
 #pragma unroll
     for (int k16 = 0; k16 < KS; k16 += 16) {
-      uint32_t a[MT][4], b[4];
-      const int kr = k16 + (lane & 15);
-      const int nch = (wn + (lane >> 4) * 8) >> 3;
-      qmm_frag::ldmatrix4t(b, &B[kr * BN + swzB(kr, nch) * 8]);
+      uint32_t a[MT][4];
 #pragma unroll
       for (int i = 0; i < MT; ++i) {
         const int r = wm + i * 16 + (lane & 15);
@@ -216,9 +216,16 @@ extern "C" __global__ void __launch_bounds__(256, 2)
         qmm_frag::ldmatrix4(a[i], &A[r * KS + swzA(r, ch) * 8]);
       }
 #pragma unroll
-      for (int i = 0; i < MT; ++i) {
-        qmm_frag::mma(acc[i][0], a[i], b[0], b[1]);
-        qmm_frag::mma(acc[i][1], a[i], b[2], b[3]);
+      for (int jb = 0; jb < NT / 2; ++jb) {
+        uint32_t b[4];
+        const int kr = k16 + (lane & 15);
+        const int nch = (wn + jb * 16 + (lane >> 4) * 8) >> 3;
+        qmm_frag::ldmatrix4t(b, &B[kr * BN + swzB(kr, nch) * 8]);
+#pragma unroll
+        for (int i = 0; i < MT; ++i) {
+          qmm_frag::mma(acc[i][2 * jb], a[i], b[0], b[1]);
+          qmm_frag::mma(acc[i][2 * jb + 1], a[i], b[2], b[3]);
+        }
       }
     }
     __syncthreads();
@@ -241,13 +248,13 @@ extern "C" __global__ void __launch_bounds__(256, 2)
 }
 
 // Tensor Core MMA prefill expand_v: out[rows, heads, 256] = ol[rows, heads, 512] @ wv[heads, 256, 512]^T.
-// Grid (cdiv(rows, 128), 4 [BN=64], heads): row blocks fastest so all row blocks share wv[h, n0:n0+64, :] in L2.
+// Grid (cdiv(rows, 128), 2 [BN=128], heads): BM=128, BN=128, KS=32, WM=4, WN=2 (32 KiB SMEM, 2 CTAs/SM, halves ol DRAM reads).
 extern "C" __global__ void __launch_bounds__(256, 2)
     tf_glm_expand_v_mma(const __nv_bfloat16* __restrict__ ol, const __nv_bfloat16* __restrict__ wv,
                         __nv_bfloat16* __restrict__ out, int64_t rows, int64_t heads) {
   glm_pdl::enter();
-  constexpr int BM = 128, BN = 64, KS = 32, DV = 256, LW = 512;
-  constexpr int WM = 2, WN = 4, MT = BM / WM / 16, NT = BN / WN / 8;  // MT=4, NT=2
+  constexpr int BM = 128, BN = 128, KS = 32, DV = 256, LW = 512;
+  constexpr int WM = 4, WN = 2, MT = BM / WM / 16, NT = BN / WN / 8;  // MT=2, NT=8
   __shared__ __align__(128) __nv_bfloat16 sa[2][BM * KS];
   __shared__ __align__(128) __nv_bfloat16 sb[2][BN * KS];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -263,8 +270,12 @@ extern "C" __global__ void __launch_bounds__(256, 2)
       tf_common::cp16z(&sa[st][r * KS + swz4(r, ch) * 8],
                        ol + ((row < rows ? row : 0) * heads + h) * LW + k0 + ch * 8, row < rows);
     }
-    const int n = tid >> 2, ch = tid & 3;
-    tf_common::cp16(&sb[st][n * KS + swz4(n, ch) * 8], wv + (h * DV + n0 + n) * LW + k0 + ch * 8);
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+      const int idx = tid + u * 256;
+      const int n = idx >> 2, ch = idx & 3;
+      tf_common::cp16(&sb[st][n * KS + swz4(n, ch) * 8], wv + (h * DV + n0 + n) * LW + k0 + ch * 8);
+    }
   };
   float acc[MT][NT][4] = {};
   load(0, 0);
@@ -282,10 +293,7 @@ extern "C" __global__ void __launch_bounds__(256, 2)
     const __nv_bfloat16* B = sb[step & 1];
 #pragma unroll
     for (int k16 = 0; k16 < KS; k16 += 16) {
-      uint32_t a[MT][4], b[4];
-      const int nb = wn + (lane >> 4) * 8 + (lane & 7);
-      const int bch = (k16 >> 3) + ((lane >> 3) & 1);
-      qmm_frag::ldmatrix4(b, &B[nb * KS + swz4(nb, bch) * 8]);
+      uint32_t a[MT][4];
 #pragma unroll
       for (int i = 0; i < MT; ++i) {
         const int r = wm + i * 16 + (lane & 15);
@@ -293,9 +301,16 @@ extern "C" __global__ void __launch_bounds__(256, 2)
         qmm_frag::ldmatrix4(a[i], &A[r * KS + swz4(r, ch) * 8]);
       }
 #pragma unroll
-      for (int i = 0; i < MT; ++i) {
-        qmm_frag::mma(acc[i][0], a[i], b[0], b[1]);
-        qmm_frag::mma(acc[i][1], a[i], b[2], b[3]);
+      for (int jb = 0; jb < NT / 2; ++jb) {
+        uint32_t b[4];
+        const int nb = wn + jb * 16 + (lane >> 4) * 8 + (lane & 7);
+        const int bch = (k16 >> 3) + ((lane >> 3) & 1);
+        qmm_frag::ldmatrix4(b, &B[nb * KS + swz4(nb, bch) * 8]);
+#pragma unroll
+        for (int i = 0; i < MT; ++i) {
+          qmm_frag::mma(acc[i][2 * jb], a[i], b[0], b[1]);
+          qmm_frag::mma(acc[i][2 * jb + 1], a[i], b[2], b[3]);
+        }
       }
     }
     __syncthreads();
