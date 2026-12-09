@@ -424,15 +424,18 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, S: usize, q: df.Req) vo
                 };
                 out[t - 1] = c[best_m].id;
                 const u_k = mcUK();
-                const s_t: f64 = mc_post_surv * (if (mcUPostOn()) p_post else p_pre);
+                const p_step: f64 = if (mcUPostOn()) p_post else p_pre;
+                const s_t: f64 = mc_post_surv * p_step;
                 const p_base: f64 = if (mc_prev_s > 1e-12) (s_t / mc_prev_s) else 0.0;
                 if (u_k > 0.0 and p_base > 0.0) {
                     // Exact mean-preserving Layer-0 u_acc modulation: E_u[(1 - u)^((1 - p) / p)] == p identically.
-                    // 100% lossless with exact bonus-row & W=1 coupling in cuda_engine.zig + causal_stop in allocate.zig.
-                    const p_cl = std.math.clamp(p_base, 1e-4, 1.0 - 1e-4);
+                    // Keep the post-draw prefix correction (mc_post_surv / mc_prev_s) outside the u_acc power-law
+                    // so t>=2 non-argmax draws do not distort the u_acc exponent while preserving E_u[S_t] identically.
+                    const corr: f64 = if (mc_prev_s > 1e-12) (mc_post_surv / mc_prev_s) else 1.0;
+                    const p_cl = std.math.clamp(p_step, 1e-4, 1.0 - 1e-4);
                     const u_acc: f64 = @as(f64, raceUniform(rl.seed, pos32, 0xA66E9701));
                     const p_u: f64 = std.math.pow(f64, 1.0 - u_acc, (1.0 - p_cl) / p_cl);
-                    if (q.probs) |p| p[t - 1] = (1.0 - u_k) * p_base + u_k * p_u;
+                    if (q.probs) |p| p[t - 1] = corr * ((1.0 - u_k) * p_step + u_k * p_u);
                 } else {
                     if (q.probs) |p| p[t - 1] = p_base;
                 }
