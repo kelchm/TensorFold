@@ -3,6 +3,7 @@
 #include <cuda_bf16.h>
 #include <stdint.h>
 #include "glm_pdl.cuh"
+#include "common/cp_async.cuh"
 
 namespace {
 constexpr int D = 4096;
@@ -237,7 +238,7 @@ extern "C" __global__ void __launch_bounds__(256) df_attn(const __nv_bfloat16* q
 }
 
 // df_attn split over nch (1..CH) key chunks (running max, sum, fp32 output), merged by df_attn_merge.
-// SMEM-tiled K/V sharing across all BLOCK=8 warps (8x fewer global K/V loads, bit-exact for start+7 < WIN).
+// SMEM-tiled double-buffered cp.async K/V sharing across all BLOCK=8 warps (8 KiB SMEM, high occupancy, bit-exact).
 extern "C" __global__ void __launch_bounds__(256) df_attn_part(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kb,
         const __nv_bfloat16* __restrict__ vb, const uint64_t* __restrict__ rings, const long long* __restrict__ starts,
         const long long* __restrict__ froms, int layer, float scale, float* __restrict__ pm, float* __restrict__ pl,
@@ -256,9 +257,10 @@ extern "C" __global__ void __launch_bounds__(256) df_attn_part(const __nv_bfloat
     const long long n_ctx = start > lo_min ? start - lo_min : 0;
     const long long T = n_ctx + BLOCK, L = (T + nch - 1) / nch;
     const long long n0 = (long long)c * L, n1 = n0 + L < T ? n0 + L : T;
-    __shared__ __align__(16) __nv_bfloat16 ks[BLOCK][HD];
-    __shared__ __align__(16) __nv_bfloat16 vs[BLOCK][HD];
+    __shared__ __align__(16) __nv_bfloat16 ks[2][BLOCK][HD];
+    __shared__ __align__(16) __nv_bfloat16 vs[2][BLOCK][HD];
     float qv[4][4], m[4], l[4], acc[4][4];
+#pragma unroll
     for (int h = 0; h < 4; ++h) {
         const uint2 qv2 = *reinterpret_cast<const uint2*>(q + (long long)r * QH * HD + (kh * 4 + h) * HD + lane * 4);
         const __nv_bfloat16* qh = reinterpret_cast<const __nv_bfloat16*>(&qv2);
@@ -271,29 +273,42 @@ extern "C" __global__ void __launch_bounds__(256) df_attn_part(const __nv_bfloat
     }
     const __nv_bfloat16* K = ringK(rings[s], layer);
     const __nv_bfloat16* V = ringV(rings[s], layer);
-    for (long long nb = n0; nb < n1; nb += BLOCK) {
+    auto stage = [&](int buf, long long nb) {
         const int cnt = (int)((n1 - nb) < BLOCK ? (n1 - nb) : BLOCK);
         if (j < cnt) {
             const long long n = nb + j;
-            const __nv_bfloat16 *kr, *vr;
+            const bool is_v = lane >= 16;
+            const int col8 = (lane & 15) * 8;
+            const __nv_bfloat16* src;
             if (n < n_ctx) {
                 const int slot = (int)((lo_min + n) % WIN);
-                kr = K + (long long)slot * KVW + kh * HD + lane * 4;
-                vr = V + (long long)slot * KVW + kh * HD + lane * 4;
+                src = (is_v ? V : K) + (long long)slot * KVW + kh * HD + col8;
             } else {
                 const long long rb = (long long)s * BLOCK + (n - n_ctx);
-                kr = kb + rb * KVW + kh * HD + lane * 4;
-                vr = vb + rb * KVW + kh * HD + lane * 4;
+                src = (is_v ? vb : kb) + rb * KVW + kh * HD + col8;
             }
-            *reinterpret_cast<uint2*>(&ks[j][lane * 4]) = __ldg(reinterpret_cast<const uint2*>(kr));
-            *reinterpret_cast<uint2*>(&vs[j][lane * 4]) = __ldg(reinterpret_cast<const uint2*>(vr));
+            tf_common::cp16(is_v ? &vs[buf][j][col8] : &ks[buf][j][col8], src);
+        }
+        tf_common::cp_commit();
+    };
+    const long long ntiles = (n1 > n0) ? (n1 - n0 + BLOCK - 1) / BLOCK : 0;
+    if (ntiles > 0) stage(0, n0);
+    for (long long ti = 0; ti < ntiles; ++ti) {
+        const long long nb = n0 + ti * BLOCK;
+        const int cnt = (int)((n1 - nb) < BLOCK ? (n1 - nb) : BLOCK);
+        if (ti + 1 < ntiles) {
+            stage((ti + 1) & 1, nb + BLOCK);
+            tf_common::cp_wait<1>();
+        } else {
+            tf_common::cp_wait<0>();
         }
         __syncthreads();
+        const int buf = ti & 1;
         for (int t = 0; t < cnt; ++t) {
             const long long kpos = lo_min + nb + t;
             if (kpos < lo_j) continue;
-            const uint2 kv2 = *reinterpret_cast<const uint2*>(&ks[t][lane * 4]);
-            const uint2 vv2 = *reinterpret_cast<const uint2*>(&vs[t][lane * 4]);
+            const uint2 kv2 = *reinterpret_cast<const uint2*>(&ks[buf][t][lane * 4]);
+            const uint2 vv2 = *reinterpret_cast<const uint2*>(&vs[buf][t][lane * 4]);
             const __nv_bfloat16* kp = reinterpret_cast<const __nv_bfloat16*>(&kv2);
             const __nv_bfloat16* vp = reinterpret_cast<const __nv_bfloat16*>(&vv2);
             float kf[4], vf[4];

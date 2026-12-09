@@ -344,8 +344,9 @@ pub const Drafter = struct {
                 dr.h_bpos[i * BLOCK + t] = @intCast(q.pos + @as(i64, @intCast(t)));
             }
         }
-        // SM-aware chunk cap: keep S=1 at <=6 (48 CTAs = 1 wave) and S>=2 at <=96 CTAs (2 waves), cutting pacc traffic.
-        const max_ch: usize = if (S == 1) 6 else @max(@as(usize, 1), @min(CH, (96 + S * 8 - 1) / (S * 8)));
+        // SM-aware chunk cap for 8 KiB cp.async df_attn_part: preserve short-context max_ch (max_t<=768), scale up at long context.
+        const long_ctx = max_t > 768;
+        const max_ch: usize = if (S == 1) (if (long_ctx) 12 else 6) else @max(@as(usize, 1), @min(CH, ((if (long_ctx) @as(usize, 384) else 96) + S * 8 - 1) / (S * 8)));
         const nch: usize = std.math.clamp((max_t + 127) / 128, 1, max_ch);
         const M = S * BLOCK;
         if (dr.hbuf) |hb| {
