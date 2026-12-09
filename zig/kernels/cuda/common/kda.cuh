@@ -6,6 +6,7 @@
 #include "reduce.cuh"
 #include "act.cuh"
 #include "qmm_frag.cuh"
+#include "cp_async.cuh"
 namespace {
 
 constexpr int DK = 128, DV = 128, TAPS = 4;
@@ -1027,31 +1028,27 @@ __device__ __forceinline__ void prep_wy16_out_kernel_body(
     const int v0 = warp * 16;
     const int C_conv = 3 * H * D;
 
-    __shared__ __align__(128) __nv_bfloat16 k_b[C][D];         // 4096 B (XOR-swizzled)
-    __shared__ __align__(128) __nv_bfloat16 q_b[C][D];         // 4096 B (XOR-swizzled)
-    __shared__ __align__(128) __nv_bfloat16 w_b[C][D];         // 4096 B (XOR-swizzled)
-    __shared__ __align__(128) __nv_bfloat16 u_b[C][D];         // 4096 B (XOR-swizzled)
-    __shared__ __align__(16) __nv_bfloat16 conv_prev[3][3][D]; // 2304 B (q/k/v x 3 taps x 128)
-    __shared__ __align__(16) float g_s[C][132];                // 8448 B
-    __shared__ __align__(16) float mat_a[C][20];               // 1280 B
-    __shared__ __align__(16) float mat_m[C][20];               // 1280 B
-    __shared__ __align__(16) float mat_p[2][C][16];            // 2048 B
-    __shared__ __align__(16) float nw_s[D];                    // 512 B
-    __shared__ float b_s[C];                                   // 64 B (total 32,320 B -> 2 CTAs/SM)
+    // 0-spill double-buffered cp.async staging (124 regs, 48,516 B static SMEM, 2 CTAs/SM, bit-identical)
+    __shared__ __align__(128) __nv_bfloat16 stage[2][4][C][D]; // 0=q, 1=k, 2=u, 3=w
+    __shared__ __align__(16) __nv_bfloat16 conv_prev[3][3][D];
+    __shared__ __align__(16) float g_s[C][128];
+    __shared__ __align__(16) float mat_a[C][20];
+    __shared__ __align__(16) float mat_m[C][20];
+    __shared__ __align__(16) float mat_p[2][C][16];
+    __shared__ __align__(16) float nw_s[D];
+    __shared__ float b_s[2][C];
+    __shared__ float decay_rate_s;
 
     if (tid < D) {
         nw_s[tid] = __bfloat162float(norm_w[tid]);
         const int cq = h * D + tid;
-        const int ck = H * D + cq;
-        const int cv = 2 * H * D + cq;
 #pragma unroll
         for (int tap = 0; tap < 3; ++tap) {
             conv_prev[0][tap][tid] = cs[(size_t)tap * C_conv + cq];
-            conv_prev[1][tap][tid] = cs[(size_t)tap * C_conv + ck];
-            conv_prev[2][tap][tid] = cs[(size_t)tap * C_conv + cv];
+            conv_prev[1][tap][tid] = cs[(size_t)tap * C_conv + H * D + cq];
+            conv_prev[2][tap][tid] = cs[(size_t)tap * C_conv + 2 * H * D + cq];
         }
     }
-    __shared__ float decay_rate_s;
     if (tid == 0) decay_rate_s = expf(a_log[h]);
 
     float s[16][4];
@@ -1065,30 +1062,46 @@ __device__ __forceinline__ void prep_wy16_out_kernel_body(
 
     const int lr = tid >> 4, lch = tid & 15;
     const int lswz = (lch ^ (lr & 7)) << 3;
-    const int h_col_q = h * D + lch * 8;
-    const int h_col_k = H * D + h_col_q;
-    const int h_col_v = 2 * H * D + h_col_q;
+    const int hd = h * D;
+    const int lcol = lch * 8;
+    const __nv_bfloat16* p_row0 = P + (size_t)lr * p_stride + hd + lcol;
+    const __nv_bfloat16* a_row0 = A + (size_t)lr * a_stride + hd + lcol;
+    const __nv_bfloat16* pb_base = P + b_off + h;
 
-    for (int r0 = 0; r0 < rows; r0 += C) {
+    auto issue_stage = [&](int buf, int r0) {
         const int n = rows - r0 < C ? rows - r0 : C;
-        __syncthreads();
-        if (lr < n) {
-            const size_t pr = (size_t)(r0 + lr) * p_stride;
-            *reinterpret_cast<uint4*>(&q_b[lr][lswz]) = kda_ld_cs_u4(P + pr + h_col_q);
-            *reinterpret_cast<uint4*>(&k_b[lr][lswz]) = kda_ld_cs_u4(P + pr + h_col_k);
-            *reinterpret_cast<uint4*>(&u_b[lr][lswz]) = kda_ld_cs_u4(P + pr + h_col_v);
-            *reinterpret_cast<uint4*>(&w_b[lr][lswz]) = kda_ld_cs_u4(A + (size_t)(r0 + lr) * a_stride + h_col_q);
-        } else {
-            const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
-            *reinterpret_cast<uint4*>(&q_b[lr][lswz]) = z4;
-            *reinterpret_cast<uint4*>(&k_b[lr][lswz]) = z4;
-            *reinterpret_cast<uint4*>(&u_b[lr][lswz]) = z4;
-            *reinterpret_cast<uint4*>(&w_b[lr][lswz]) = z4;
-        }
+        const bool ok = lr < n;
+        const size_t p_off = (size_t)r0 * p_stride;
+        const size_t a_off = (size_t)r0 * a_stride;
+        tf_common::cp16z(&stage[buf][0][lr][lswz], p_row0 + p_off, ok);
+        tf_common::cp16z(&stage[buf][1][lr][lswz], p_row0 + p_off + H * D, ok);
+        tf_common::cp16z(&stage[buf][2][lr][lswz], p_row0 + p_off + 2 * H * D, ok);
+        tf_common::cp16z(&stage[buf][3][lr][lswz], a_row0 + a_off, ok);
+        tf_common::cp_commit();
         if (tid < C) {
-            b_s[tid] = (tid < n) ? bf(sigmoidf_(__bfloat162float(P[(size_t)(r0 + tid) * p_stride + b_off + h]))) : 0.0f;
+            b_s[buf][tid] = (tid < n) ? bf(sigmoidf_(__bfloat162float(pb_base[(size_t)(r0 + tid) * p_stride]))) : 0.0f;
+        }
+    };
+
+    const int nchunks = (rows + C - 1) / C;
+    if (nchunks > 0) issue_stage(0, 0);
+
+    for (int ch_i = 0; ch_i < nchunks; ++ch_i) {
+        const int r0 = ch_i * C;
+        const int n = rows - r0 < C ? rows - r0 : C;
+        const int buf = ch_i & 1;
+        if (ch_i + 1 < nchunks) {
+            issue_stage((ch_i + 1) & 1, r0 + C);
+            tf_common::cp_wait<1>();
+        } else {
+            tf_common::cp_wait<0>();
         }
         __syncthreads();
+
+        __nv_bfloat16 (*q_b)[D] = stage[buf][0];
+        __nv_bfloat16 (*k_b)[D] = stage[buf][1];
+        __nv_bfloat16 (*u_b)[D] = stage[buf][2];
+        __nv_bfloat16 (*w_b)[D] = stage[buf][3];
 
         // 4-stream x 64-thread balanced prep (0 register spills)
         {
@@ -1096,7 +1109,7 @@ __device__ __forceinline__ void prep_wy16_out_kernel_body(
             const int d0 = (tid & 63) * 2;
             const int ch = d0 >> 3, sub = d0 & 7;
             if (st < 3) {
-                __nv_bfloat16 (*buf)[D] = (st == 0) ? q_b : ((st == 1) ? k_b : u_b);
+                __nv_bfloat16 (*bptr)[D] = (st == 0) ? q_b : ((st == 1) ? k_b : u_b);
                 const int c0 = st * H * D + h * D + d0;
                 const float4 w0 = *reinterpret_cast<const float4*>(cw + (size_t)c0 * TAPS);
                 const float4 w1 = *reinterpret_cast<const float4*>(cw + (size_t)(c0 + 1) * TAPS);
@@ -1107,11 +1120,11 @@ __device__ __forceinline__ void prep_wy16_out_kernel_body(
                 for (int rr = 0; rr < C; ++rr) {
                     if (rr < n) {
                         const int col_swz = ((ch ^ (rr & 7)) << 3) + sub;
-                        const float2 nv = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&buf[rr][col_swz]));
+                        const float2 nv = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bptr[rr][col_swz]));
                         const float a0 = w0.x * p0.x + w0.y * p1.x + w0.z * p2.x + w0.w * nv.x;
                         const float a1 = w1.x * p0.y + w1.y * p1.y + w1.z * p2.y + w1.w * nv.y;
                         p0 = p1; p1 = p2; p2 = nv;
-                        *reinterpret_cast<__nv_bfloat162*>(&buf[rr][col_swz]) =
+                        *reinterpret_cast<__nv_bfloat162*>(&bptr[rr][col_swz]) =
                             __floats2bfloat162_rn(a0 / (1.0f + __expf(-a0)), a1 / (1.0f + __expf(-a1)));
                     }
                 }
@@ -1155,10 +1168,8 @@ __device__ __forceinline__ void prep_wy16_out_kernel_body(
                     const float2 kf0 = __bfloat1622float2(kh[0]), kf1 = __bfloat1622float2(kh[1]);
                     float qss = ((qf0.x * qf0.x + qf0.y * qf0.y) + qf1.x * qf1.x) + qf1.y * qf1.y;
                     float kss = ((kf0.x * kf0.x + kf0.y * kf0.y) + kf1.x * kf1.x) + kf1.y * kf1.y;
-                    qss = warp_sum(qss);
-                    kss = warp_sum(kss);
-                    const float qinv = (1.0f / sqrtf(qss + 1e-6f)) * q_sc;
-                    const float kinv = 1.0f / sqrtf(kss + 1e-6f);
+                    const float qinv = (1.0f / sqrtf(warp_sum(qss) + 1e-6f)) * q_sc;
+                    const float kinv = 1.0f / sqrtf(warp_sum(kss) + 1e-6f);
                     const float4 g4 = *reinterpret_cast<const float4*>(&g_s[rr][c4]);
                     const float ep0 = __expf(g4.x - gm4.x), en0 = __expf(-(g4.x - gm4.x));
                     const float ep1 = __expf(g4.y - gm4.y), en1 = __expf(-(g4.y - gm4.y));
@@ -1216,7 +1227,7 @@ __device__ __forceinline__ void prep_wy16_out_kernel_body(
                 d_acc[0] += mat_p[is_m][g][col0]; d_acc[1] += mat_p[is_m][g][col0 + 1];
                 d_acc[2] += mat_p[is_m][g + 8][col0]; d_acc[3] += mat_p[is_m][g + 8][col0 + 1];
                 if (!is_m) {
-                    const float b0 = b_s[g], b1 = b_s[g + 8];
+                    const float b0 = b_s[buf][g], b1 = b_s[buf][g + 8];
                     mat_a[g][col0]     = (g > col0)     ? (d_acc[0] * b0) : ((g == col0)     ? 1.0f : 0.0f);
                     mat_a[g][col0 + 1] = (g > col0 + 1) ? (d_acc[1] * b0) : ((g == col0 + 1) ? 1.0f : 0.0f);
                     mat_a[g + 8][col0]     = (g + 8 > col0)     ? (d_acc[2] * b1) : ((g + 8 == col0)     ? 1.0f : 0.0f);
@@ -1253,7 +1264,7 @@ __device__ __forceinline__ void prep_wy16_out_kernel_body(
             g_s[C - 1][d] = __expf(g_last);
 #pragma unroll
             for (int rr = 0; rr < C; ++rr) {
-                const float bv = b_s[rr];
+                const float bv = b_s[buf][rr];
                 const int col_swz = ((ch ^ (rr & 7)) << 3) + sub;
                 w_b[rr][col_swz] = __float2bfloat16_rn(__bfloat162float(w_b[rr][col_swz]) * (bv * e_mid));
                 q_b[rr][col_swz] = __float2bfloat16_rn(__bfloat162float(q_b[rr][col_swz]) * e_mid);

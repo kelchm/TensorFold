@@ -123,6 +123,7 @@ pub const Kernels = struct {
     invert_members: Function, // pos[members[first + i]] = first + i for interleaved Xgu scatter
     rot_in_interleaved: Function, // row-grouped interleaved Xgu[pos[p], 2, K] rotation
     rot_in_interleaved_fp8: Function, // single-pass k16-permuted FP8 interleaved Xgu8[pos[p], 2, K] + Xgu_sc rotation
+    rot_in_interleaved_fp8_1r: Function, // 1-CTA-per-row K=4096 FP8 interleaved rotation (64 regs, 4 CTAs/SM)
     down_k5_mul1: Function, // 2.5-bit mul1 down
     down_k5_m1_mul1: Function, // 2.5-bit mul1 down (128 cols/CTA, MT_W=1, TBK=64)
     down_k5_m1_atomic_mul1: Function, // 2.5-bit mul1 down column-grouped atomicAdd directly into sy
@@ -157,6 +158,7 @@ pub const Kernels = struct {
             .invert_members = try mod.function("tf_exl3_prompt_invert_members"),
             .rot_in_interleaved = try mod.function("tf_exl3_prompt_rot_in_interleaved"),
             .rot_in_interleaved_fp8 = try mod.function("tf_exl3_prompt_rot_in_interleaved_fp8"),
+            .rot_in_interleaved_fp8_1r = try mod.function("tf_exl3_prompt_rot_in_interleaved_fp8_1r"),
             .down_k5_mul1 = try mod.function("tf_exl3_prompt_down_k5_mul1"),
             .down_k5_m1_mul1 = try mod.function("tf_exl3_prompt_down_k5_m1_mul1"),
             .down_k5_m1_atomic_mul1 = try mod.function("tf_exl3_prompt_down_k5_m1_atomic_mul1"),
@@ -182,7 +184,11 @@ pub const Kernels = struct {
         const xgu_sc_ptr: u64 = if (use_fp8_gu) sc.xg + try aligned(routed_pairs * 2 * l.dims) else 0;
         if (use_fp8_gu) {
             try go(k.invert_members, s, .{ items, 1, 1 }, 64, e.pdl, .{ p.items, p.counts, p.members, p.rank });
-            try go(k.rot_in_interleaved_fp8, s, .{ sc.slots - 1, rows, 1 }, 256, e.pdl, .{ x, i(stride), picks, i(sc.slots), p.rank, l.suh_g, l.suh_u, sc.xg, xgu_sc_ptr, i(l.dims), i(sc.slots - 1), i(l.experts) });
+            if (l.dims == 4096) {
+                try go(k.rot_in_interleaved_fp8_1r, s, .{ rows, 1, 1 }, 256, e.pdl, .{ x, i(stride), picks, i(sc.slots), p.rank, l.suh_g, l.suh_u, sc.xg, xgu_sc_ptr, i(l.dims), i(sc.slots - 1), i(l.experts) });
+            } else {
+                try go(k.rot_in_interleaved_fp8, s, .{ sc.slots - 1, rows, 1 }, 256, e.pdl, .{ x, i(stride), picks, i(sc.slots), p.rank, l.suh_g, l.suh_u, sc.xg, xgu_sc_ptr, i(l.dims), i(sc.slots - 1), i(l.experts) });
+            }
         } else if (use_nsx) {
             try go(k.invert_members, s, .{ items, 1, 1 }, 64, e.pdl, .{ p.items, p.counts, p.members, p.rank });
             try go(k.rot_in_interleaved, s, .{ l.dims / 128, rows, 1 }, 256, e.pdl, .{ x, i(stride), picks, i(sc.slots), p.rank, l.suh_g, l.suh_u, sc.xg, i(l.dims), i(sc.slots - 1), i(l.experts) });
@@ -233,7 +239,11 @@ pub const Kernels = struct {
         const xgu_sc_ptr: u64 = if (use_fp8_gu) sc.xg + try aligned(routed_pairs * 2 * l.dims) else 0;
         if (use_fp8_gu) {
             try go(k.invert_members, s, .{ items, 1, 1 }, 64, e.pdl, .{ p.items, p.counts, p.members, p.rank });
-            try go(k.rot_in_interleaved_fp8, s, .{ sc.slots - 1, rows, 1 }, 256, e.pdl, .{ x, i(stride), picks, i(sc.slots), p.rank, l.suh_g, l.suh_u, sc.xg, xgu_sc_ptr, i(l.dims), i(sc.slots - 1), i(l.experts) });
+            if (l.dims == 4096) {
+                try go(k.rot_in_interleaved_fp8_1r, s, .{ rows, 1, 1 }, 256, e.pdl, .{ x, i(stride), picks, i(sc.slots), p.rank, l.suh_g, l.suh_u, sc.xg, xgu_sc_ptr, i(l.dims), i(sc.slots - 1), i(l.experts) });
+            } else {
+                try go(k.rot_in_interleaved_fp8, s, .{ sc.slots - 1, rows, 1 }, 256, e.pdl, .{ x, i(stride), picks, i(sc.slots), p.rank, l.suh_g, l.suh_u, sc.xg, xgu_sc_ptr, i(l.dims), i(sc.slots - 1), i(l.experts) });
+            }
         } else if (use_nsx) {
             try go(k.invert_members, s, .{ items, 1, 1 }, 64, e.pdl, .{ p.items, p.counts, p.members, p.rank });
             try go(k.rot_in_interleaved, s, .{ l.dims / 128, rows, 1 }, 256, e.pdl, .{ x, i(stride), picks, i(sc.slots), p.rank, l.suh_g, l.suh_u, sc.xg, i(l.dims), i(sc.slots - 1), i(l.experts) });
