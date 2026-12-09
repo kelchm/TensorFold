@@ -72,21 +72,22 @@ extern "C" __global__ void __launch_bounds__(128)
   }
 }
 
-// Vectorized decode variants of absorb_q and expand_v: identical FMA order, 8x fewer global load instructions (uint4).
-extern "C" __global__ void __launch_bounds__(128)
+// Vectorized coalesced 64-col/CTA (128B full-cache-line) decode absorb_q: 256 threads, grid=(heads, 8, rb_blocks).
+extern "C" __global__ void __launch_bounds__(256)
     tf_glm_absorb_q_vec(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ wk,
                         __nv_bfloat16* __restrict__ qa, int64_t rows, int64_t heads, int64_t rb) {
   glm_pdl::enter();
   constexpr int D = 256, LW = 512;
-  __shared__ float smem[128];
-  const int t = threadIdx.x, k0 = t >> 2, nq = t & 3, warp = t >> 5;
-  const int64_t h = blockIdx.x, n0 = (int64_t)blockIdx.y * 32 + nq * 8, r0 = blockIdx.z * rb;
+  __shared__ float smem[64 * 8];
+  const int t = threadIdx.x, k0 = t >> 3, nq = t & 7, warp = t >> 5;
+  const int64_t h = blockIdx.x, n0 = (int64_t)blockIdx.y * 64 + nq * 8, r0 = blockIdx.z * rb;
   float w[8][8];
 #pragma unroll
   for (int rep = 0; rep < 8; ++rep) {
     const uint4* ptr = reinterpret_cast<const uint4*>(wk + (h * D + k0 + 32 * rep) * LW + n0);
     uint4 u;
-    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];\n" : "=r"(u.x), "=r"(u.y), "=r"(u.z), "=r"(u.w) : "l"(ptr));
+    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(u.x), "=r"(u.y), "=r"(u.z), "=r"(u.w) : "l"(ptr));
     const __nv_bfloat16* hp = reinterpret_cast<const __nv_bfloat16*>(&u);
 #pragma unroll
     for (int j = 0; j < 8; ++j) w[rep][j] = bf(hp[j]);
@@ -101,15 +102,16 @@ extern "C" __global__ void __launch_bounds__(128)
       a = __fmaf_rn(w[0][j], qv[0], a);
 #pragma unroll
       for (int rep = 2; rep < 8; ++rep) a = __fmaf_rn(w[rep][j], qv[rep], a);
-#pragma unroll
-      for (int o = 16; o >= 4; o >>= 1) a = a + __shfl_xor_sync(0xffffffffu, a, o);
-      if ((t & 28) == 0) smem[(nq * 8 + j) * 4 + warp] = a;
+      a = a + __shfl_xor_sync(0xffffffffu, a, 16);
+      a = a + __shfl_xor_sync(0xffffffffu, a, 8);
+      if ((t & 24) == 0) smem[(nq * 8 + j) * 8 + warp] = a;
     }
     __syncthreads();
-    float v = smem[t];
+    const int col = t >> 2, sub = t & 3;
+    float v = smem[col * 8 + sub] + smem[col * 8 + sub + 4];
     v = v + __shfl_xor_sync(0xffffffffu, v, 2);
     v = v + __shfl_xor_sync(0xffffffffu, v, 1);
-    if ((t & 3) == 0) qa[(r * heads + h) * LW + (int64_t)blockIdx.y * 32 + t / 4] = __float2bfloat16_rn(v);
+    if (sub == 0) qa[(r * heads + h) * LW + (int64_t)blockIdx.y * 64 + col] = __float2bfloat16_rn(v);
     __syncthreads();
   }
 }

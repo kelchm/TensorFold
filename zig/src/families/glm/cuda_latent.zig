@@ -53,15 +53,19 @@ pub fn absorbQ(set: glue.Set, stream: cuda.Stream, q: u64, wk: u64, out: u64, ro
         inline for (.{ q, wk, out, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)) }) |v| a.add(v);
         return cuda_pdl.launch(set.glue.absorb_q_mma, .{ .grid = .{ .x = cdiv(rows, 128), .y = 8, .z = @intCast(heads) }, .block = .{ .x = 256 } }, stream, &a);
     }
-    try rowBlocks(set.glue.absorb_q_vec, stream, q, wk, out, rows, heads, lw / 32);
+    try rowBlocksN(set.glue.absorb_q_vec, stream, q, wk, out, rows, heads, lw / 64, 256);
 }
 
 /// The absorb and expand launches: rows in one block in decode windows, prompt_rb a block in prompt chunks.
 fn rowBlocks(f: cuda.Function, stream: cuda.Stream, in: u64, w: u64, out: u64, rows: usize, heads: usize, cols: usize) !void {
+    return rowBlocksN(f, stream, in, w, out, rows, heads, cols, 128);
+}
+
+fn rowBlocksN(f: cuda.Function, stream: cuda.Stream, in: u64, w: u64, out: u64, rows: usize, heads: usize, cols: usize, block_x: u32) !void {
     const rb = if (rows >= prompt_rows) prompt_rb else rows;
     var a: cuda.Args = .{};
     inline for (.{ in, w, out, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)), @as(i64, @intCast(rb)) }) |v| a.add(v);
-    try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(heads), .y = @intCast(cols), .z = cdiv(rows, rb) }, .block = .{ .x = 128 } }, stream, &a);
+    try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(heads), .y = @intCast(cols), .z = cdiv(rows, rb) }, .block = .{ .x = block_x } }, stream, &a);
 }
 
 /// latent.expand_v (BF16 kv_b): out [rows][heads][dv] bf16 = o_lat [rows][heads][lw] . wv [heads][dv][lw].

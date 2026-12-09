@@ -144,11 +144,17 @@ pub const Weight = struct {
 pub fn planOf(w: Weight) struct { sk: u32, wk: u32 } {
     if (w.sk != 0) return .{ .sk = w.sk, .wk = w.wk };
     if (w.codebook == .mul1 and (w.halves == 10 or w.halves == 12)) {
-        // GB10 (48 SMs): 128-block target keeps NB=32 at sk=4 (2x less z traffic than sk=8);
-        // 4 warps on NB>=64 when K<4096 or NB>=512 (mla.q_b, lm_head), 8 warps on wide K>=4096 (kda.qkv).
+        // GB10 (48 SMs): 128-block target keeps NB=32 (shared.down, kda.o, mla.o, indexer.wq_b) at sk=4;
+        // 4 warps on all NB>=64 (kda.qkv 192 CTAs = 4 CTAs/SM exact wave fill, mla.q_b, lm_head);
+        // sk=4, wk=4 on NB=16 K=4096 (grouped shared.gu: 128 CTAs total) halves z traffic vs sk=8 while saturating all 48 SMs.
         var p = plan(w.k, w.n, 128, 8);
         const nb = w.n / 128;
-        if (nb >= wide_blocks and (w.k < 4096 or nb >= 512)) p.wk = 4;
+        if (nb >= wide_blocks) {
+            p.wk = 4;
+        } else if (nb == 16 and w.k == 4096) {
+            p.sk = 4;
+            p.wk = 4;
+        }
         return .{ .sk = p.sk, .wk = p.wk };
     }
     const p = plan(w.k, w.n, 192, 8);
@@ -319,7 +325,7 @@ pub const Linear = struct {
     pub fn matmulGroupStrided(l: *const Linear, s: Stream, ws: []const Weight, x: u64, x_dtype: DType, m: usize, ys: []const u64, y_dtype: DType, o_stride: usize, xh: u64, z: u64, counters: u64) !void {
         if (!groupable(ws, m) or ys.len != ws.len) return error.Exl3Group;
         const k = ws[0].k;
-        var rot: RotGroupC = .{ .x = x, .suh = @splat(0), .xh = @splat(0), .x_dtype = @backingInt(x_dtype), .m = @intCast(m), .k = @intCast(k) };
+        var rot: RotGroupC = .{ .x = x, .suh = @splat(0), .xh = @splat(0), .x_dtype = @backingInt(x_dtype), .m = @intCast(m), .k = @intCast(k), .count = @intCast(ws.len) };
         var g: GroupArgsC = .{ .l = undefined, .ends = @splat(0) };
         var zat = z;
         var cat = counters;
@@ -338,7 +344,7 @@ pub const Linear = struct {
         for (ws.len..3) |i| g.ends[i] = end;
         var ra: launch_.Args = .{};
         ra.add(rot);
-        try launch_.launch(l.rot_group, .{ .grid = .{ .x = @intCast((k / 128 + 3) / 4), .y = @intCast(m), .z = @intCast(ws.len) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = l.pdl }, s, &ra);
+        try launch_.launch(l.rot_group, .{ .grid = .{ .x = @intCast((k / 128 + 3) / 4), .y = @intCast(m), .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = l.pdl }, s, &ra);
         var ga: launch_.Args = .{};
         ga.add(g);
         const wk = planOf(ws[0]).wk;
@@ -464,7 +470,7 @@ pub fn groupable(ws: []const Weight, m: usize) bool {
 /// linear.cu's LinearArgs, GroupArgs and RotGroupArgs as the kernels read them.
 const LinearArgsC = extern struct { xh: u64, t: u64, stride_k: i64, stride_nb: i64, svh: u64, bias: u64, y: u64, z: u64, counters: u64, y_dtype: i32, n: i32, sk: i32, m: i32, k: i32, o_stride: i32 };
 const GroupArgsC = extern struct { l: [3]LinearArgsC, ends: [3]i32 };
-const RotGroupC = extern struct { x: u64, suh: [3]u64, xh: [3]u64, x_dtype: i32, m: i32, k: i32 };
+const RotGroupC = extern struct { x: u64, suh: [3]u64, xh: [3]u64, x_dtype: i32, m: i32, k: i32, count: i32 };
 
 /// The loaded kernels plus the scratch one stream's dense calls share; prompt rows run in 128-row blocks (forward.py).
 pub const Dense = struct {

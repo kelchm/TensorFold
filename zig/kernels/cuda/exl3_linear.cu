@@ -152,17 +152,37 @@ extern "C" __global__ void __launch_bounds__(128) tf_exl3_rot_in(RotInArgs a) {
     rot_in_body(a.x, a.x_dtype, a.suh, a.xh, a.k);
 }
 
-// Up to three layers that read the same rows (a projection group): member blockIdx.z's rotation, one launch.
+// Up to three layers that read the same rows (a projection group): reads x once, rotates for all `count` members in one launch.
 struct RotGroupArgs {
     const void* x;
     const half* suh[3];
     half* xh[3];
     int x_dtype;
-    int m, k;
+    int m, k, count;
 };
 
 extern "C" __global__ void __launch_bounds__(128) tf_exl3_rot_group(RotGroupArgs a) {
-    rot_in_body(a.x, a.x_dtype, a.suh[blockIdx.z], a.xh[blockIdx.z], a.k);
+    pdl_trigger();
+    pdl_wait();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int blk = blockIdx.x * 4 + warp, row = blockIdx.y;
+    const int k = blk * 128 + 4 * lane;
+    if (k >= a.k) return;
+    float xv[4];
+    load4(a.x, a.x_dtype, (size_t)row * a.k + k, xv);
+#pragma unroll
+    for (int m = 0; m < 3; ++m) {
+        if (m < a.count) {
+            float s[4], v[4];
+            load4(a.suh[m], F16, k, s);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) v[j] = xv[j] * s[j];
+            fwht128(v, lane);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
+            store4(a.xh[m], F16, (size_t)row * a.k + k, v);
+        }
+    }
 }
 
 
