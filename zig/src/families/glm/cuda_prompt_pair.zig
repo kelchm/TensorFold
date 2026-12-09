@@ -2,6 +2,7 @@
 const std = @import("std");
 const cuda = @import("cuda");
 const fw = @import("cuda_forward.zig");
+const dflash = @import("dflash.zig");
 const weights = @import("cuda_weights.zig");
 const snapshots = @import("cuda_snapshots.zig");
 const engine = @import("cuda_engine.zig");
@@ -58,12 +59,14 @@ pub fn piecesOf(e: *const Engine, b: *const fw.Buffers) ?*const fw.Pieces {
     return if (b == &p.bp) &p.pieces else null;
 }
 
-/// Rank 0's choice for the step at `start` (the others take the ids it sends); not with a drafter, prompt rows or prof.
+/// Rank 0's choice for the step at `start` (the others take the ids it sends); not with prompt rows, kv_shard or prof.
+/// With DFlash2, chunk `a` must finish at or before `len -| dflash.WIN` (no taps needed for `a`; `b` taps into `taps_prefill`).
 pub fn pairedAt(e: *const Engine, start: usize, len: usize, from: ?engine.Resume, marks: ?engine.Marks) bool {
-    if (e.pair == null or !e.settings.pair or e.drafter != null or e.prompt_logprobs != null or e.prompt_profs[3] != null) return false;
+    if (e.pair == null or !e.settings.pair or e.settings.kv_shard.on or e.prompt_logprobs != null or e.prompt_profs[3] != null) return false;
     if (e.cur.cuts.items.len > 0) return false; // a paired step would step over a request start
     if (e.pieces.count == 1 and !e.settings.split) return false; // run takes such a chunk whole
     if (!takesTwo(start, len, e.share.world, if (marks) |m| m.at else &.{})) return false;
+    if (e.drafter != null and start + fw.prefill_rows > len -| @as(usize, @intCast(dflash.WIN))) return false;
     // a resumed step restores its kept state, and the rings' base, after this choice
     const base = if (from) |r| (e.snaps.get(r.id) orelse return false).bases[0] else e.cur.st.base;
     return ringsAgree(base, e.cur.st.ring_rows, start, @min(len - start - fw.prefill_rows, fw.prefill_rows));
@@ -75,7 +78,8 @@ pub fn prefill(e: *Engine, part: []const u32, start: usize, len: usize, cancel: 
     if (len <= start + ra) return error.BadChunk;
     const rb: usize = @min(len - start - ra, fw.prefill_rows);
     const pair = if (e.pair) |*p| p else return error.BadChunk;
-    if (rb < e.share.world or part.len != @min(len - start, ra + rb + 1) or e.drafter != null or e.prompt_logprobs != null) return error.BadChunk;
+    const keep_from = len -| @as(usize, @intCast(dflash.WIN));
+    if (rb < e.share.world or part.len != @min(len - start, ra + rb + 1) or (e.drafter != null and start + ra > keep_from) or e.prompt_logprobs != null) return error.BadChunk;
     if (!ringsAgree(e.cur.st.base, e.cur.st.ring_rows, start, rb)) return error.BadChunk; // pairedAt's rule, every rank
     if (marks) |m| if (start > 0 and std.mem.indexOfScalar(u32, m.at, @intCast(start)) != null) m.call(m.ctx, @intCast(start));
     e.gate(cancel) catch |err| {
@@ -88,6 +92,14 @@ pub fn prefill(e: *Engine, part: []const u32, start: usize, len: usize, cancel: 
     var fb = e.view(&pair.bp, &two);
     fa.prof = null;
     fb.prof = null;
+    fa.taps = null;
+    if (start + ra + rb <= keep_from) fb.taps = null;
+    const last = start + ra + rb == len;
+    const need_mtp = e.mtp and e.w.mtp != null;
+    fa.skip_finish = e.prompt_logprobs == null and !need_mtp;
+    fb.skip_finish = !last and e.prompt_logprobs == null and !need_mtp;
+    fa.shared_in_ffn = true;
+    fb.shared_in_ffn = true;
     fa.index_split = split; // the step's choice (TF_GLM_INDEX_SPLIT) for both chunks
     fb.index_split = split;
     const st = &e.cur.st;
@@ -104,12 +116,13 @@ pub fn prefill(e: *Engine, part: []const u32, start: usize, len: usize, cancel: 
     try fw.Forward.pairBody(&fa, &fb, ra, rb);
     pair.steps += 1;
     e.index_splits += @intFromBool(split);
+    if (e.drafter) |dr| try dr.prompt(e, e.slot, start + ra, rb, len);
     try mtpRows(e, &fa, ids[1 .. ra + 1], e.bp.fnormed);
     try fa.commit(ra);
     st.pending = rb;
     st.prompt = true;
     var first: ?u32 = null;
-    if (start + ra + rb == len) {
+    if (last) {
         var t: [1]u32 = undefined;
         try e.draw(pair.bp.logits, 1, len, 0, &t);
         first = t[0];
@@ -122,7 +135,7 @@ pub fn prefill(e: *Engine, part: []const u32, start: usize, len: usize, cancel: 
 
 /// decode._absorb_rows of a chunk: the MTP head over its next ids `nxt` on its final-norm rows `hidden`.
 fn mtpRows(e: *Engine, f: *fw.Forward, nxt: []const i32, hidden: u64) !void {
-    if (!e.mtp or nxt.len == 0) return;
+    if (!e.mtp or e.w.mtp == null or nxt.len == 0) return;
     try f.mtp(nxt, &.{hidden});
     try e.cur.st.setMtpLen(e.stream, e.cur.st.mtp_len + nxt.len);
 }

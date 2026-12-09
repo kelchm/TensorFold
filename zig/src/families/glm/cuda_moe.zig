@@ -140,3 +140,12 @@ pub fn fillAtomic(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64,
     const n = hi - lo;
     try glue.combineShared(k.set, stream, s.ey + lo * d * 4, true, s.sy + lo * d * 4, s.wts, out, n, d, 0);
 }
+
+/// moe_block's fill of rows lo..hi when fillSharedToEyI32 + bodyAtomicSy already accumulated both into s.ey[rows, D] Q16 int32.
+pub fn fillAtomicEyOnly(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, lo: usize, hi: usize, out: u64) !void {
+    const stamp = prof_mod.span(k.prof, stream, .shared_expert);
+    defer stamp.end();
+    const d = l.routed.dims;
+    const n = hi - lo;
+    try glue.combineShared(k.set, stream, s.ey + lo * d * 4, true, 0, s.wts, out, n, d, 0);
+}

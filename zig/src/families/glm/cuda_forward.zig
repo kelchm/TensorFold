@@ -195,6 +195,7 @@ pub const Forward = struct {
     l2pf: ?*const l2pf_mod.L2pf = null, // TF_GLM_L2PF: a decode window's sites read their next weights into L2
     kv: ?*const kv_attn.Ctx = null, // TF_GLM_KV_SHARD: owner-computed attention's exchange room (null: unsharded)
     skip_finish: bool = false, // non-final prefill chunk with no prompt_logprobs/MTP: skip streamMean + final norm + head
+    shared_in_ffn: bool = false, // pairBody: write shared_down directly into Q16 s.ey before atomic routed MoE (skips memset + s.sy)
 
     /// TF_GLM_L2PF on this forward: a decode window of this process's one rank (a prompt chunk reads at full rate).
     pub fn prefetch(f: *const Forward) ?*const l2pf_mod.L2pf {
@@ -380,6 +381,10 @@ pub fn exl3AtomicSyOn() bool {
         return prefill and rows >= 128 and l.ffn == .moe and moe.canAtomicSy(l.ffn.moe) and exl3AtomicSyOn();
     }
 
+    fn useSharedInFfn(f: *const Forward, l: weights.Layer, rows: usize, prefill: bool) bool {
+        return f.shared_in_ffn and usePiecedAtomicSy(l, rows, prefill) and moe.canSharedToEyI32(f.moeKernels(), l.ffn.moe, rows);
+    }
+
     fn ffnOut(f: *const Forward, r: Rank, l: weights.Layer, rows: usize, out: ?u64, wide: bool) !void {
         const stamp = prof_mod.span(f.prof, f.stream, .ffn);
         defer stamp.end();
@@ -392,7 +397,12 @@ pub fn exl3AtomicSyOn() bool {
             },
             .moe => |m| {
                 if (out == null and usePiecedAtomicSy(l, rows, b.prefill)) {
-                    try moe.bodyAtomicSy(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, rows, true);
+                    if (f.useSharedInFfn(l, rows, b.prefill)) {
+                        try moe.fillSharedToEyI32(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, 0, rows);
+                        try moe.bodyAtomicSy(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, rows, false);
+                    } else {
+                        try moe.bodyAtomicSy(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, rows, true);
+                    }
                     return;
                 }
                 try moe.body(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, rows, b.prefill);
@@ -424,7 +434,9 @@ pub fn exl3AtomicSyOn() bool {
             },
             .ffn => switch (l.ffn) {
                 .dense => |m| try mlp.fill(f.mlpKernels(), f.stream, m, b.dense, lo, hi, b.prefill, out),
-                .moe => |m| if (usePiecedAtomicSy(l, total_rows, b.prefill))
+                .moe => |m| if (f.useSharedInFfn(l, total_rows, b.prefill))
+                    try moe.fillAtomicEyOnly(f.moeKernels(), f.stream, m, b.moe, lo, hi, out)
+                else if (usePiecedAtomicSy(l, total_rows, b.prefill))
                     try moe.fillAtomic(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, lo, hi, out)
                 else
                     try moe.fill(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, lo, hi, b.prefill, out),

@@ -1,6 +1,7 @@
 //! A paired prompt step's pass (TF_GLM_PROMPT_PAIR): two chunks site by site, each one's exchanges under the other's.
 const glue = @import("cuda_glue.zig");
 const latent = @import("cuda_latent.zig");
+const taps_mod = @import("cuda_taps.zig");
 const fw = @import("cuda_forward.zig");
 const pieces = @import("cuda_forward_pieces.zig");
 const Forward = fw.Forward;
@@ -16,7 +17,7 @@ pub fn pairBody(a: *const Forward, b: *const Forward, ra: usize, rb: usize) !voi
     var cuts: [2][fw.max_pieces][2]usize = undefined;
     var n: [2]usize = undefined;
     for (two, rows, 0..) |f, R, i| {
-        if (f.pieces == null or f.prof != null or f.taps != null) return error.BadPair;
+        if (f.pieces == null or f.prof != null or (i == 0 and f.taps != null)) return error.BadPair;
         const c = &f.ranks[0].w.config;
         for (f.ranks) |r| {
             if (r.segs.len > 0 or !r.b.prefill or R == 0 or R > r.b.rows) return error.BadPair;
@@ -50,7 +51,8 @@ pub fn pairBody(a: *const Forward, b: *const Forward, ra: usize, rb: usize) !voi
     }
     for (two, rows, 0..) |f, R, i| {
         try awaitShared(f, f.pieces.?, n[i]);
-        try f.finish(R);
+        if (f.taps) |t| try pieces.shareTaps(f, t, cuts[i][0..n[i]]);
+        if (!f.skip_finish) try f.finish(R);
     }
 }
 
@@ -75,8 +77,27 @@ fn exchangeGlue(f: *const Forward, p: *const Pieces, j: usize, site: Site, cut: 
                 const mine = share(n, world, r.w.share.rank);
                 try g.glueRows(r, j, site, lo + mine[0], lo + mine[1], room(r, lo));
             }
+            if (site == .ffn) if (f.taps) |t| if (taps_mod.slot(j) != null) {
+                const r = f.ranks[0];
+                if (f.exchange == .nccl) {
+                    const mine = share(n, world, r.w.share.rank);
+                    try t.at(p.side, j, r.b.x, lo + mine[0], mine[1] - mine[0]);
+                } else {
+                    const row = r.w.config.hc * r.w.config.hidden * 2;
+                    for (f.ranks) |from| if (from.w.share.rank != r.w.share.rank) {
+                        const mine = share(n, world, from.w.share.rank);
+                        try f.copy(p.side, r.b.x + (lo + mine[0]) * row, from.b.x + (lo + mine[0]) * row, (mine[1] - mine[0]) * row);
+                    };
+                    try t.at(p.side, j, r.b.x, lo, n);
+                }
+            };
             try pieces.shareGlued(f, p, lo, n, last);
-        } else for (f.ranks) |r| try g.glueRows(r, j, site, lo, piece[1], room(r, lo));
+        } else {
+            for (f.ranks) |r| try g.glueRows(r, j, site, lo, piece[1], room(r, lo));
+            if (site == .ffn) if (f.taps) |t| if (taps_mod.slot(j) != null) {
+                try t.at(p.side, j, f.ranks[0].b.x, lo, n);
+            };
+        }
         try p.shared[q].record(p.side);
     }
 }
