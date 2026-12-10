@@ -234,12 +234,18 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, S: usize, q: df.Req) vo
             var lo_sc: f32 = std.math.inf(f32);
             for (0..dr.world) |rk| {
                 const blk128 = dr.cand128[(rk * S * df.RERANK_POS + i * df.RERANK_POS + (t - 2)) * df.RERANK_CW ..][0..df.RERANK_CW];
+                for (0..@min(@as(usize, 2), lim)) |pj| {
+                    const p_id = blk128[pj];
+                    if (p_id >= 0 and p_id < df.VOCAB) {
+                        @prefetch(dr.succ.ptr + @as(usize, @intCast(p_id)) * RANK, .{ .rw = .read, .locality = 1 });
+                    }
+                }
                 for (0..lim) |j| {
                     const raw_id = blk128[j];
                     if (raw_id < 0 or raw_id >= df.VOCAB) continue;
                     const cid: u32 = @intCast(raw_id);
-                    if (j + 1 < lim) {
-                        const nxt_id = blk128[j + 1];
+                    if (j + 2 < lim) {
+                        const nxt_id = blk128[j + 2];
                         if (nxt_id >= 0 and nxt_id < df.VOCAB) {
                             @prefetch(dr.succ.ptr + @as(usize, @intCast(nxt_id)) * RANK, .{ .rw = .read, .locality = 1 });
                         }

@@ -189,8 +189,10 @@ pub const Drafter = struct {
     pm: u64 = 0,
     pl: u64 = 0,
     pacc: u64 = 0,
-    hbuf: ?cuda.HostBuffer = null, // zero-copy mapped host buffer for decode block tables + TP=1 gtk/g outputs
+    hbuf: ?cuda.HostBuffer = null, // zero-copy mapped host buffer for decode block tables + TP=1/TP=2 outputs
     hdev: u64 = 0,
+    graphs: [MAX_S][CH]?cuda.graph.Exec = @splat(@splat(null)), // per-(S, nch) CUDA graph cache for block.pass
+    graphs_on: bool = true,
     // host tables
     h_ids: [MAX_M]i32 = undefined,
     h_bpos: [MAX_M]i32 = undefined,
@@ -204,6 +206,10 @@ pub const Drafter = struct {
     gh: []f32 = &.{}, // the selector's hidden projections [MAX_M][RANK]
 
     pub fn deinit(dr: *Drafter) void {
+        for (&dr.graphs) |*row| for (row) |*slot_g| if (slot_g.*) |*ex| {
+            ex.deinit();
+            slot_g.* = null;
+        };
         if (dr.hbuf) |*hb| hb.free();
         for (dr.slots.items) |*s| if (s.ring) |*r| r.free();
         dr.slots.deinit(dr.gpa);
@@ -367,7 +373,40 @@ pub const Drafter = struct {
         }
         const rank0 = active[0].out != null;
         tm = try dr.mark(e, .{ tm, 1 });
-        try block.pass(dr, e, S, rank0, nch);
+        const down_bytes: usize = M * D * (if (dr.layers[0].down == .q4) @as(usize, 2) else 4);
+        const gpack_bytes: usize = (S * (BLOCK - 1) * CW + S * RERANK_POS * RERANK_CW) * 4;
+        const max_gather_bytes: usize = if (dr.split) @max(down_bytes, gpack_bytes) else gpack_bytes;
+        const roce_ok = dr.world == 1 or (e.group != null and e.group.?.fast != null and e.group.?.fast.?.fits(max_gather_bytes));
+        const can_graph = dr.graphs_on and dr.hbuf != null and roce_ok and rank0 == (dr.rank == 0) and S >= 1 and S <= MAX_S and nch >= 1 and nch <= CH;
+        if (can_graph) {
+            if (dr.graphs[S - 1][nch - 1]) |exec| {
+                try exec.launchOn(e.stream);
+            } else {
+                try e.stream.synchronize();
+                try cuda.graph.beginCapture(e.stream, .thread_local);
+                block.pass(dr, e, S, rank0, nch) catch |err| {
+                    if (cuda.graph.endCapture(e.stream)) |g| {
+                        var gg = g;
+                        gg.deinit();
+                    } else |_| {}
+                    return err;
+                };
+                var g = try cuda.graph.endCapture(e.stream);
+                defer g.deinit();
+                if (g.instantiate()) |exec| {
+                    try exec.upload(e.stream);
+                    dr.graphs[S - 1][nch - 1] = exec;
+                    try exec.launchOn(e.stream);
+                } else |err| {
+                    if (err == error.GraphNotPermitted) {
+                        dr.graphs_on = false;
+                        try block.pass(dr, e, S, rank0, nch);
+                    } else return err;
+                }
+            }
+        } else {
+            try block.pass(dr, e, S, rank0, nch);
+        }
         tm = try dr.mark(e, .{ tm, 2 });
         if (rank0) {
             try e.stream.synchronize();
@@ -385,16 +424,21 @@ pub const Drafter = struct {
                 const nw = m_sel * CW;
                 const nw128 = S * RERANK_POS * RERANK_CW;
                 const pack_n = nw + nw128;
-                var gpack_buf: [2 * (MAX_M * CW + MAX_S * RERANK_POS * RERANK_CW)]i32 = undefined;
-                try cuda.memory.download(e.d, dr.gpack, std.mem.sliceAsBytes(gpack_buf[0 .. 2 * pack_n]));
-                @memcpy(dr.cand[0..nw], gpack_buf[0..nw]);
-                @memcpy(dr.cand[nw .. 2 * nw], gpack_buf[pack_n .. pack_n + nw]);
-                @memcpy(dr.cand128[0..nw128], gpack_buf[nw .. nw + nw128]);
-                @memcpy(dr.cand128[nw128 .. 2 * nw128], gpack_buf[pack_n + nw .. 2 * pack_n]);
                 if (dr.hbuf) |hb| {
                     const mo = mappedLayout(dr.world);
+                    const gpack_slice: []const i32 = @alignCast(std.mem.bytesAsSlice(i32, hb.bytes[mo.gpack..][0 .. 2 * pack_n * 4]));
+                    @memcpy(dr.cand[0..nw], gpack_slice[0..nw]);
+                    @memcpy(dr.cand[nw .. 2 * nw], gpack_slice[pack_n .. pack_n + nw]);
+                    @memcpy(dr.cand128[0..nw128], gpack_slice[nw .. nw + nw128]);
+                    @memcpy(dr.cand128[nw128 .. 2 * nw128], gpack_slice[pack_n + nw .. 2 * pack_n]);
                     @memcpy(std.mem.sliceAsBytes(dr.gh[0 .. m_sel * RANK]), hb.bytes[mo.g..][0 .. m_sel * RANK * 4]);
                 } else {
+                    var gpack_buf: [2 * (MAX_M * CW + MAX_S * RERANK_POS * RERANK_CW)]i32 = undefined;
+                    try cuda.memory.download(e.d, dr.gpack, std.mem.sliceAsBytes(gpack_buf[0 .. 2 * pack_n]));
+                    @memcpy(dr.cand[0..nw], gpack_buf[0..nw]);
+                    @memcpy(dr.cand[nw .. 2 * nw], gpack_buf[pack_n .. pack_n + nw]);
+                    @memcpy(dr.cand128[0..nw128], gpack_buf[nw .. nw + nw128]);
+                    @memcpy(dr.cand128[nw128 .. 2 * nw128], gpack_buf[pack_n + nw .. 2 * pack_n]);
                     try cuda.memory.download(e.d, dr.g, std.mem.sliceAsBytes(dr.gh[0 .. m_sel * RANK]));
                 }
             } else {
@@ -429,7 +473,7 @@ pub const Drafter = struct {
         }
     }
 
-    pub fn mappedLayout(world: usize) struct { ids: usize, bpos: usize, rings: usize, starts: usize, froms: usize, gtk: usize, gtk128: usize, g: usize, total: usize } {
+    pub fn mappedLayout(world: usize) struct { ids: usize, bpos: usize, rings: usize, starts: usize, froms: usize, gtk: usize, gtk128: usize, g: usize, gpack: usize, total: usize } {
         const ids: usize = 0;
         const bpos = std.mem.alignForward(usize, ids + MAX_M * 4, 64);
         const rings = std.mem.alignForward(usize, bpos + MAX_M * 4, 64);
@@ -440,8 +484,10 @@ pub const Drafter = struct {
         const gtk128 = std.mem.alignForward(usize, gtk + gtk_b, 256);
         const gtk128_b = MAX_S * RERANK_POS * RERANK_CW * 4;
         const g = std.mem.alignForward(usize, gtk128 + gtk128_b, 256);
-        const total = std.mem.alignForward(usize, g + MAX_M * RANK * 4, 256);
-        return .{ .ids = ids, .bpos = bpos, .rings = rings, .starts = starts, .froms = froms, .gtk = gtk, .gtk128 = gtk128, .g = g, .total = total };
+        const gpack = std.mem.alignForward(usize, g + MAX_M * RANK * 4, 256);
+        const gpack_b: usize = if (world == 2) 2 * (MAX_M * CW + MAX_S * RERANK_POS * RERANK_CW) * 4 else 0;
+        const total = std.mem.alignForward(usize, gpack + gpack_b, 256);
+        return .{ .ids = ids, .bpos = bpos, .rings = rings, .starts = starts, .froms = froms, .gtk = gtk, .gtk128 = gtk128, .g = g, .gpack = gpack, .total = total };
     }
 };
 

@@ -207,6 +207,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, e: anytype, dir: []const u8, ran
     try @import("dflash_load_owner.zig").acquire(gpa, dr, &tail, Tail, .{ .book = df.VOCAB * df.RANK, .ctx = df.MAX_CTX, .cand = candidates.host, .cand128 = world * df.MAX_S * df.RERANK_POS * df.RERANK_CW, .hidden = df.MAX_M * df.RANK });
     dr.log = try @import("sys").environment.read(u64, "TF_GLM_DFLASH2_LOG", dr.log);
     if (std.c.getenv("TF_GLM_DFLASH2_PROF") != null) dr.prof = io;
+    if (std.c.getenv("TF_GLM_DFLASH2_GRAPH")) |v| dr.graphs_on = !std.mem.eql(u8, std.mem.span(v), "0");
     std.log.info("dflash2: drafter from {s} (Apache-2.0), linears at {d} bits, {d:.2} GiB on the device", .{ dir, if (bits == 0) 16 else bits, @as(f64, @floatFromInt(l.at)) / (1 << 30) });
     return dr;
 }
@@ -277,6 +278,9 @@ fn carve(dr: *Drafter, d: *const cuda.Driver, head_n: usize) !void {
                 dr.gtk = dp + mo.gtk;
                 dr.gtk128 = dp + mo.gtk128;
                 dr.g = dp + mo.g;
+            } else if (dr.world == 2) {
+                dr.g = dp + mo.g;
+                dr.gpack = dp + mo.gpack;
             } else {
                 dr.g = dp + mo.g;
             }

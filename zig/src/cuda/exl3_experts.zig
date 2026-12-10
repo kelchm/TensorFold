@@ -136,7 +136,10 @@ pub const Experts = struct {
     grouped_mul1_k5_m8_down: Function = undefined, // fused down epilogue (sk==1, MR=8)
     gateup_sk_env: u32 = 0, // TF_EXL3_GATEUP_SK override (0: auto)
     pdl: bool = false, // dependent launches for specialized/strided EXL3 kernels
+    group_bm_on: bool = true, // TF_EXL3_GROUP_BM: O(1) bitmask grouping for E<=320, rows*slots<=256
+    group_bm: Function = undefined,
     group_strided: Function = undefined,
+    group_strided_bm: Function = undefined,
     gateup_strided: Function = undefined,
     down_slots_strided: Function = undefined,
     gateup: Function,
@@ -198,11 +201,14 @@ pub const Experts = struct {
         }
         e.gateup = try e.mod.function("tf_exl3_gateup_epilogue");
         e.down_combine = try e.mod.function("tf_exl3_down_combine");
+        e.group_bm = try e.mod.function("tf_exl3_group_bm");
         e.group_strided = try e.mod.function("tf_exl3_group_strided");
         try e.group_strided.allowDynamicShared(64 * 1024);
+        e.group_strided_bm = try e.mod.function("tf_exl3_group_strided_bm");
         e.gateup_strided = try e.mod.function("tf_exl3_gateup_epilogue_strided");
         e.down_slots_strided = try e.mod.function("tf_exl3_down_slots_strided");
         e.pdl = if (std.c.getenv("TF_GLM_PDL")) |raw| !std.mem.eql(u8, std.mem.span(raw), "0") else true;
+        e.group_bm_on = if (std.c.getenv("TF_EXL3_GROUP_BM")) |raw| !std.mem.eql(u8, std.mem.span(raw), "0") else true;
         return e;
     }
 
@@ -328,7 +334,11 @@ pub const Experts = struct {
         a.add(i32d(pick_stride));
         a.add(i32d(l.experts));
         a.add(i32d(rows));
-        try launch_.launch(e.group_strided, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 1024, .y = 1, .z = 1 }, .shared = @intCast(rows * slots * 4), .pdl = e.pdl }, s, &a);
+        if (e.group_bm_on and l.experts <= 320 and p <= 256) {
+            try launch_.launch(e.group_strided_bm, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 320, .y = 1, .z = 1 }, .pdl = e.pdl }, s, &a);
+        } else {
+            try launch_.launch(e.group_strided, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 1024, .y = 1, .z = 1 }, .shared = @intCast(rows * slots * 4), .pdl = e.pdl }, s, &a);
+        }
 
         if (l.shared_input) {
             var r: launch_.Args = .{};
@@ -537,7 +547,11 @@ pub const Experts = struct {
         a.add(i32d(slots));
         a.add(i32d(l.experts));
         a.add(i32d(rows));
-        try launch_.launch(e.group, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 1024, .y = 1, .z = 1 }, .shared = @intCast(rows * slots * 4) }, s, &a);
+        if (e.group_bm_on and l.experts <= 320 and p <= 256) {
+            try launch_.launch(e.group_bm, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 320, .y = 1, .z = 1 }, .pdl = e.pdl }, s, &a);
+        } else {
+            try launch_.launch(e.group, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 1024, .y = 1, .z = 1 }, .shared = @intCast(rows * slots * 4) }, s, &a);
+        }
 
         if (shared_rot) {
             var r: launch_.Args = .{};

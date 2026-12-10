@@ -234,6 +234,88 @@ extern "C" __global__ void __launch_bounds__(GROUP_THREADS) tf_exl3_group_stride
     }
 }
 
+// O(1) bitmask grouping for E <= 320 and rows * slots <= 256 (100% bit-identical to tf_exl3_group / _strided).
+template <bool Strided>
+__device__ __forceinline__ void group_bm_body(
+    const int* __restrict__ pick, int* __restrict__ uids, int* __restrict__ ucount,
+    int* __restrict__ members, int rows, int slots, int pick_stride, int experts, int maxm) {
+    qmm_frag::grid_launch();
+    qmm_frag::grid_wait();
+    constexpr int MAX_E = 320;
+    constexpr int WORDS = 8; // up to 256 picks
+    __shared__ uint32_t sh_mask[MAX_E * WORDS];
+    __shared__ int warp_tot[10];
+
+    const int tid = threadIdx.x;
+    const int n = rows * slots;
+    const int nwords = (n + 31) >> 5;
+    const int total_w = experts * nwords;
+    for (int i = tid; i < total_w; i += 320) sh_mask[i] = 0u;
+    __syncthreads();
+
+    if (tid < n) {
+        const int e = Strided ? pick[(tid / slots) * pick_stride + (tid % slots)] : pick[tid];
+        if ((unsigned)e < (unsigned)experts) {
+            atomicOr(&sh_mask[e * nwords + (tid >> 5)], 1u << (tid & 31));
+        }
+    }
+    __syncthreads();
+
+    const int lane = tid & 31, warp = tid >> 5;
+    uint32_t mw[WORDS];
+    uint32_t any = 0u;
+    if (tid < experts) {
+        const uint32_t* p = sh_mask + tid * nwords;
+        for (int w = 0; w < nwords; ++w) {
+            uint32_t v = p[w];
+            mw[w] = v;
+            any |= v;
+        }
+    }
+    const uint32_t active_mask = __ballot_sync(0xffffffffu, any != 0u);
+    const int warp_cnt = __popc(active_mask);
+    if (lane == 0) warp_tot[warp] = warp_cnt;
+    __syncthreads();
+
+    if (warp == 0) {
+        int v = (lane < 10) ? warp_tot[lane] : 0;
+        int s = v;
+#pragma unroll
+        for (int o = 1; o < 16; o <<= 1) {
+            int x = __shfl_up_sync(0xffffffffu, s, o);
+            if (lane >= o) s += x;
+        }
+        if (lane < 10) warp_tot[lane] = s - v;
+        if (lane == 9) ucount[0] = s;
+    }
+    __syncthreads();
+
+    if (any != 0u) {
+        const int place = warp_tot[warp] + __popc(active_mask & ((1u << lane) - 1u));
+        uids[place] = tid;
+        int* row = members + (size_t)place * maxm;
+        int m = 0;
+        for (int w = 0; w < nwords && m < maxm; ++w) {
+            uint32_t bits = mw[w];
+            while (bits && m < maxm) {
+                int b = __ffs(bits) - 1;
+                bits &= bits - 1u;
+                int idx = (w << 5) + b;
+                row[m++] = (idx / slots) * 32 + (idx % slots);
+            }
+        }
+        for (; m < maxm; ++m) row[m] = -1;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(320) tf_exl3_group_bm(const GroupArgs a) {
+    group_bm_body<false>(a.pick, a.uids, a.ucount, a.members, a.rows, a.slots, a.slots, a.experts, a.maxm);
+}
+
+extern "C" __global__ void __launch_bounds__(320) tf_exl3_group_strided_bm(const GroupStridedArgs a) {
+    group_bm_body<true>(a.pick, a.uids, a.ucount, a.members, a.rows, a.slots, a.pick_stride, a.experts, a.maxm);
+}
+
 // Program (slot, 128-block of K, matrix): Xh = fp16((x * suh) @ H) for gate and up of every routed slot (pick < E).
 struct RotInArgs {
     const void* x; // bf16 or fp16 [rows, x_stride]
