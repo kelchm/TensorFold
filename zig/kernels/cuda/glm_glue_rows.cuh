@@ -190,6 +190,38 @@ extern "C" __global__ void tf_glm_combine_shared(
   *reinterpret_cast<float4*>(o + 4) = make_float4(a[4], a[5], a[6], a[7]);
 }
 
+// Same as tf_glm_combine_shared for slots==0 (Q16 int32 ey) writing BF16 partial directly (halves pairBody partial bandwidth).
+extern "C" __global__ void tf_glm_combine_shared_bf16(
+        const void* y, int y_f32, const float* sy, const float* wts, __nv_bfloat16* out, int64_t d, int slots) {
+  (void)y_f32;
+  (void)wts;
+  (void)slots;
+  glm_pdl::enter();
+  const int64_t c = glm_glue::col8();
+  if (c >= d) return;
+  const int64_t r = blockIdx.x;
+  float a[8] = {};
+  if (sy != nullptr) glm_glue::ld8(sy + r * d + c, a);
+  const int4 a0 = *reinterpret_cast<const int4*>(static_cast<const int*>(y) + r * d + c);
+  const int4 a1 = *reinterpret_cast<const int4*>(static_cast<const int*>(y) + r * d + c + 4);
+  constexpr float INV_SCALE = 1.0f / 65536.0f;
+  a[0] += static_cast<float>(a0.x) * INV_SCALE;
+  a[1] += static_cast<float>(a0.y) * INV_SCALE;
+  a[2] += static_cast<float>(a0.z) * INV_SCALE;
+  a[3] += static_cast<float>(a0.w) * INV_SCALE;
+  a[4] += static_cast<float>(a1.x) * INV_SCALE;
+  a[5] += static_cast<float>(a1.y) * INV_SCALE;
+  a[6] += static_cast<float>(a1.z) * INV_SCALE;
+  a[7] += static_cast<float>(a1.w) * INV_SCALE;
+  uint4 ou;
+  __nv_bfloat162* oh2 = reinterpret_cast<__nv_bfloat162*>(&ou);
+  oh2[0] = __floats2bfloat162_rn(a[0], a[1]);
+  oh2[1] = __floats2bfloat162_rn(a[2], a[3]);
+  oh2[2] = __floats2bfloat162_rn(a[4], a[5]);
+  oh2[3] = __floats2bfloat162_rn(a[6], a[7]);
+  *reinterpret_cast<uint4*>(out + r * d + c) = ou;
+}
+
 // Fused combine_shared + hc_post for TP=1 decode (bit-identical to separate kernels, eliminates b.gathered & 42 launches/r).
 extern "C" __global__ void __launch_bounds__(128) tf_glm_combine_hc_post(
     const void* __restrict__ ey, int y_f32, const float* __restrict__ sy, const float* __restrict__ wts,

@@ -64,6 +64,11 @@ pub fn splitPartials(lib: *const cuda.nccl.Library, comm: cuda.nccl.Comm, side: 
     try lib.group(Direct{ .lib = lib, .comm = comm, .side = side, .x = x, .base = room, .part = part, .lo = lo, .dims = dims }, Direct.partials);
 }
 
+/// Same as `splitPartials`, exchanging BF16 partials (2 bytes/elem, half wire & DRAM traffic).
+pub fn splitPartialsBf16(lib: *const cuda.nccl.Library, comm: cuda.nccl.Comm, side: cuda.Stream, x: Relay, room: u64, part: u64, lo: usize, dims: usize) !void {
+    try lib.group(Direct{ .lib = lib, .comm = comm, .side = side, .x = x, .base = room, .part = part, .lo = lo, .dims = dims }, Direct.partialsBf16);
+}
+
 /// Split's direct exchange of a piece's glued rows (`rows_of`, bf16): each rank's own rows straight to every rank.
 pub fn splitGlued(lib: *const cuda.nccl.Library, comm: cuda.nccl.Comm, side: cuda.Stream, x: Relay, rows_of: u64, lo: usize, dims: usize) !void {
     try lib.group(Direct{ .lib = lib, .comm = comm, .side = side, .x = x, .base = rows_of, .lo = lo, .dims = dims }, Direct.glued);
@@ -91,6 +96,15 @@ const Direct = struct {
         for (0..x.world) |peer| if (peer != x.rank) {
             const theirs = x.rows(peer);
             try t.post(peer, t.part + (t.lo + theirs[0]) * t.dims * 4, (theirs[1] - theirs[0]) * t.dims, t.base + peer * own * t.dims * 4, own * t.dims, .f32);
+        };
+    }
+    fn partialsBf16(t: Direct) anyerror!void {
+        const x = t.x;
+        const mine = x.rows(x.rank);
+        const own = mine[1] - mine[0];
+        for (0..x.world) |peer| if (peer != x.rank) {
+            const theirs = x.rows(peer);
+            try t.post(peer, t.part + (t.lo + theirs[0]) * t.dims * 2, (theirs[1] - theirs[0]) * t.dims, t.base + peer * own * t.dims * 2, own * t.dims, .bf16);
         };
     }
     fn glued(t: Direct) anyerror!void {

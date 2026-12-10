@@ -41,10 +41,12 @@ pub const Kernels = struct {
     hc_post_partial_combine: cuda.Function,
     hc_post_partial_mma: cuda.Function,
     hc_post_partial_mma_tp: cuda.Function,
+    hc_post_partial_mma_tp_bf16: cuda.Function,
     hc_post_partial_mma_bf16: cuda.Function,
     hc_post_partial_combine_mma: cuda.Function,
     combine: cuda.Function,
     combine_shared: cuda.Function,
+    combine_shared_bf16: cuda.Function,
     combine_hc_post: cuda.Function,
     slice_sum: cuda.Function,
     top1: cuda.Function,
@@ -279,6 +281,13 @@ pub fn combineShared(set: Set, stream: cuda.Stream, y: u64, y_f32: bool, sy: u64
     try rows8Launch(set.glue.combine_shared, stream, &a, rows, d, .{ y, sy, out });
 }
 
+/// Same as `combineShared` for Q16 int32 `ey` (slots==0), writing BF16 partial directly (pairBody BF16 split partials).
+pub fn combineSharedBf16(set: Set, stream: cuda.Stream, y: u64, sy: u64, wts: u64, out: u64, rows: usize, d: usize) !void {
+    var a: cuda.Args = .{};
+    inline for (.{ y, @as(c_int, 1), sy, wts, out, i64of(d), @as(c_int, 0) }) |v| a.add(v);
+    try rows8Launch(set.glue.combine_shared_bf16, stream, &a, rows, d, .{ y, sy, out });
+}
+
 /// K blocks of the hyper-connection mixing dots (glue.HC_BLOCKS): fixed by the shape, like the router's slices.
 pub const hc_blocks = 16;
 
@@ -383,6 +392,37 @@ pub fn hcPostPreTpOwn(set: Set, stream: cuda.Stream, x: u64, g: u64, own_part: u
         var a: cuda.Args = .{};
         inline for (.{ xr, xr, gr, ppr, pcr, fn_w, part, i64of(d), i64of(nr), i64of(g_rs), cint(world), opr, own_rank }) |v| a.add(v);
         try cuda_pdl.launch(set.glue.hc_post_partial_mma_tp, .{ .grid = .{ .x = 4, .y = cdiv(nr, 16) }, .block = .{ .x = 256 } }, stream, &a);
+        var b: cuda.Args = .{};
+        inline for (.{ xr, part, base, scale, w, or_, xsr, pr, cr, eps, hc_eps, @as(c_int, hc_blocks), cint(iters) }) |v| b.add(v);
+        try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(nr) }, .block = .{ .x = 256 } }, stream, &b);
+    }
+}
+
+/// Same as `hcPostPreTpOwn`, reading BF16 partials from `g` [world][rows][d] and `own_part` [rows][d] (pairBody BF16 split partials).
+pub fn hcPostPreTpOwnBf16(set: Set, stream: cuda.Stream, x: u64, g: u64, own_part: u64, own_rank: c_int, prev_post: u64, prev_comb: u64, fn_w: u64, base: u64, scale: u64, norm: Norm, out: u64, xs: u64, post: u64, comb: u64, part: u64, eps: f32, hc_eps: f32, iters: usize, rows: usize, d: usize, s: usize, world: usize) !void {
+    if (d != 4096 or s != 4) return error.HcShape;
+    if (world <= 1) return hcPostPreBf16(set, stream, x, g, prev_post, prev_comb, fn_w, base, scale, norm, out, xs, post, comb, part, eps, hc_eps, iters, rows, d, s);
+    const f, const w = switch (norm) {
+        .bf16 => |p| .{ set.glue.hc_finish, p },
+        .f32 => |p| .{ set.glue.hc_finish_f32w, p },
+    };
+    const g_rs = rows * d;
+    const strip: usize = if (rows > 256) 256 else rows;
+    var r0: usize = 0;
+    while (r0 < rows) : (r0 += strip) {
+        const nr = @min(strip, rows - r0);
+        const xr = x + r0 * s * d * 2;
+        const gr = g + r0 * d * 2;
+        const opr = if (own_part != 0) own_part + r0 * d * 2 else 0;
+        const ppr = prev_post + r0 * s * 4;
+        const pcr = prev_comb + r0 * s * s * 4;
+        const or_ = out + r0 * d * 2;
+        const xsr = if (xs != 0) xs + r0 * (d / 64) * 4 else 0;
+        const pr = post + r0 * s * 4;
+        const cr = comb + r0 * s * s * 4;
+        var a: cuda.Args = .{};
+        inline for (.{ xr, xr, gr, ppr, pcr, fn_w, part, i64of(d), i64of(nr), i64of(g_rs), cint(world), opr, own_rank }) |v| a.add(v);
+        try cuda_pdl.launch(set.glue.hc_post_partial_mma_tp_bf16, .{ .grid = .{ .x = 4, .y = cdiv(nr, 16) }, .block = .{ .x = 256 } }, stream, &a);
         var b: cuda.Args = .{};
         inline for (.{ xr, part, base, scale, w, or_, xsr, pr, cr, eps, hc_eps, @as(c_int, hc_blocks), cint(iters) }) |v| b.add(v);
         try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(nr) }, .block = .{ .x = 256 } }, stream, &b);

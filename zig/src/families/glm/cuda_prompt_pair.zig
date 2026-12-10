@@ -68,6 +68,23 @@ pub fn piecesOf(e: *const Engine, b: *const fw.Buffers) ?*const fw.Pieces {
     return if (b == &p.bp) &p.pieces else null;
 }
 
+/// Balanced first-chunk size for a final pair4096 step with `rem = len - start` in `(solo_rows, pair4096_rows]`.
+/// Keeps `ra` and `rb = rem - ra` balanced (128-aligned) while respecting `min_rows`, `world`, and `dflash.WIN`.
+fn tailPairRa(start: usize, len: usize, ra_max: usize, world: usize, has_drafter: bool) ?usize {
+    if (len <= start) return null;
+    const rem = len - start;
+    if (rem <= ra_max or rem > 2 * ra_max) return null;
+    const min_rb = @max(@max(min_rows, world), if (has_drafter) @as(usize, @intCast(dflash.WIN)) else 0);
+    if (rem < min_rb + min_rows) return null;
+    const max_ra = @min(ra_max, rem - min_rb);
+    const min_ra = @max(min_rows, rem -| ra_max);
+    if (min_ra > max_ra) return null;
+    const half_aligned = ((rem / 2) / 128) * 128;
+    const ra = std.math.clamp(half_aligned, min_ra, max_ra);
+    if (ra < min_rows or ra > ra_max or rem - ra < min_rb or rem - ra > ra_max) return null;
+    return ra;
+}
+
 /// Rank 0's paired step width at `start` (0: not paired, `solo_rows`: 2x2048 pair, `pair4096_rows`: 2x4096 pair).
 pub fn pairedRows(e: *const Engine, start: usize, len: usize, from: ?engine.Resume, marks: ?engine.Marks) usize {
     if (e.pair == null or !e.settings.pair or e.settings.kv_shard.on or e.prompt_logprobs != null or e.prompt_profs[3] != null) return 0;
@@ -79,12 +96,19 @@ pub fn pairedRows(e: *const Engine, start: usize, len: usize, from: ?engine.Resu
     const no_img = if (e.images) |v| v.rowCount() == 0 else true;
     // Prefer 2x4096 paired passes on TP=2 when buffers + index ring support it (halves MoE/dense weight reads).
     if (no_img and e.bp.rows >= fw.solo_rows and ring >= fw.pair4096_rows) {
-        const ra = fw.solo_rows;
-        const next = start + ra;
-        if (next < len and len - next >= @max(min_rows, e.share.world) and !hasMarkIn(m_at, start, next)) {
-            const rb = @min(len - next, ra);
-            const taps_ok = e.drafter == null or next <= len -| @as(usize, @intCast(dflash.WIN));
-            if (taps_ok and ringsAgreeFor(base, ring, start, ra, rb)) return fw.pair4096_rows;
+        if (len > start and len - start <= fw.pair4096_rows) {
+            if (tailPairRa(start, len, fw.solo_rows, e.share.world, e.drafter != null)) |ra| {
+                const rb = len - start - ra;
+                if (!hasMarkIn(m_at, start, start + ra) and ringsAgreeFor(base, ring, start, ra, rb)) return fw.pair4096_rows;
+            }
+        } else {
+            const ra = fw.solo_rows;
+            const next = start + ra;
+            if (next < len and len - next >= @max(min_rows, e.share.world) and !hasMarkIn(m_at, start, next)) {
+                const rb = @min(len - next, ra);
+                const taps_ok = e.drafter == null or next <= len -| @as(usize, @intCast(dflash.WIN));
+                if (taps_ok and ringsAgreeFor(base, ring, start, ra, rb)) return fw.pair4096_rows;
+            }
         }
     }
     if (!takesTwo(start, len, e.share.world, m_at)) return 0;
@@ -101,9 +125,13 @@ pub fn pairedAt(e: *const Engine, start: usize, len: usize, from: ?engine.Resume
 
 /// Engine.prefillChunk of two chunks (`part`: both, then the next id): one pass, then each chunk's MTP rows and commit.
 pub fn prefill(e: *Engine, part: []const u32, start: usize, len: usize, step_rows: usize, cancel: ?engine.Cancel, marks: ?engine.Marks, split: bool) !?u32 {
-    const ra: usize = if (step_rows > fw.solo_rows) fw.solo_rows else fw.prefill_rows;
+    const ra: usize = if (step_rows > fw.solo_rows)
+        (tailPairRa(start, len, fw.solo_rows, e.share.world, e.drafter != null) orelse fw.solo_rows)
+    else
+        fw.prefill_rows;
     if (len <= start + ra or ra > e.bp.rows) return error.BadChunk;
-    const rb: usize = @min(len - start - ra, ra);
+    const rb_max: usize = if (step_rows > fw.solo_rows) fw.solo_rows else fw.prefill_rows;
+    const rb: usize = @min(len - start - ra, rb_max);
     const pair = if (e.pair) |*p| p else return error.BadChunk;
     const keep_from = len -| @as(usize, @intCast(dflash.WIN));
     if (rb < e.share.world or part.len != @min(len - start, ra + rb + 1) or (e.drafter != null and start + ra > keep_from) or e.prompt_logprobs != null) return error.BadChunk;

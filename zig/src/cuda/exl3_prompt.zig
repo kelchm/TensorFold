@@ -102,6 +102,18 @@ fn expertsFp8TcOn() bool {
     experts_fp8_tc_mode.store(mode, .monotonic);
     return mode == 2;
 }
+var experts_down_fp8_mode: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=off, 2=on
+fn expertsDownFp8On() bool {
+    const v = experts_down_fp8_mode.load(.monotonic);
+    if (v != 0) return v == 2;
+    const mode: u8 = if (std.c.getenv("TF_GLM_DOWN_FP8")) |s|
+        (if (s[0] == '0') 1 else 2)
+    else
+        2;
+    experts_down_fp8_mode.store(mode, .monotonic);
+    return mode == 2;
+}
+
 pub const Kernels = struct {
     rotate: Function,
     gateup: Function, // 4-bit gate and up
@@ -120,6 +132,7 @@ pub const Kernels = struct {
     gateup_k5_mul1: Function, // 2.5-bit mul1 gate and up (49.2 KiB dynamic SMEM)
     gateup_k5_mul1_nsx: Function, // specialized 2.5-bit mul1 non-shared-X interleaved gate/up (TBK=32, ST=4, contig Xd)
     gateup_k5_mul1_nsx_fp8: Function, // sm_121 FP8 Tensor Core (QMMA.16832) 2.5-bit mul1 non-shared-X gate/up
+    gateup_k5_mul1_nsx_fp8_xd8: Function, // same, emitting k16-permuted FP8 Xd8 + per-128-block Xd_sc
     invert_members: Function, // pos[members[first + i]] = first + i for interleaved Xgu scatter
     rot_in_interleaved: Function, // row-grouped interleaved Xgu[pos[p], 2, K] rotation
     rot_in_interleaved_fp8: Function, // single-pass k16-permuted FP8 interleaved Xgu8[pos[p], 2, K] + Xgu_sc rotation
@@ -127,6 +140,7 @@ pub const Kernels = struct {
     down_k5_mul1: Function, // 2.5-bit mul1 down
     down_k5_m1_mul1: Function, // 2.5-bit mul1 down (128 cols/CTA, MT_W=1, TBK=64)
     down_k5_m1_atomic_mul1: Function, // 2.5-bit mul1 down column-grouped atomicAdd directly into sy
+    down_k5_m1_atomic_mul1_fp8: Function, // sm_121 FP8 Tensor Core (QMMA.16832) 2.5-bit mul1 down (128 cols/CTA, 128-K fused scale, G=16)
     down_k5_m2_atomic_mul1: Function, // 2.5-bit mul1 down (256 cols/CTA, TMT=2, TBK=64, ST=3, G=8 L2-tiled sy_i32)
     pub fn resolve(mod: Module) !Kernels {
         const gu_k4 = try mod.function("tf_exl3_prompt_gu_k4");
@@ -155,6 +169,7 @@ pub const Kernels = struct {
             .gateup_k5_mul1 = gu_k5_mul1,
             .gateup_k5_mul1_nsx = try mod.function("tf_exl3_prompt_gu_k5_mul1_nsx"),
             .gateup_k5_mul1_nsx_fp8 = try mod.function("tf_exl3_prompt_gu_k5_mul1_nsx_fp8"),
+            .gateup_k5_mul1_nsx_fp8_xd8 = try mod.function("tf_exl3_prompt_gu_k5_mul1_nsx_fp8_xd8"),
             .invert_members = try mod.function("tf_exl3_prompt_invert_members"),
             .rot_in_interleaved = try mod.function("tf_exl3_prompt_rot_in_interleaved"),
             .rot_in_interleaved_fp8 = try mod.function("tf_exl3_prompt_rot_in_interleaved_fp8"),
@@ -162,6 +177,7 @@ pub const Kernels = struct {
             .down_k5_mul1 = try mod.function("tf_exl3_prompt_down_k5_mul1"),
             .down_k5_m1_mul1 = try mod.function("tf_exl3_prompt_down_k5_m1_mul1"),
             .down_k5_m1_atomic_mul1 = try mod.function("tf_exl3_prompt_down_k5_m1_atomic_mul1"),
+            .down_k5_m1_atomic_mul1_fp8 = try mod.function("tf_exl3_prompt_down_k5_m1_atomic_mul1_fp8"),
             .down_k5_m2_atomic_mul1 = try mod.function("tf_exl3_prompt_down_k5_m2_atomic_mul1"),
         };
     }
@@ -257,7 +273,11 @@ pub const Kernels = struct {
         const gu_smem: u32 = if (w.gu == 4 or (l.codebook == .mul1 and w.gu == 5)) 49152 else 0;
         const use_shx = l.codebook == .mcg and w.gu == 4 and l.shared_input and (l.dims & 63) == 0 and l.limit == 0.0 and l.act_mode == 0;
         const contig_xd: i32 = if (use_shx or use_nsx) 1 else 0;
-        if (use_fp8_gu) {
+        const use_fp8_down = use_fp8_gu and l.codebook == .mul1 and w.d == 5 and l.width <= 1024 and rows >= 1024 and (l.dims % 128) == 0 and (l.width % 128) == 0 and contig_xd == 1 and expertsDownFp8On();
+        const xd_sc_ptr: u64 = if (use_fp8_down) sc.xd + try aligned(routed_pairs * l.width) else 0;
+        if (use_fp8_down) {
+            try go(k.gateup_k5_mul1_nsx_fp8_xd8, s, .{ l.width / 128, items, 1 }, 256, e.pdl, .{ sc.xg, xgu_sc_ptr, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, xd_sc_ptr, i(l.dims), i(l.width), l.limit, skip_id, contig_xd });
+        } else if (use_fp8_gu) {
             try go(k.gateup_k5_mul1_nsx_fp8, s, .{ l.width / 128, items, 1 }, 256, e.pdl, .{ sc.xg, xgu_sc_ptr, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), l.limit, skip_id, contig_xd });
         } else if (use_nsx) {
             try go(k.gateup_k5_mul1_nsx, s, .{ l.width / 128, items, 1 }, 256, e.pdl, .{ sc.xg, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), l.limit, skip_id, contig_xd });
@@ -268,7 +288,12 @@ pub const Kernels = struct {
             try goSmem(gu_fn, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id });
         }
         if (zero_sy) try s.d.check(s.d.api.cuMemsetD32Async(sy, 0, rows * l.dims, s.handle), "cuMemsetD32Async");
-        if (l.codebook == .mul1 and w.d == 5 and (l.dims % 256) == 0) {
+        if (use_fp8_down) {
+            const total_cb = l.dims / 128;
+            const groups: usize = if ((total_cb % 16) == 0) 16 else if ((total_cb % 8) == 0) 8 else 1;
+            const cb_per_g: usize = total_cb / groups;
+            try go(k.down_k5_m1_atomic_mul1_fp8, s, .{ cb_per_g, items, groups }, 256, e.pdl, .{ sc.xd, xd_sc_ptr, l.down, p.items, p.counts, p.members, l.svh_d, wts, sy, i(l.width), i(l.dims), i(sc.slots), i(cb_per_g), skip_id, contig_xd });
+        } else if (l.codebook == .mul1 and w.d == 5 and (l.dims % 256) == 0) {
             const total_cb2 = l.dims / 256;
             // TP=1 (width=1536): G=1 avoids 8x Xd DRAM re-reads at rows=4096.
             // TP>=2 (width<=1024): half-size Xd stays L2-hot, so G=8 cuts atomic contention & improves tile reuse (-35 ms/2K, bit-exact).

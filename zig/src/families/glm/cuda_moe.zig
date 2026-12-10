@@ -154,3 +154,12 @@ pub fn fillAtomicEyOnly(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, l
     const n = hi - lo;
     try glue.combineShared(k.set, stream, s.ey + lo * d * 4, true, 0, s.wts, out, n, d, 0);
 }
+
+/// Same as `fillAtomicEyOnly`, writing BF16 partial directly (pairBody BF16 split partials).
+pub fn fillAtomicEyOnlyBf16(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, lo: usize, hi: usize, out: u64) !void {
+    const stamp = prof_mod.span(k.prof, stream, .shared_expert);
+    defer stamp.end();
+    const d = l.routed.dims;
+    const n = hi - lo;
+    try glue.combineSharedBf16(k.set, stream, s.ey + lo * d * 4, 0, s.wts, out, n, d);
+}

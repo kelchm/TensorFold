@@ -424,19 +424,33 @@ pub fn exl3AtomicSyOn() bool {
 
     /// forward.out_proj's fill of rows lo..hi at a site of layer `l` into `out` (this rank's rows of a piece).
     pub fn fillRows(f: *const Forward, r: Rank, l: weights.Layer, site: Site, lo: usize, hi: usize, total_rows: usize, out: u64) !void {
+        return f.fillRowsWide(r, l, site, lo, hi, total_rows, out, true);
+    }
+
+    pub fn canFillBf16(f: *const Forward, l: weights.Layer, site: Site, total_rows: usize, prefill: bool) bool {
+        return switch (site) {
+            .mixer => true,
+            .ffn => switch (l.ffn) {
+                .dense => true,
+                .moe => f.useSharedInFfn(l, total_rows, prefill),
+            },
+        };
+    }
+
+    pub fn fillRowsWide(f: *const Forward, r: Rank, l: weights.Layer, site: Site, lo: usize, hi: usize, total_rows: usize, out: u64, wide: bool) !void {
         const stamp = prof_mod.span(f.prof, f.stream, .output_projection);
         defer stamp.end();
         const c = &r.w.config;
         const b = r.b;
         switch (site) {
             .mixer => switch (l.mixer) {
-                .kda => |k| try kda_block.fill(f.set(), f.stream, k, b.kda, lo, hi, out),
-                .mla => |a| try dsa_block.fill(f.set(), f.stream, a, b.dsa, lo, hi, out),
+                .kda => |k| try kda_block.fillOut(f.set(), f.stream, k, b.kda, lo, hi, out, wide),
+                .mla => |a| try dsa_block.fillOut(f.set(), f.stream, a, b.dsa, lo, hi, out, wide),
             },
             .ffn => switch (l.ffn) {
-                .dense => |m| try mlp.fill(f.mlpKernels(), f.stream, m, b.dense, lo, hi, b.prefill, out),
+                .dense => |m| try mlp.fillOut(f.mlpKernels(), f.stream, m, b.dense, lo, hi, b.prefill, out, wide),
                 .moe => |m| if (f.useSharedInFfn(l, total_rows, b.prefill))
-                    try moe.fillAtomicEyOnly(f.moeKernels(), f.stream, m, b.moe, lo, hi, out)
+                    (if (wide) try moe.fillAtomicEyOnly(f.moeKernels(), f.stream, m, b.moe, lo, hi, out) else try moe.fillAtomicEyOnlyBf16(f.moeKernels(), f.stream, m, b.moe, lo, hi, out))
                 else if (usePiecedAtomicSy(l, total_rows, b.prefill))
                     try moe.fillAtomic(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, lo, hi, out)
                 else
@@ -494,6 +508,14 @@ pub fn exl3AtomicSyOn() bool {
         try glue.hcPostPreTpOwn(f.set(), f.stream, b.x + lo * S * D * 2, g, own_part, own_rank, b.post + lo * S * 4, b.comb + lo * S * S * 4, hc.fn_w, hc.base, hc.scale, norm, b.normed + lo * D * 2, b.xs + lo * (D / 64) * 4, b.post + lo * S * 4, b.comb + lo * S * S * 4, b.hcpart, c.eps, c.hc_eps, c.sinkhorn, hi - lo, D, S, r.w.share.world);
     }
 
+    fn postPreRowsBf16(f: *const Forward, r: Rank, g: u64, own_part: u64, own_rank: c_int, hc: weights.Hc, norm: glue.Norm, lo: usize, hi: usize) !void {
+        const c = &r.w.config;
+        const b = r.b;
+        const S: usize = c.hc;
+        const D: usize = c.hidden;
+        try glue.hcPostPreTpOwnBf16(f.set(), f.stream, b.x + lo * S * D * 2, g, own_part, own_rank, b.post + lo * S * 4, b.comb + lo * S * S * 4, hc.fn_w, hc.base, hc.scale, norm, b.normed + lo * D * 2, b.xs + lo * (D / 64) * 4, b.post + lo * S * 4, b.comb + lo * S * S * 4, b.hcpart, c.eps, c.hc_eps, c.sinkhorn, hi - lo, D, S, r.w.share.world);
+    }
+
     /// Whether `glueRows` takes the fused `postPreRows` path (safe to skip rank's own partial D2D copy).
     pub fn canGlueZeroCopy(f: *const Forward, j: usize, site: Site, nr: usize) bool {
         const c = &f.ranks[0].w.config;
@@ -519,6 +541,14 @@ pub fn exl3AtomicSyOn() bool {
         if (site == .mixer) return f.preRows(r, layers[j].ffn_hc, layers[j].post_norm, lo, hi);
         if (j + 1 < layers.len) return f.preRows(r, layers[j + 1].attn_hc, layers[j + 1].in_norm, lo, hi);
         try glue.streamMean(f.set(), f.stream, r.b.x + lo * c.hc * c.hidden * 2, r.b.hidden + lo * c.hidden * 2, hi - lo, c.hidden, c.hc);
+    }
+
+    pub fn glueRowsOwnBf16(f: *const Forward, r: Rank, j: usize, site: Site, lo: usize, hi: usize, g: u64, own_part: u64, own_rank: c_int) !void {
+        const stamp = prof_mod.span(f.prof, f.stream, .glue);
+        defer stamp.end();
+        const layers = r.w.layers;
+        if (site == .mixer) return f.postPreRowsBf16(r, g, own_part, own_rank, layers[j].ffn_hc, layers[j].post_norm, lo, hi);
+        return f.postPreRowsBf16(r, g, own_part, own_rank, layers[j + 1].attn_hc, layers[j + 1].in_norm, lo, hi);
     }
 
     const gluePieces = @import("cuda_forward_pieces.zig").gluePieces;

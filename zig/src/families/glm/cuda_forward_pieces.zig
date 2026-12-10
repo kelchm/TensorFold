@@ -207,6 +207,19 @@ pub fn partialsOpt(f: *const Forward, p: *const Pieces, lo: usize, n: usize, spl
     }
 }
 
+/// Zero-copy split BF16 partial exchange on `p.side` (direct NCCL send/recv, half wire & DRAM bandwidth).
+pub fn partialsOptBf16(f: *const Forward, p: *const Pieces, lo: usize, n: usize) !void {
+    const D = f.ranks[0].w.config.hidden;
+    const world = f.ranks[0].w.share.world;
+    const x = switch (f.exchange) {
+        .local => return error.BadPair,
+        .nccl => |x| x,
+    };
+    const r = f.ranks[0];
+    const plan: relay.Relay = .{ .world = world, .rank = r.w.share.rank, .n = n };
+    try relay.splitPartialsBf16(x.lib, x.comm, p.side, plan, room(r, lo), r.b.part, lo, D);
+}
+
 /// A split piece's glued rows (normed, or hidden after the last layer) to every rank on the side stream.
 pub fn shareGlued(f: *const Forward, p: *const Pieces, lo: usize, n: usize, last: bool) !void {
     const D: usize = f.ranks[0].w.config.hidden;
