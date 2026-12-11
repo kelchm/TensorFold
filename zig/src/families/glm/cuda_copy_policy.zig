@@ -5,6 +5,9 @@ const engine = @import("cuda_engine.zig");
 /// With DFlash2: a window's ms by rows on two GB10s (EXL3, TF_GLM_PROF: 86 to 107 ms at 5 to 8), shared as glm_cuda's.
 pub const window_costs = costTable(@import("cuda_forward.zig").window_rows, 52.0, 6.8);
 pub const shared_costs = costTable(engine.shared_rows, 76.0, 4.1);
+/// On one GB10 (TP=1, EXL3 2.33bpw): measured ~62 ms at 1 row, +7.2 ms/row (routed experts bandwidth-bound).
+pub const window_costs_tp1 = costTable(@import("cuda_forward.zig").window_rows, 62.0, 7.2);
+pub const shared_costs_tp1 = costTable(engine.shared_rows, 62.0, 6.0);
 
 fn costTable(comptime n: usize, comptime one: f64, comptime row: f64) [n]lanes.config.Cost {
     var c: [n]lanes.config.Cost = undefined;
@@ -21,8 +24,8 @@ pub fn apply(base: lanes.Model, enabled: bool, measured: bool) lanes.Model {
     m.copy_match = 4;
     m.own_copy_rates = true;
     m.plain_guard = true;
-    if (!measured) m.window_costs = &window_costs;
-    if (!measured) m.shared_costs = &shared_costs;
+    if (!measured and m.window_costs.len == 0) m.window_costs = &window_costs;
+    if (!measured and m.shared_costs.len == 0) m.shared_costs = &shared_costs;
     m.window_costs_lone = false; // every copy pays for its rows, in shared rounds too
     m.shared_drafts = 0;
     // Keep head confidence in the backend's probabilities so every copy still pays its target-window cost.
