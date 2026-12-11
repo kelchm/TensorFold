@@ -91,6 +91,17 @@ fn go(f: Function, s: Stream, grid: [3]usize, threads: u32, pdl: bool, values: a
 fn i(n: usize) i32 {
     return @intCast(n);
 }
+var experts_fp8_tc_mode: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=off, 2=on
+fn expertsFp8TcOn() bool {
+    const v = experts_fp8_tc_mode.load(.monotonic);
+    if (v != 0) return v == 2;
+    const mode: u8 = if (std.c.getenv("TF_GLM_EXPERTS_FP8_TC")) |s|
+        (if (s[0] == '0') 1 else 2)
+    else
+        2;
+    experts_fp8_tc_mode.store(mode, .monotonic);
+    return mode == 2;
+}
 pub const Kernels = struct {
     rotate: Function,
     gateup: Function, // 4-bit gate and up
@@ -108,8 +119,10 @@ pub const Kernels = struct {
     down_k4_m1_atomic_mul1: Function, // 2-bit mul1 down column-grouped atomicAdd directly into sy
     gateup_k5_mul1: Function, // 2.5-bit mul1 gate and up (49.2 KiB dynamic SMEM)
     gateup_k5_mul1_nsx: Function, // specialized 2.5-bit mul1 non-shared-X interleaved gate/up (TBK=32, ST=4, contig Xd)
+    gateup_k5_mul1_nsx_fp8: Function, // sm_121 FP8 Tensor Core (QMMA.16832) 2.5-bit mul1 non-shared-X gate/up
     invert_members: Function, // pos[members[first + i]] = first + i for interleaved Xgu scatter
     rot_in_interleaved: Function, // row-grouped interleaved Xgu[pos[p], 2, K] rotation
+    rot_in_interleaved_fp8: Function, // single-pass k16-permuted FP8 interleaved Xgu8[pos[p], 2, K] + Xgu_sc rotation
     down_k5_mul1: Function, // 2.5-bit mul1 down
     down_k5_m1_mul1: Function, // 2.5-bit mul1 down (128 cols/CTA, MT_W=1, TBK=64)
     down_k5_m1_atomic_mul1: Function, // 2.5-bit mul1 down column-grouped atomicAdd directly into sy
@@ -140,8 +153,10 @@ pub const Kernels = struct {
             .down_k4_m1_atomic_mul1 = try mod.function("tf_exl3_prompt_down_k4_m1_atomic_mul1"),
             .gateup_k5_mul1 = gu_k5_mul1,
             .gateup_k5_mul1_nsx = try mod.function("tf_exl3_prompt_gu_k5_mul1_nsx"),
+            .gateup_k5_mul1_nsx_fp8 = try mod.function("tf_exl3_prompt_gu_k5_mul1_nsx_fp8"),
             .invert_members = try mod.function("tf_exl3_prompt_invert_members"),
             .rot_in_interleaved = try mod.function("tf_exl3_prompt_rot_in_interleaved"),
+            .rot_in_interleaved_fp8 = try mod.function("tf_exl3_prompt_rot_in_interleaved_fp8"),
             .down_k5_mul1 = try mod.function("tf_exl3_prompt_down_k5_mul1"),
             .down_k5_m1_mul1 = try mod.function("tf_exl3_prompt_down_k5_m1_mul1"),
             .down_k5_m1_atomic_mul1 = try mod.function("tf_exl3_prompt_down_k5_m1_atomic_mul1"),
@@ -163,7 +178,12 @@ pub const Kernels = struct {
         try router.route(s, picks, pairs, route_count, tile, p);
         const items = grouped.maxItems(routed_pairs, route_count, tile);
         const use_nsx = useNsx(l, sc.slots, skip_shared);
-        if (use_nsx) {
+        const use_fp8_gu = use_nsx and rows >= 128 and l.dims <= 8192 and expertsFp8TcOn();
+        const xgu_sc_ptr: u64 = if (use_fp8_gu) sc.xg + try aligned(routed_pairs * 2 * l.dims) else 0;
+        if (use_fp8_gu) {
+            try go(k.invert_members, s, .{ items, 1, 1 }, 64, e.pdl, .{ p.items, p.counts, p.members, p.rank });
+            try go(k.rot_in_interleaved_fp8, s, .{ sc.slots - 1, rows, 1 }, 256, e.pdl, .{ x, i(stride), picks, i(sc.slots), p.rank, l.suh_g, l.suh_u, sc.xg, xgu_sc_ptr, i(l.dims), i(sc.slots - 1), i(l.experts) });
+        } else if (use_nsx) {
             try go(k.invert_members, s, .{ items, 1, 1 }, 64, e.pdl, .{ p.items, p.counts, p.members, p.rank });
             try go(k.rot_in_interleaved, s, .{ l.dims / 128, rows, 1 }, 256, e.pdl, .{ x, i(stride), picks, i(sc.slots), p.rank, l.suh_g, l.suh_u, sc.xg, i(l.dims), i(sc.slots - 1), i(l.experts) });
         } else if (l.shared_input) {
@@ -177,7 +197,9 @@ pub const Kernels = struct {
         const use_shx = l.codebook == .mcg and w.gu == 4 and l.shared_input and (l.dims & 63) == 0 and l.limit == 0.0 and l.act_mode == 0;
         const use_m1 = ((l.codebook == .mcg and w.d == 6) or (l.codebook == .mul1 and (w.d == 4 or w.d == 5))) and (l.width & 63) == 0;
         const contig_xd: i32 = if ((use_shx or use_nsx) and use_m1) 1 else 0;
-        if (use_nsx) {
+        if (use_fp8_gu) {
+            try go(k.gateup_k5_mul1_nsx_fp8, s, .{ l.width / 128, items, 1 }, 256, e.pdl, .{ sc.xg, xgu_sc_ptr, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), l.limit, skip_id, contig_xd });
+        } else if (use_nsx) {
             try go(k.gateup_k5_mul1_nsx, s, .{ l.width / 128, items, 1 }, 256, e.pdl, .{ sc.xg, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), l.limit, skip_id, contig_xd });
         } else if (use_shx) {
             try goSmem(k.gateup_k4_shx, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(sc.slots), skip_id, contig_xd });
@@ -207,7 +229,12 @@ pub const Kernels = struct {
         try router.route(s, picks, pairs, route_count, tile, p);
         const items = grouped.maxItems(routed_pairs, route_count, tile);
         const use_nsx = useNsx(l, sc.slots, skip_shared);
-        if (use_nsx) {
+        const use_fp8_gu = use_nsx and rows >= 128 and l.dims <= 8192 and expertsFp8TcOn();
+        const xgu_sc_ptr: u64 = if (use_fp8_gu) sc.xg + try aligned(routed_pairs * 2 * l.dims) else 0;
+        if (use_fp8_gu) {
+            try go(k.invert_members, s, .{ items, 1, 1 }, 64, e.pdl, .{ p.items, p.counts, p.members, p.rank });
+            try go(k.rot_in_interleaved_fp8, s, .{ sc.slots - 1, rows, 1 }, 256, e.pdl, .{ x, i(stride), picks, i(sc.slots), p.rank, l.suh_g, l.suh_u, sc.xg, xgu_sc_ptr, i(l.dims), i(sc.slots - 1), i(l.experts) });
+        } else if (use_nsx) {
             try go(k.invert_members, s, .{ items, 1, 1 }, 64, e.pdl, .{ p.items, p.counts, p.members, p.rank });
             try go(k.rot_in_interleaved, s, .{ l.dims / 128, rows, 1 }, 256, e.pdl, .{ x, i(stride), picks, i(sc.slots), p.rank, l.suh_g, l.suh_u, sc.xg, i(l.dims), i(sc.slots - 1), i(l.experts) });
         } else if (l.shared_input) {
@@ -220,7 +247,9 @@ pub const Kernels = struct {
         const gu_smem: u32 = if (w.gu == 4 or (l.codebook == .mul1 and w.gu == 5)) 49152 else 0;
         const use_shx = l.codebook == .mcg and w.gu == 4 and l.shared_input and (l.dims & 63) == 0 and l.limit == 0.0 and l.act_mode == 0;
         const contig_xd: i32 = if (use_shx or use_nsx) 1 else 0;
-        if (use_nsx) {
+        if (use_fp8_gu) {
+            try go(k.gateup_k5_mul1_nsx_fp8, s, .{ l.width / 128, items, 1 }, 256, e.pdl, .{ sc.xg, xgu_sc_ptr, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), l.limit, skip_id, contig_xd });
+        } else if (use_nsx) {
             try go(k.gateup_k5_mul1_nsx, s, .{ l.width / 128, items, 1 }, 256, e.pdl, .{ sc.xg, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), l.limit, skip_id, contig_xd });
         } else if (use_shx) {
             try goSmem(k.gateup_k4_shx, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(sc.slots), skip_id, contig_xd });
