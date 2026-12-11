@@ -134,7 +134,8 @@ __device__ void chunks_wide(const __nv_bfloat16* qa, const __nv_bfloat16* lc, co
     for (int j = 0; j < 8; ++j)
       for (int e = 0; e < 4; ++e) o[i][j][e] = 0.0f;
   const int64_t end_k = sparse ? n : (limit + 1);
-  const int tiles_live = live ? (int)((min(start + (int64_t)CH, end_k) - start + KT - 1) / KT) : 0;
+  const int64_t chunk_end = (sparse && blockIdx.z + 1 == gridDim.z) ? end_k : min(start + (int64_t)CH, end_k);
+  const int tiles_live = live ? (int)((chunk_end - start + KT - 1) / KT) : 0;
   if (tiles_live > 0) {
     for (int idx = t; idx < HB * (KW / 8); idx += blockDim.x) {
       const int hd = idx / (KW / 8), u = idx % (KW / 8);
@@ -352,7 +353,8 @@ __device__ void chunks_64_fp8_paged(const __nv_bfloat16* qa, const unsigned char
 #pragma unroll
       for (int e = 0; e < 4; ++e) o[i][j][e] = 0.0f;
   const int64_t end_k = sparse ? n : (limit + 1);
-  const int tiles_live = live ? (int)((min(start + (int64_t)CH, end_k) - start + KT64 - 1) / KT64) : 0;
+  const int64_t chunk_end = (sparse && blockIdx.z + 1 == gridDim.z) ? end_k : min(start + (int64_t)CH, end_k);
+  const int tiles_live = live ? (int)((chunk_end - start + KT64 - 1) / KT64) : 0;
   if (tiles_live > 0) {
     for (int idx = t; idx < HB * (KW / 8); idx += 512) {
       const int hd = idx / (KW / 8), u = idx % (KW / 8);

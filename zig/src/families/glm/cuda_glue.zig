@@ -234,7 +234,7 @@ pub fn combine(set: Set, stream: cuda.Stream, y: u64, y_f32: bool, wts: u64, out
     try rows8Launch(set.glue.combine, stream, &a, rows, d, .{ y, out });
 }
 
-/// glue.combine + shared slot read directly from sy (fp32 [rows][d]): skips tf_glm_put_slot copy.
+/// glue.combine + shared slot read directly from sy (fp32 [rows][d]): skips tf_glm_put_slot copy, bit-identical!
 pub fn combineShared(set: Set, stream: cuda.Stream, y: u64, y_f32: bool, sy: u64, wts: u64, out: u64, rows: usize, d: usize, slots: usize) !void {
     var a: cuda.Args = .{};
     inline for (.{ y, @as(c_int, @intFromBool(y_f32)), sy, wts, out, i64of(d), cint(slots) }) |v| a.add(v);
@@ -254,7 +254,7 @@ pub fn hcPre(set: Set, stream: cuda.Stream, x: u64, fn_w: u64, base: u64, scale:
     if (d != 4096 or s != 4) return error.HcShape;
     var a: cuda.Args = .{};
     inline for (.{ x, fn_w, part, i64of(s * d), @as(c_int, hc_blocks) }) |v| a.add(v);
-    // Decode windows: rows in [4..16] read fn once on 48 CTAs (grid 16x3); small rows use hc_partial8; prompts 4 rows/CTA.
+    // Decode windows: rows in [4..16] read fn once on 48 CTAs (grid 16x3); rows < 4 stay on hc_partial8 (bit-identical).
     if (rows >= 4 and rows <= 16) {
         a.add(cint(rows));
         try cuda_pdl.launch(set.glue.hc_partial_dec, .{ .grid = .{ .x = hc_blocks, .y = 3 }, .block = .{ .x = 1024 } }, stream, &a);
@@ -282,42 +282,73 @@ fn hcMmaOn() bool {
     return on;
 }
 
-/// Fused hc_post + hc_pre for TP=1 prefill (world==1, S=4, D=4096): skips redundant global reads of x in hc_partial.
+/// Fused hc_post + hc_pre for TP=1 prefill (world==1, S=4, D=4096): 384-row strips keep 12 MiB xout hot in GB10 L2 for hc_finish.
 pub fn hcPostPre(set: Set, stream: cuda.Stream, x: u64, g: u64, prev_post: u64, prev_comb: u64, fn_w: u64, base: u64, scale: u64, norm: Norm, out: u64, xs: u64, post: u64, comb: u64, part: u64, eps: f32, hc_eps: f32, iters: usize, rows: usize, d: usize, s: usize) !void {
     if (d != 4096 or s != 4) return error.HcShape;
-    var a: cuda.Args = .{};
-    inline for (.{ x, x, g, prev_post, prev_comb, fn_w, part, i64of(d), i64of(rows) }) |v| a.add(v);
-    if (rows >= 64 and hcMmaOn()) {
-        try cuda_pdl.launch(set.glue.hc_post_partial_mma, .{ .grid = .{ .x = 4, .y = cdiv(rows, 16) }, .block = .{ .x = 256 } }, stream, &a);
-    } else {
-        try cuda_pdl.launch(set.glue.hc_post_partial, .{ .grid = .{ .x = 4, .y = cdiv(rows, 4) }, .block = .{ .x = 128 } }, stream, &a);
-    }
     const f, const w = switch (norm) {
         .bf16 => |p| .{ set.glue.hc_finish, p },
         .f32 => |p| .{ set.glue.hc_finish_f32w, p },
     };
-    var b: cuda.Args = .{};
-    inline for (.{ x, part, base, scale, w, out, xs, post, comb, eps, hc_eps, @as(c_int, hc_blocks), cint(iters) }) |v| b.add(v);
-    try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, stream, &b);
+    const mma = rows >= 64 and hcMmaOn();
+    const strip: usize = if (mma and rows > 384) 384 else rows;
+    var r0: usize = 0;
+    while (r0 < rows) : (r0 += strip) {
+        const nr = @min(strip, rows - r0);
+        const xr = x + r0 * s * d * 2;
+        const gr = g + r0 * d * 4;
+        const ppr = prev_post + r0 * s * 4;
+        const pcr = prev_comb + r0 * s * s * 4;
+        const or_ = out + r0 * d * 2;
+        const xsr = if (xs != 0) xs + r0 * (d / 64) * 4 else 0;
+        const pr = post + r0 * s * 4;
+        const cr = comb + r0 * s * s * 4;
+        var a: cuda.Args = .{};
+        inline for (.{ xr, xr, gr, ppr, pcr, fn_w, part, i64of(d), i64of(nr) }) |v| a.add(v);
+        if (mma) {
+            try cuda_pdl.launch(set.glue.hc_post_partial_mma, .{ .grid = .{ .x = 4, .y = cdiv(nr, 16) }, .block = .{ .x = 256 } }, stream, &a);
+        } else {
+            try cuda_pdl.launch(set.glue.hc_post_partial, .{ .grid = .{ .x = 4, .y = cdiv(nr, 4) }, .block = .{ .x = 128 } }, stream, &a);
+        }
+        var b: cuda.Args = .{};
+        inline for (.{ xr, part, base, scale, w, or_, xsr, pr, cr, eps, hc_eps, @as(c_int, hc_blocks), cint(iters) }) |v| b.add(v);
+        try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(nr) }, .block = .{ .x = 256 } }, stream, &b);
+    }
 }
 
-/// Fused combineShared + hc_post + hc_pre for TP=1 MoE prefill: computes branch in registers from ey + sy + wts.
+/// Fused combineShared + hc_post + hc_pre for TP=1 MoE prefill: 384-row L2-hot strips keep xout hot in GB10 L2.
 pub fn hcPostPreCombine(set: Set, stream: cuda.Stream, x: u64, ey: u64, y_f32: bool, sy: u64, wts: u64, slots: usize, prev_post: u64, prev_comb: u64, fn_w: u64, base: u64, scale: u64, norm: Norm, out: u64, xs: u64, post: u64, comb: u64, part: u64, eps: f32, hc_eps: f32, iters: usize, rows: usize, d: usize, s: usize) !void {
     if (d != 4096 or s != 4) return error.HcShape;
-    var a: cuda.Args = .{};
-    inline for (.{ x, x, ey, @as(c_int, @intFromBool(y_f32)), sy, wts, cint(slots), prev_post, prev_comb, fn_w, part, i64of(d), i64of(rows) }) |v| a.add(v);
-    if (rows >= 64 and hcMmaOn()) {
-        try cuda_pdl.launch(set.glue.hc_post_partial_combine_mma, .{ .grid = .{ .x = 4, .y = cdiv(rows, 16) }, .block = .{ .x = 256 } }, stream, &a);
-    } else {
-        try cuda_pdl.launch(set.glue.hc_post_partial_combine, .{ .grid = .{ .x = 4, .y = cdiv(rows, 4) }, .block = .{ .x = 128 } }, stream, &a);
-    }
     const f, const w = switch (norm) {
         .bf16 => |p| .{ set.glue.hc_finish, p },
         .f32 => |p| .{ set.glue.hc_finish_f32w, p },
     };
-    var b: cuda.Args = .{};
-    inline for (.{ x, part, base, scale, w, out, xs, post, comb, eps, hc_eps, @as(c_int, hc_blocks), cint(iters) }) |v| b.add(v);
-    try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, stream, &b);
+    const mma = rows >= 64 and hcMmaOn();
+    const strip: usize = if (mma and rows > 384) 384 else rows;
+    const ey_eb: usize = if (y_f32) 4 else 2;
+    var r0: usize = 0;
+    while (r0 < rows) : (r0 += strip) {
+        const nr = @min(strip, rows - r0);
+        const xr = x + r0 * s * d * 2;
+        const eyr = ey + r0 * slots * d * ey_eb;
+        const syr = sy + r0 * d * 4;
+        const wtsr = wts + r0 * slots * 4;
+        const ppr = prev_post + r0 * s * 4;
+        const pcr = prev_comb + r0 * s * s * 4;
+        const or_ = out + r0 * d * 2;
+        const xsr = if (xs != 0) xs + r0 * (d / 64) * 4 else 0;
+        const pr = post + r0 * s * 4;
+        const cr = comb + r0 * s * s * 4;
+        var a: cuda.Args = .{};
+        inline for (.{ xr, xr, eyr, @as(c_int, @intFromBool(y_f32)), syr, wtsr, cint(slots), ppr, pcr, fn_w, part, i64of(d), i64of(nr) }) |v| a.add(v);
+        if (mma) {
+            try cuda_pdl.launch(set.glue.hc_post_partial_combine_mma, .{ .grid = .{ .x = 4, .y = cdiv(nr, 16) }, .block = .{ .x = 256 } }, stream, &a);
+        } else {
+            try cuda_pdl.launch(set.glue.hc_post_partial_combine, .{ .grid = .{ .x = 4, .y = cdiv(nr, 4) }, .block = .{ .x = 128 } }, stream, &a);
+        }
+        var b: cuda.Args = .{};
+        inline for (.{ xr, part, base, scale, w, or_, xsr, pr, cr, eps, hc_eps, @as(c_int, hc_blocks), cint(iters) }) |v| b.add(v);
+        try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(nr) }, .block = .{ .x = 256 } }, stream, &b);
+    }
 }
 
 /// Fused combineShared + hc_post for TP=1 decode (world==1, S=4): skips b.gathered write/read & 42 launches/round.

@@ -90,7 +90,7 @@ pub fn sharedBytesStages(bits: u8, bm: usize, stages: usize) u32 {
 }
 
 pub fn sharedBytes(bits: u8, bm: usize) u32 {
-    const stages: usize = if (bits == 8 and bm == 16) 5 else if (bits == 8 and bm == 32) 4 else 3;
+    const stages: usize = if (bits == 8 and (bm == 16 or bm == 32)) 4 else 3;
     return sharedBytesStages(bits, bm, stages);
 }
 
@@ -137,9 +137,27 @@ pub fn matmul(k: *const Kernels, s: cuda.Stream, x: u64, ldx: usize, w: Tiled, o
         const row_blocks: u32 = @intCast((rows + bm - 1) / bm);
         if (big) {
             if (w.bits == 8) {
-                const rb64: u32 = @intCast((rows + 63) / 64);
+                // Keep each M-strip's X input <= 16 MiB so ROWS_FIRST 64x128 stays hot in GB10's 24 MiB L2 (diff=0).
+                const strip_m: usize = @max(@as(usize, 64), ((16 * 1024 * 1024) / (w.k * 2)) & ~@as(usize, 63));
                 const cb128: u32 = @intCast((w.n + 127) / 128);
-                try cuda.launch.launch(k.prompt8_64x128, .{ .grid = .{ .x = rb64, .y = cb128 }, .block = .{ .x = 256 }, .shared = prompt8_64x128_smem, .pdl = k.pdl }, s, &a);
+                var s0: usize = 0;
+                while (s0 < rows) : (s0 += strip_m) {
+                    const nr = @min(strip_m, rows - s0);
+                    const rb64: u32 = @intCast((nr + 63) / 64);
+                    var sa: cuda.Args = .{};
+                    sa.add(x + (done + s0) * ldx * 2);
+                    sa.add(@as(c_longlong, @intCast(ldx)));
+                    sa.add(w.w);
+                    sa.add(w.s);
+                    sa.add(o + s0 * w.n * @as(usize, if (wide) 4 else 2));
+                    sa.add(part);
+                    sa.add(@as(c_int, @intFromBool(wide)));
+                    sa.add(@as(c_int, @intCast(nr)));
+                    sa.add(@as(c_int, @intCast(w.n)));
+                    sa.add(@as(c_int, @intCast(w.k)));
+                    sa.add(@as(c_int, 1));
+                    try cuda.launch.launch(k.prompt8_64x128, .{ .grid = .{ .x = rb64, .y = cb128 }, .block = .{ .x = 256 }, .shared = prompt8_64x128_smem, .pdl = k.pdl }, s, &sa);
+                }
             } else {
                 const f = if (wi == 0) k.prompt else k.packed_prompt[wi - 1];
                 const sb = if (wi == 0) smem(128) else sharedBytesStages(w.bits, 128, 2);

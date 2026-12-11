@@ -135,6 +135,20 @@ __device__ __forceinline__ void tmain(const half* __restrict__ X0, const half* _
             if (w_live[u]) cp_async16(wdst + w_dst_off[u], w_src_base[u] + w_off, true);
         }
     };
+    // Hoist lane_start<K2> once per thread (constant across all chunks/kk/i).
+    int lword, loff;
+    lane_start<K2>(lane, lword, loff);
+    auto dec_tile = [&](const uint32_t* tile, uint32_t (&ai)[4]) {
+        uint32_t w[lane_words<K2>()];
+#pragma unroll
+        for (int ii = 0; ii < lane_words<K2>(); ++ii) {
+            const int idx = lword + ii;
+            w[ii] = tile[idx >= TW ? idx - TW : idx];
+        }
+        uint32_t b0[2], b1[2];
+        decode_lane<K2, CB_MCG>(w, lane, b0, b1);
+        ai[0] = b0[0]; ai[1] = b1[0]; ai[2] = b0[1]; ai[3] = b1[1];
+    };
 #pragma unroll
     for (int c = 0; c < TSTAGES_ - 1; ++c) {
         if (c < chunks) load(c);
@@ -148,29 +162,51 @@ __device__ __forceinline__ void tmain(const half* __restrict__ X0, const half* _
         const half* base = stage + (size_t)(c % TSTAGES_) * SH;
         const half* xs = base + (size_t)(XR == TPM ? 0 : mat) * TPM * TXS_;
         const uint32_t* ws = reinterpret_cast<const uint32_t*>(base + (size_t)XR * TXS_);
+        if (nblocks == TPM / 16) {
 #pragma unroll
-        for (int kk = 0; kk < TKT_; ++kk) {
-            uint32_t rx[TPM / 16][4];
+            for (int kk = 0; kk < TKT_; ++kk) {
+                uint32_t rx[TPM / 16][4];
 #pragma unroll
-            for (int jb = 0; jb < TPM / 16; ++jb) {
-                if (jb < nblocks) {
+                for (int jb = 0; jb < TPM / 16; ++jb) {
                     const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
                     const int ch = kk * 2 + ((lane >> 3) & 1);
                     const int sc = (TBK_ == 64) ? (ch ^ (row & 7)) : ch;
                     ldmatrix4(rx[jb], xs + (size_t)row * TXS_ + sc * 8);
                 }
-            }
 #pragma unroll
-            for (int i = 0; i < TMT; ++i) {
-                uint32_t b0[2], b1[2];
-                decode_tile_p<K2>(ws + ((size_t)(warp * TMT + i) * TKT_ + kk) * TW, lane, b0, b1);
-                const uint32_t ai[4] = {b0[0], b1[0], b0[1], b1[1]};
+                for (int i = 0; i < TMT; ++i) {
+                    uint32_t ai[4];
+                    dec_tile(ws + ((size_t)(warp * TMT + i) * TKT_ + kk) * TW, ai);
+#pragma unroll
+                    for (int jb = 0; jb < TPM / 16; ++jb) {
+                        qmm_frag::mma_f16(acc[i][2 * jb], ai, rx[jb][0], rx[jb][1]);
+                        qmm_frag::mma_f16(acc[i][2 * jb + 1], ai, rx[jb][2], rx[jb][3]);
+                    }
+                }
+            }
+        } else {
+#pragma unroll
+            for (int kk = 0; kk < TKT_; ++kk) {
+                uint32_t rx[TPM / 16][4];
 #pragma unroll
                 for (int jb = 0; jb < TPM / 16; ++jb) {
                     if (jb < nblocks) {
-                        const uint32_t bl[2] = {rx[jb][0], rx[jb][1]}, bh[2] = {rx[jb][2], rx[jb][3]};
-                        mma16816(acc[i][2 * jb], ai, bl);
-                        mma16816(acc[i][2 * jb + 1], ai, bh);
+                        const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
+                        const int ch = kk * 2 + ((lane >> 3) & 1);
+                        const int sc = (TBK_ == 64) ? (ch ^ (row & 7)) : ch;
+                        ldmatrix4(rx[jb], xs + (size_t)row * TXS_ + sc * 8);
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < TMT; ++i) {
+                    uint32_t ai[4];
+                    dec_tile(ws + ((size_t)(warp * TMT + i) * TKT_ + kk) * TW, ai);
+#pragma unroll
+                    for (int jb = 0; jb < TPM / 16; ++jb) {
+                        if (jb < nblocks) {
+                            qmm_frag::mma_f16(acc[i][2 * jb], ai, rx[jb][0], rx[jb][1]);
+                            qmm_frag::mma_f16(acc[i][2 * jb + 1], ai, rx[jb][2], rx[jb][3]);
+                        }
                     }
                 }
             }

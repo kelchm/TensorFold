@@ -56,6 +56,35 @@ __device__ __forceinline__ int frag_k(int lane, int v) {
     return kt * 16 + 2 * t + (j & 1) + (j >> 1) * 8;
 }
 
+__device__ __forceinline__ void cp16_l2(void* dst, const void* src) {
+#if __CUDA_ARCH__ >= 900
+    const uint32_t d = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n" ::"r"(d), "l"(src));
+#else
+    cp16(dst, src);
+#endif
+}
+
+// Bit-identical 8-bit decode helper (interleaved with MMA to cut register pressure).
+__device__ __forceinline__ void bpairs8_kt(const uint32_t* __restrict__ p, int kt, uint32_t& b0, uint32_t& b1) {
+    const uint32_t w = p[kt];
+    const uint32_t u0 = __byte_perm(w, 0u, 0x4140);
+    const uint32_t u1 = __byte_perm(w, 0u, 0x4342);
+    const uint32_t t0 = (u0 & 0x007F007Fu) | 0x43004300u;
+    const uint32_t s0 = 0x43804380u ^ (u0 & 0x00800080u);
+    const uint32_t t1 = (u1 & 0x007F007Fu) | 0x43004300u;
+    const uint32_t s1 = 0x43804380u ^ (u1 & 0x00800080u);
+#if __CUDA_ARCH__ >= 900
+    asm("sub.rn.bf16x2 %0, %1, %2;\n" : "=r"(b0) : "r"(t0), "r"(s0));
+    asm("sub.rn.bf16x2 %0, %1, %2;\n" : "=r"(b1) : "r"(t1), "r"(s1));
+#else
+    const __nv_bfloat162 h0 = __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&t0), *reinterpret_cast<const __nv_bfloat162*>(&s0));
+    const __nv_bfloat162 h1 = __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&t1), *reinterpret_cast<const __nv_bfloat162*>(&s1));
+    b0 = *reinterpret_cast<const uint32_t*>(&h0);
+    b1 = *reinterpret_cast<const uint32_t*>(&h1);
+#endif
+}
+
 // the B-fragment bf16 pairs of a chunk: pairs 2 kt and 2 kt + 1 are step kt's b0 and b1
 template <int BITS>
 __device__ __forceinline__ void bpairs(const uint32_t* __restrict__ p, uint32_t (&b)[8]) {
@@ -133,17 +162,31 @@ __device__ __forceinline__ void mm_kernel(const __nv_bfloat16* __restrict__ x, l
     auto loadW = [&](int st, int g) {
         unsigned char* pw = stage(st) + T::X;
         constexpr int PER_TILE = 32 * T::WPC * 4 / 16;        // 16-byte pieces of one column tile's chunks
-        for (int c = tid; c < 8 * PER_TILE; c += T::THREADS) {
-            const int tt = c / PER_TILE, off = c % PER_TILE;
-            if (t0 + tt >= N8) continue;
-            const long long src = ((long long)(t0 + tt) * KG + g) * 32 * T::WPC * 4 + off * 16;
-            cp16(pw + c * 16, reinterpret_cast<const unsigned char*>(w) + src);
-        }
-        if constexpr (BITS != 16) {
+        if constexpr (BITS == 8) {
+            // Contiguous 64-col block layout [blk][g][in_blk][lane]: 1 single 4 KiB burst + 128 B scale line per K-group.
+            const int b0 = t0 >> 3;
+            const int tib = min(8, N8 - (b0 << 3));
+            const long long base_tile = (long long)(b0 << 3) * KG + (long long)g * tib;
+            const unsigned char* wsrc = reinterpret_cast<const unsigned char*>(w) + base_tile * 512LL;
+            const int total_c = tib * PER_TILE;
+            for (int c = tid; c < total_c; c += T::THREADS)
+                cp16_l2(pw + c * 16, wsrc + c * 16);
             unsigned char* ps = pw + T::W;
-            for (int tt = tid; tt < 8; tt += T::THREADS) {
+            if (tid < tib)
+                cp16_l2(ps + tid * 16, s + (base_tile + tid) * 8LL);
+        } else {
+            for (int c = tid; c < 8 * PER_TILE; c += T::THREADS) {
+                const int tt = c / PER_TILE, off = c % PER_TILE;
                 if (t0 + tt >= N8) continue;
-                cp16(ps + tt * 16, s + ((long long)(t0 + tt) * KG + g) * 8);
+                const long long src = ((long long)(t0 + tt) * KG + g) * 32 * T::WPC * 4 + off * 16;
+                cp16(pw + c * 16, reinterpret_cast<const unsigned char*>(w) + src);
+            }
+            if constexpr (BITS != 16) {
+                unsigned char* ps = pw + T::W;
+                for (int tt = tid; tt < 8; tt += T::THREADS) {
+                    if (t0 + tt >= N8) continue;
+                    cp16(ps + tt * 16, s + ((long long)(t0 + tt) * KG + g) * 8);
+                }
             }
         }
     };
@@ -188,26 +231,49 @@ __device__ __forceinline__ void mm_kernel(const __nv_bfloat16* __restrict__ x, l
         const unsigned char* p = stage(it % STAGES);
         const uint32_t* pw = reinterpret_cast<const uint32_t*>(p + T::X);
         const __half* ps = reinterpret_cast<const __half*>(p + T::X + T::W);
-        uint32_t b[T::NT][8];
-#pragma unroll
-        for (int j = 0; j < T::NT; ++j) bpairs<BITS>(pw + ((wn * T::NT + j) * 32 + lane) * T::WPC, b[j]);
         float d[T::MT][T::NT][4];
+        if constexpr (BITS == 8) {
 #pragma unroll
-        for (int kt = 0; kt < 4; ++kt) {
-            uint32_t a[T::MT][4];
-#pragma unroll
-            for (int i = 0; i < T::MT; ++i) {
-                const int r = wm * (BM / WM) + i * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
-                const int ch = kt * 2 + (lane >> 4);
-                ldmatrix4(a[i], p + r * T::ROW + swz<T::CHUNKS>(r, ch) * 16);
-            }
-#pragma unroll
-            for (int j = 0; j < T::NT; ++j)
+            for (int kt = 0; kt < 4; ++kt) {
+                uint32_t a[T::MT][4];
 #pragma unroll
                 for (int i = 0; i < T::MT; ++i) {
-                    if (kt == 0) mma0(d[i][j], a[i], b[j][0], b[j][1]);
-                    else mma(d[i][j], a[i], b[j][2 * kt], b[j][2 * kt + 1]);
+                    const int r = wm * (BM / WM) + i * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                    const int ch = kt * 2 + (lane >> 4);
+                    ldmatrix4(a[i], p + r * T::ROW + swz<T::CHUNKS>(r, ch) * 16);
                 }
+#pragma unroll
+                for (int j = 0; j < T::NT; ++j) {
+                    uint32_t b0, b1;
+                    bpairs8_kt(pw + ((wn * T::NT + j) * 32 + lane) * T::WPC, kt, b0, b1);
+#pragma unroll
+                    for (int i = 0; i < T::MT; ++i) {
+                        if (kt == 0) mma0(d[i][j], a[i], b0, b1);
+                        else mma(d[i][j], a[i], b0, b1);
+                    }
+                }
+            }
+        } else {
+            uint32_t b[T::NT][8];
+#pragma unroll
+            for (int j = 0; j < T::NT; ++j) bpairs<BITS>(pw + ((wn * T::NT + j) * 32 + lane) * T::WPC, b[j]);
+#pragma unroll
+            for (int kt = 0; kt < 4; ++kt) {
+                uint32_t a[T::MT][4];
+#pragma unroll
+                for (int i = 0; i < T::MT; ++i) {
+                    const int r = wm * (BM / WM) + i * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                    const int ch = kt * 2 + (lane >> 4);
+                    ldmatrix4(a[i], p + r * T::ROW + swz<T::CHUNKS>(r, ch) * 16);
+                }
+#pragma unroll
+                for (int j = 0; j < T::NT; ++j)
+#pragma unroll
+                    for (int i = 0; i < T::MT; ++i) {
+                        if (kt == 0) mma0(d[i][j], a[i], b[j][0], b[j][1]);
+                        else mma(d[i][j], a[i], b[j][2 * kt], b[j][2 * kt + 1]);
+                    }
+            }
         }
 #pragma unroll
         for (int j = 0; j < T::NT; ++j) {
@@ -252,25 +318,6 @@ __device__ __forceinline__ void mm_kernel(const __nv_bfloat16* __restrict__ x, l
 }
 
 // Bit-identical 8-bit prefill GEMM: BM=64, BN=128, WM=2, WN=4, STAGES=3 (49,920 B -> 2 CTAs/SM, 0 spills, interleaved bpairs8).
-__device__ __forceinline__ void bpairs8_kt(const uint32_t* __restrict__ p, int kt, uint32_t& b0, uint32_t& b1) {
-    const uint32_t w = p[kt];
-    const uint32_t u0 = __byte_perm(w, 0u, 0x4140);
-    const uint32_t u1 = __byte_perm(w, 0u, 0x4342);
-    const uint32_t t0 = (u0 & 0x007F007Fu) | 0x43004300u;
-    const uint32_t s0 = 0x43804380u ^ (u0 & 0x00800080u);
-    const uint32_t t1 = (u1 & 0x007F007Fu) | 0x43004300u;
-    const uint32_t s1 = 0x43804380u ^ (u1 & 0x00800080u);
-#if __CUDA_ARCH__ >= 900
-    asm("sub.rn.bf16x2 %0, %1, %2;\n" : "=r"(b0) : "r"(t0), "r"(s0));
-    asm("sub.rn.bf16x2 %0, %1, %2;\n" : "=r"(b1) : "r"(t1), "r"(s1));
-#else
-    const __nv_bfloat162 h0 = __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&t0), *reinterpret_cast<const __nv_bfloat162*>(&s0));
-    const __nv_bfloat162 h1 = __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&t1), *reinterpret_cast<const __nv_bfloat162*>(&s1));
-    b0 = *reinterpret_cast<const uint32_t*>(&h0);
-    b1 = *reinterpret_cast<const uint32_t*>(&h1);
-#endif
-}
-
 template <int BITS, int BM, int BN, int WM, int WN, int STAGES>
 __device__ __forceinline__ void mm_kernel(
         const __nv_bfloat16* __restrict__ x, long long ldx, const uint32_t* __restrict__ w,
@@ -297,15 +344,19 @@ __device__ __forceinline__ void mm_kernel(
     };
     auto loadW = [&](int st, int g) {
         unsigned char* pw = stage(st) + X_B;
-        constexpr int PER_TILE = 32;
-        for (int c = tid; c < NT8 * PER_TILE; c += THREADS) {
-            const int tt = c / PER_TILE, off = c % PER_TILE;
-            if (t0 + tt >= N8) continue;
-            const long long src = ((long long)(t0 + tt) * KG + g) * 32 * WPC * 4 + off * 16;
-            cp16(pw + c * 16, reinterpret_cast<const unsigned char*>(w) + src);
-        }
-        if (tid < NT8 && t0 + tid < N8) {
-            cp16(pw + W_B + tid * 16, s + ((long long)(t0 + tid) * KG + g) * 8);
+        const int b0 = t0 >> 3;
+        const int tib0 = min(8, N8 - (b0 << 3));
+        const long long base0 = (long long)(b0 << 3) * KG + (long long)g * tib0;
+        const unsigned char* s0 = reinterpret_cast<const unsigned char*>(w) + base0 * 512LL;
+        if (tid < tib0 * 32) cp16(pw + tid * 16, s0 + tid * 16);
+        if (tid < tib0) cp16(pw + W_B + tid * 16, s + (base0 + tid) * 8LL);
+        const int b1 = b0 + 1;
+        if ((b1 << 3) < N8) {
+            const int tib1 = min(8, N8 - (b1 << 3));
+            const long long base1 = (long long)(b1 << 3) * KG + (long long)g * tib1;
+            const unsigned char* s1 = reinterpret_cast<const unsigned char*>(w) + base1 * 512LL;
+            if (tid < tib1 * 32) cp16(pw + 4096 + tid * 16, s1 + tid * 16);
+            if (tid < tib1) cp16(pw + W_B + 128 + tid * 16, s + (base1 + tid) * 8LL);
         }
     };
     float acc[MT][NT][4];
@@ -476,7 +527,7 @@ GLM_MM_ROWS(4, 2)
 #undef GLM_MM_ROWS
 GLM_MM_ALL_ST(4, 3, 3)
 GLM_MM_ALL_ST(6, 3, 3)
-GLM_MM_ALL_ST(8, 5, 4)
+GLM_MM_ALL_ST(8, 4, 4)
 GLM_MM_ALL_ST(16, 3, 3)
 
 // -- tiling at load: ops.cu's packed rows and fp16 scales [N][K / 64] -> the tiled chunks and scales ---------------
@@ -500,8 +551,16 @@ __device__ __forceinline__ void tile_packed(const uint32_t* __restrict__ src, co
         codes16<BITS>(row + (long long)(k >> 4) * WPC, sq);
         q[v] = sq[k & 15];
     }
-    pack16<BITS>(q, dst + c * WPC);
-    if (lane < 8) ds[(tg * 8) + lane] = ss[(long long)(tt * 8 + lane) * KG + g];
+    if constexpr (BITS == 8) {
+        const int blk = tt >> 3, in_blk = tt & 7;
+        const int tib = min(8, N8 - (blk << 3));
+        const long long dst_tile = (long long)(blk << 3) * KG + (long long)g * tib + in_blk;
+        pack16<BITS>(q, dst + (dst_tile * 32 + lane) * WPC);
+        if (lane < 8) ds[dst_tile * 8 + lane] = ss[(long long)(tt * 8 + lane) * KG + g];
+    } else {
+        pack16<BITS>(q, dst + c * WPC);
+        if (lane < 8) ds[(tg * 8) + lane] = ss[(long long)(tt * 8 + lane) * KG + g];
+    }
 }
 
 extern "C" __global__ void glm_mm_tile4(const uint32_t* src, const __half* ss, uint32_t* dst, __half* ds, int N, int K) {

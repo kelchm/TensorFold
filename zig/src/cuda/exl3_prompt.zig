@@ -92,11 +92,14 @@ pub const Kernels = struct {
         if (!eligible(l) or rows == 0 or rows > sc.rows or stride < l.dims or stride > std.math.maxInt(i32)) return error.Exl3Shape;
         _ = try bytes(l, rows, sc.slots);
         if (skip) |id| if (id != l.experts or l.experts == grouped.max_experts) return error.Exl3Shape;
-        const count = l.experts + @intFromBool(skip != null);
+        // Skip routing dummy shared-expert pairs (e == l.experts): plan_rank/scatter ignore e >= E, saving 64K+ dummy CTAs/chunk.
+        const skip_shared = skip != null and skip.? == l.experts;
+        const route_count = if (skip_shared) l.experts else (l.experts + @intFromBool(skip != null));
         const skip_id: i32 = if (skip) |id| i(id) else -1;
         const pairs = rows * sc.slots;
+        const routed_pairs = if (skip_shared) rows * (sc.slots - 1) else pairs;
         const w = widths(l);
-        try router.route(s, picks, pairs, count, tile, p);
+        try router.route(s, picks, pairs, route_count, tile, p);
         if (l.shared_input) {
             try go(k.rotate, s, .{ rows, l.dims / 128, 1 }, 32, e.pdl, .{ x, i(stride), l.suh_g, sc.xg, i(l.dims) });
         } else {
@@ -104,7 +107,7 @@ pub const Kernels = struct {
             inline for (.{ x, i(stride), @as(i32, @backingInt(ex.DType.bf16)), picks, l.suh_g, l.suh_u, sc.xg, sc.xu, i(l.dims), i(sc.slots), i(l.experts) }) |v| args.add(v);
             try launch.launch(e.rot_in, .{ .grid = .{ .x = @intCast(pairs), .y = @intCast(l.dims / 128), .z = 2 }, .block = .{ .x = 32 } }, s, &args);
         }
-        const items = grouped.maxItems(pairs, count, tile);
+        const items = grouped.maxItems(routed_pairs, route_count, tile);
         const gu_smem: u32 = if (w.gu == 4) 49152 else 0;
         try goSmem(if (w.gu == 4) k.gateup_k4 else if (w.gu == 6) k.gateup_k6 else k.gateup, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id });
         if (w.d == 6 and (l.width & 63) == 0) {

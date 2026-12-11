@@ -179,7 +179,7 @@ pub fn sparseAttentionFormat(set: glue.Set, stream: cuda.Stream, qa: u64, cache:
     if (useDirect64(scales, t, rows, heads)) {
         return chunksDirect64(set, stream, qa, cache, scales, t, 0, tokens, counts, out, rows, heads, lw, w, scale, true);
     }
-    const nch = chunksFor(w);
+    const nch = if (w > chunk and (w % chunk) <= 16) w / chunk else chunksFor(w);
     try chunks(set, stream, qa, cache, scales, t, 0, tokens, counts, p, rows, heads, lw, nch, w, scale, headBlock(rows), true);
     try merge(set, stream, p, out, counts, rows, heads, lw, nch, true);
 }

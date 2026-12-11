@@ -144,6 +144,18 @@ pub const ImageRows = struct { v: *images_mod.Images, slot: u32 };
 /// One stream's rows of a shared window: rows row0..row0 + rows, on sequence `st` from its position.
 pub const Seg = struct { st: *State, row0: usize, rows: usize };
 
+var l2pf_rmax_cached: std.atomic.Value(u32) = .init(0);
+fn l2pfRmax() usize {
+    const v = l2pf_rmax_cached.load(.monotonic);
+    if (v != 0) return v;
+    const r: u32 = if (std.c.getenv("TF_GLM_L2PF_RMAX")) |s|
+        std.fmt.parseInt(u32, std.mem.span(s), 10) catch 16
+    else
+        16;
+    l2pf_rmax_cached.store(if (r == 0) 16 else r, .monotonic);
+    return if (r == 0) 16 else r;
+}
+
 pub const Forward = struct {
     d: *const cuda.Driver,
     m: *const Modules,
@@ -160,6 +172,7 @@ pub const Forward = struct {
     index_split: bool = false, // TF_GLM_INDEX_SPLIT: this prompt chunk's indexer rows split across the ranks (rank 0's choice)
     l2pf: ?*const l2pf_mod.L2pf = null, // TF_GLM_L2PF: a decode window's sites read their next weights into L2
     kv: ?*const kv_attn.Ctx = null, // TF_GLM_KV_SHARD: owner-computed attention's exchange room (null: unsharded)
+    skip_finish: bool = false, // non-final prefill chunk with no prompt_logprobs/MTP: skip streamMean + final norm + head
 
     /// TF_GLM_L2PF on this forward: a decode window of this process's one rank (a prompt chunk reads at full rate).
     pub fn prefetch(f: *const Forward) ?*const l2pf_mod.L2pf {
@@ -444,7 +457,7 @@ pub const Forward = struct {
                 g.st.deferred_keep = 0;
             }
         };
-        try f.finish(R);
+        if (!f.skip_finish) try f.finish(R);
         if (f.prof) |p| p.mark(f.stream, .head);
     }
 
@@ -468,7 +481,7 @@ pub const Forward = struct {
                 if (r.segs.len > 0) try shared.mixer(f, r, l, li, di, R, slot(r, R)) else try f.mixer(r, l, li, di, R, @min(latent.chunksFor(r.st.pos + R), r.b.nch), slot(r, R));
             }
             if (f.prof) |p| p.mark(f.stream, if (layers[j].mixer == .kda) .kda else .mla);
-            if (pf) |p| if (f.ranks[0].w.share.world > 1 or R <= 4) try p.fork(f.stream, j, .f);
+            if (pf) |p| if (f.ranks[0].w.share.world > 1 or R <= l2pfRmax()) try p.fork(f.stream, j, .f);
             try f.resolve(R);
             if (f.prof) |p| p.mark(f.stream, .gather_a);
             prof_mod.context(f.prof, j, null, .ffn);
@@ -511,7 +524,7 @@ pub const Forward = struct {
                 .mla => di += 1,
             }
         }
-        for (f.ranks) |r| try glue.streamMean(f.set(), f.stream, r.b.x, r.b.hidden, R, c.hidden, c.hc);
+        if (!f.skip_finish) for (f.ranks) |r| try glue.streamMean(f.set(), f.stream, r.b.x, r.b.hidden, R, c.hidden, c.hc);
         if (pf) |p| try p.join(f.stream);
     }
 

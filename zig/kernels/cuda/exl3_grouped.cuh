@@ -268,7 +268,16 @@ __device__ __forceinline__ void grouped_body(const ArgsT a, int u, int nblock, i
         }
     __syncthreads();
     if constexpr (FUSE_DOWN) {
-        // Fused down epilogue (sk==1, mat==0): sum across W warps, fwht128, scale by svh_d, write float4 directly to y_out!
+        // Fused down epilogue (sk==1, mat==0): sum across W warps, fwht128, scale by svh_d (hoisted), write float4 directly!
+        const int col = nt0 * 16 + lane * 4;
+        const uint2 sv2 = *reinterpret_cast<const uint2*>(a.svh_d + (size_t)e * a.n + col);
+        const half* sv = reinterpret_cast<const half*>(&sv2);
+        const float fsv[4] = {
+            __half2float(sv[0]),
+            __half2float(sv[1]),
+            __half2float(sv[2]),
+            __half2float(sv[3]),
+        };
         for (int row = warp; row < RED_R; row += W) {
             const int p = rows_sh[row];
             if (p < 0) break;
@@ -282,15 +291,9 @@ __device__ __forceinline__ void grouped_body(const ArgsT a, int u, int nblock, i
             }
             fwht128(v, lane);
             const int rr = p / a.slots, s_idx = p % a.slots;
-            const int col = nt0 * 16 + lane * 4;
             float* dst = a.y_out + ((size_t)rr * a.y_slot_stride + s_idx) * a.n + col;
-            const uint2 sv2 = *reinterpret_cast<const uint2*>(a.svh_d + (size_t)e * a.n + col);
-            const half* sv = reinterpret_cast<const half*>(&sv2);
             *reinterpret_cast<float4*>(dst) = make_float4(
-                v[0] * HAD_SCALE * __half2float(sv[0]),
-                v[1] * HAD_SCALE * __half2float(sv[1]),
-                v[2] * HAD_SCALE * __half2float(sv[2]),
-                v[3] * HAD_SCALE * __half2float(sv[3]));
+                v[0] * HAD_SCALE * fsv[0], v[1] * HAD_SCALE * fsv[1], v[2] * HAD_SCALE * fsv[2], v[3] * HAD_SCALE * fsv[3]);
         }
         if constexpr (MR == 16) {
             if (has_hi) {
@@ -299,9 +302,9 @@ __device__ __forceinline__ void grouped_body(const ArgsT a, int u, int nblock, i
                 for (int i = 0; i < NT; ++i)
 #pragma unroll
                     for (int h = 0; h < 2; ++h) {
-                        const int col = i * 16 + h * 8 + 2 * t;
-                        red[warp][g][col] = acc[i][h][2];
-                        red[warp][g][col + 1] = acc[i][h][3];
+                        const int col2 = i * 16 + h * 8 + 2 * t;
+                        red[warp][g][col2] = acc[i][h][2];
+                        red[warp][g][col2 + 1] = acc[i][h][3];
                     }
                 __syncthreads();
                 for (int row = warp; row < RED_R; row += W) {
@@ -317,14 +320,9 @@ __device__ __forceinline__ void grouped_body(const ArgsT a, int u, int nblock, i
                     }
                     fwht128(v, lane);
                     const int rr = p / a.slots, s_idx = p % a.slots;
-                    const int col = nt0 * 16 + lane * 4;
                     float* dst = a.y_out + ((size_t)rr * a.y_slot_stride + s_idx) * a.n + col;
-                    const half* sv = a.svh_d + (size_t)e * a.n + col;
                     *reinterpret_cast<float4*>(dst) = make_float4(
-                        v[0] * HAD_SCALE * __half2float(sv[0]),
-                        v[1] * HAD_SCALE * __half2float(sv[1]),
-                        v[2] * HAD_SCALE * __half2float(sv[2]),
-                        v[3] * HAD_SCALE * __half2float(sv[3]));
+                        v[0] * fsv[0], v[1] * fsv[1], v[2] * fsv[2], v[3] * fsv[3]);
                 }
             }
         }
