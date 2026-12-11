@@ -309,7 +309,9 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
         has_copy = true;
         break;
     };
-    const lam: f64 = if (e.cfg.global_lambda and !explicit and !has_copy) e.lambdaFor(plans.len) else 0.0;
+    var max_pos: u64 = 0;
+    for (plans) |p| max_pos = @max(max_pos, p.stream.cache_len);
+    const lam: f64 = if (e.cfg.global_lambda and !explicit and !has_copy) e.lambdaFor(plans.len, anySampled(plans), max_pos) else 0.0;
     const lone_lam = plans.len == 1 and lam > 0.0;
     const overhead = if (explicit or live or lone_lam) 0 else e.rule.overheadMs(plans.len, anySampled(plans));
     const paired = if (explicit or live or lone_lam) null else e.rule.verifyPrice(plans.len, anySampled(plans));

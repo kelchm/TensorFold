@@ -5,16 +5,16 @@ const engine = @import("cuda_engine.zig");
 /// With DFlash2: a window's ms by rows on two GB10s (EXL3, TF_GLM_PROF: 86 to 107 ms at 5 to 8), shared as glm_cuda's.
 pub const window_costs = costTable(@import("cuda_forward.zig").window_rows, 52.0, 6.8);
 pub const shared_costs = costTable(engine.shared_rows, 76.0, 4.1);
-/// On one GB10 (TP=1, EXL3 2.33bpw): measured 58.14 ms at 1 row, +6.55 ms/row (verify2=64.69, verify3=71.52, verify4=77.87).
-pub const window_costs_tp1 = costTable(@import("cuda_forward.zig").window_rows, 58.14, 6.55);
-/// Shared TP=1 verify slopes: ~6.0 ms/row for C=2 (w<=8) and ~5.3 ms/row for C=4 (w>8), matching measured GB10 verify timings.
+/// On one GB10 (TP=1, EXL3 2.33bpw, v7): measured ~56.9 ms at 1 row, +6.45 ms/row.
+pub const window_costs_tp1 = costTable(@import("cuda_forward.zig").window_rows, 56.9, 6.45);
+/// Shared TP=1 verify slopes (v7 with L2PF_RMAX=16 & contiguous glm_mm8): ~5.75 ms/row (w<=8) and ~5.05 ms/row (w>8).
 pub const shared_costs_tp1 = sharedTableTp1(engine.shared_rows);
 
 fn sharedTableTp1(comptime n: usize) [n]lanes.config.Cost {
     var c: [n]lanes.config.Cost = undefined;
-    var ms: f64 = 58.14;
+    var ms: f64 = 56.5;
     for (&c, 0..) |*x, i| {
-        if (i > 0) ms += if (i < 8) 6.0 else 5.3;
+        if (i > 0) ms += if (i < 8) 5.75 else 5.05;
         x.* = .{ .width = i + 1, .ms = ms };
     }
     return c;

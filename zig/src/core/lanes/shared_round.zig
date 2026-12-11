@@ -108,7 +108,9 @@ fn runPriced(e: *Engine, entries: []*Stream, comptime independent: bool, comptim
         try e.rule.observeOverhead(@intCast(plans.len), total, ms, sampled, e.rule.headMs(budgets));
         var committed_tot: usize = 0;
         for (paths) |pt| committed_tot += pt.len;
-        e.observeLambda(plans.len, committed_tot, ms);
+        var max_pos: u64 = 0;
+        for (plans) |pl| max_pos = @max(max_pos, pl.stream.cache_len);
+        e.observeLambda(plans.len, sampled, max_pos, committed_tot, ms);
     }
     if (e.backend.round_observer != null) e.backend.observed(paths);
 }
