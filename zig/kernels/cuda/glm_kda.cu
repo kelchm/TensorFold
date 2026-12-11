@@ -83,6 +83,40 @@ extern "C" __global__ void __launch_bounds__(512) tf_glm_kda_step_lazy(
         q_in, k_save, v_save, g_save, b_save, rows, y_out, state_out);
 }
 
+struct KdaSegStep {
+    const float* state_in;
+    const float* prev_k;
+    const __nv_bfloat16* prev_v;
+    const float* prev_g;
+    const float* prev_b;
+    const float* q_in;
+    const float* k_save;
+    const __nv_bfloat16* v_save;
+    const float* g_save;
+    const float* b_save;
+    __nv_bfloat16* y_out;
+    float* state_out;
+    int prev_rows;
+    int rows;
+};
+struct KdaSegBatch {
+    KdaSegStep s[4];
+    int count;
+    int pad;
+};
+
+// Batched multi-segment lazy decode step: grid=(2, H, count), launches all active streams in one grid on 48 SMs.
+extern "C" __global__ void __launch_bounds__(512) tf_glm_kda_step_lazy_batched(
+        int H, const __grid_constant__ KdaSegBatch batch) {
+    glm_pdl::enter();
+    const int seg = blockIdx.z;
+    if (seg >= batch.count) return;
+    const KdaSegStep d = batch.s[seg];
+    step_lazy_kernel_body<16, 16, true>(
+        H, d.state_in, d.prev_k, d.prev_v, d.prev_g, d.prev_b, d.prev_rows,
+        d.q_in, d.k_save, d.v_save, d.g_save, d.b_save, d.rows, d.y_out, d.state_out);
+}
+
 extern "C" __global__ void __launch_bounds__(128) tf_glm_kda_out(
         int H, const __nv_bfloat16* __restrict__ y_in, const __nv_bfloat16* __restrict__ G, int g_stride,
         const __nv_bfloat16* __restrict__ norm_w, float eps, __nv_bfloat16* __restrict__ out) {
@@ -99,4 +133,25 @@ extern "C" __global__ void __launch_bounds__(128) tf_glm_kda_out_save(
         float* __restrict__ g_dst, float* __restrict__ b_dst) {
     glm_pdl::enter();
     out_save_kernel_body(H, y_in, G, g_stride, norm_w, eps, out, k_src, v_src, g_src, b_src, k_dst, v_dst, g_dst, b_dst);
+}
+
+extern "C" __global__ void __launch_bounds__(128) tf_glm_kda_prep_tile_wy(
+        int H, int rows, const __nv_bfloat16* __restrict__ P, int p_stride, int b_off, const __nv_bfloat16* __restrict__ A,
+        int a_stride, const __nv_bfloat16* __restrict__ cs, const float* __restrict__ cw,
+        const float* __restrict__ a_log, const float* __restrict__ dt_bias, float lower,
+        __nv_bfloat16* __restrict__ q_out, __nv_bfloat16* __restrict__ k_out, __nv_bfloat16* __restrict__ v_out,
+        __nv_bfloat16* __restrict__ log_g_out, float* __restrict__ b_out) {
+    glm_pdl::enter();
+    prep_tile_wy_body<64>(
+        H, rows, P, p_stride, b_off, A, a_stride, cs, cw, a_log, dt_bias, lower, q_out, k_out, v_out, log_g_out, b_out);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_glm_kda_step_wy16_out(
+        int H, const float* __restrict__ state_in, const __nv_bfloat16* __restrict__ q_in,
+        const __nv_bfloat16* __restrict__ k_in, const __nv_bfloat16* __restrict__ v_in,
+        const __nv_bfloat16* __restrict__ log_g_in, const float* __restrict__ b_in,
+        const __nv_bfloat16* __restrict__ G, int g_stride, const __nv_bfloat16* __restrict__ norm_w,
+        float eps, int rows, __nv_bfloat16* __restrict__ out, float* __restrict__ state_out) {
+    glm_pdl::enter();
+    step_wy16_out_kernel_body(H, state_in, q_in, k_in, v_in, log_g_in, b_in, G, g_stride, norm_w, eps, rows, out, state_out);
 }

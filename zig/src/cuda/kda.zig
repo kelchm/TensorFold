@@ -23,9 +23,12 @@ pub const Kernels = struct {
     replay_layers: cuda.Function,
     prep: cuda.Function,
     prep_tile: ?cuda.Function = null,
+    prep_tile_wy: ?cuda.Function = null,
     step: cuda.Function,
     step_wide: ?cuda.Function = null,
+    step_wy16_out: ?cuda.Function = null,
     step_lazy: ?cuda.Function = null,
+    step_lazy_batched: ?cuda.Function = null,
     out: cuda.Function,
     out_save: ?cuda.Function = null,
     pdl: bool, // dependent launches (each entry opens with glm_pdl::enter()); the loader's caller opts in
@@ -35,7 +38,10 @@ pub const Kernels = struct {
         inline for (.{ "chain", "replay", "replay_layers", "prep", "step", "out" }) |name| @field(k, name) = try m.function("tf_glm_kda_" ++ name);
         k.step_wide = loadOptional(m, "tf_glm_kda_step_wide");
         k.prep_tile = loadOptional(m, "tf_glm_kda_prep_tile");
+        k.prep_tile_wy = loadOptional(m, "tf_glm_kda_prep_tile_wy");
+        k.step_wy16_out = loadOptional(m, "tf_glm_kda_step_wy16_out");
         k.step_lazy = loadOptional(m, "tf_glm_kda_step_lazy");
+        k.step_lazy_batched = loadOptional(m, "tf_glm_kda_step_lazy_batched");
         k.out_save = loadOptional(m, "tf_glm_kda_out_save");
         k.pdl = false;
         return k;
@@ -52,7 +58,20 @@ pub const Kernels = struct {
     pub fn lazyReady(ks: *const Kernels) bool {
         return ks.step_wide != null and ks.step_lazy != null and ks.out_save != null;
     }
+
+    pub fn wyReady(ks: *const Kernels) bool {
+        return ks.prep_tile_wy != null and ks.step_wy16_out != null and kdaWyOn();
+    }
 };
+
+var kda_wy_state: std.atomic.Value(u8) = .init(0); // 0 unread, 1 off, 2 on
+fn kdaWyOn() bool {
+    const v = kda_wy_state.load(.monotonic);
+    if (v != 0) return v == 2;
+    const on = if (std.c.getenv("TF_GLM_KDA_WY")) |raw| !std.mem.eql(u8, std.mem.span(raw), "0") else true;
+    kda_wy_state.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
 
 /// One layer's chain inputs, `heads` heads: p rows [q|k|v|f_a|g_a|...] (beta at `b_off`), decay and gate rows, states.
 pub const Chain = struct {
@@ -82,6 +101,79 @@ pub const Wide = struct { q: u64, y: u64 };
 
 /// Previous decode round's committed rows awaiting materialization into `s.state_out`.
 pub const Lazy = struct { prev_k: u64, prev_v: u64, prev_g: u64, prev_b: u64, prev_rows: usize };
+
+/// Per-segment descriptor for batched multi-segment lazy decode step (matches glm_kda.cu KdaSegStep/KdaSegBatch).
+pub const SegStep = extern struct {
+    state_in: u64,
+    prev_k: u64,
+    prev_v: u64,
+    prev_g: u64,
+    prev_b: u64,
+    q_in: u64,
+    k_save: u64,
+    v_save: u64,
+    g_save: u64,
+    b_save: u64,
+    y_out: u64,
+    state_out: u64,
+    prev_rows: c_int,
+    rows: c_int,
+};
+pub const SegBatch = extern struct { s: [4]SegStep, count: c_int, pad: c_int = 0 };
+comptime {
+    std.debug.assert(@sizeOf(SegStep) == 104 and @sizeOf(SegBatch) == 424);
+}
+
+pub fn prepOnly(ks: *const Kernels, stream: cuda.Stream, c: Chain, rows: usize, s: Saves, w: Wide) !void {
+    try validate(c, rows);
+    const h: c_int = @intCast(c.heads);
+    const pdl = ks.pdl and rows < wide_rows;
+    var a: cuda.Args = .{};
+    a.add(h);
+    a.add(c.p);
+    a.add(@as(c_int, @intCast(c.p_stride)));
+    a.add(@as(c_int, @intCast(c.b_off)));
+    a.add(c.a);
+    a.add(@as(c_int, @intCast(c.a_stride)));
+    for ([_]u64{ c.conv_state, c.conv_w, c.a_log, c.dt_bias }) |v| a.add(v);
+    a.add(c.lower);
+    for ([_]u64{ w.q, s.k, s.v, s.g, s.b }) |v| a.add(v);
+    try cuda.launch.launch(ks.prep, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(c.heads) }, .block = .{ .x = 512 }, .pdl = pdl }, stream, &a);
+}
+
+pub fn stepLazyBatched(ks: *const Kernels, stream: cuda.Stream, heads: usize, batch: SegBatch) !void {
+    var a: cuda.Args = .{};
+    a.add(@as(c_int, @intCast(heads)));
+    a.add(batch);
+    try cuda.launch.launch(ks.step_lazy_batched.?, .{ .grid = .{ .x = dv / 4 / 16, .y = @intCast(heads), .z = @intCast(batch.count) }, .block = .{ .x = 16 * 32 }, .pdl = ks.pdl }, stream, &a);
+}
+
+pub fn outOnly(ks: *const Kernels, stream: cuda.Stream, c: Chain, rows: usize, s: Saves, w: Wide, lazy: ?Lazy) !void {
+    const h: c_int = @intCast(c.heads);
+    const pdl = ks.pdl and rows < wide_rows;
+    const grid: cuda.launch.Dim3 = .{ .x = @intCast(rows), .y = @intCast(c.heads) };
+    if (lazy) |lz| {
+        var o: cuda.Args = .{};
+        o.add(h);
+        o.add(w.y);
+        o.add(c.g);
+        o.add(@as(c_int, @intCast(c.g_stride)));
+        o.add(c.norm_w);
+        o.add(c.eps);
+        o.add(s.out);
+        for ([_]u64{ s.k, s.v, s.g, s.b, lz.prev_k, lz.prev_v, lz.prev_g, lz.prev_b }) |v| o.add(v);
+        return cuda.launch.launch(ks.out_save.?, .{ .grid = grid, .block = .{ .x = dv }, .pdl = pdl }, stream, &o);
+    }
+    var o: cuda.Args = .{};
+    o.add(h);
+    o.add(w.y);
+    o.add(c.g);
+    o.add(@as(c_int, @intCast(c.g_stride)));
+    o.add(c.norm_w);
+    o.add(c.eps);
+    o.add(s.out);
+    return cuda.launch.launch(ks.out, .{ .grid = grid, .block = .{ .x = dv }, .pdl = pdl }, stream, &o);
+}
 
 /// Lazy-commit decode chain: skips writing end-of-window speculative state; when `lazy` is set, replays its
 /// `prev_rows` in registers, writes the committed state to `s.state_out`, and copies the new saves back in `out_save`.
@@ -148,6 +240,30 @@ pub fn chain(ks: *const Kernels, stream: cuda.Stream, c: Chain, rows: usize, s: 
     const h: c_int = @intCast(c.heads);
     if (wide) |w| {
         const pdl = ks.pdl and rows < wide_rows; // a prompt chunk's chain launches plain: dependent, its first token comes later
+        if (rows >= wide_rows and ks.wyReady()) {
+            var a: cuda.Args = .{};
+            a.add(h);
+            a.add(@as(c_int, @intCast(rows)));
+            a.add(c.p);
+            a.add(@as(c_int, @intCast(c.p_stride)));
+            a.add(@as(c_int, @intCast(c.b_off)));
+            a.add(c.a);
+            a.add(@as(c_int, @intCast(c.a_stride)));
+            for ([_]u64{ c.conv_state, c.conv_w, c.a_log, c.dt_bias }) |v| a.add(v);
+            a.add(c.lower);
+            for ([_]u64{ w.q, s.k, s.v, s.g, s.b }) |v| a.add(v);
+            try cuda.launch.launch(ks.prep_tile_wy.?, .{ .grid = .{ .x = @intCast((rows + 63) / 64), .y = @intCast(c.heads) }, .block = .{ .x = 128 }, .pdl = pdl }, stream, &a);
+            var b: cuda.Args = .{};
+            b.add(h);
+            for ([_]u64{ c.state_in, w.q, s.k, s.v, s.g, s.b, c.g }) |v| b.add(v);
+            b.add(@as(c_int, @intCast(c.g_stride)));
+            b.add(c.norm_w);
+            b.add(c.eps);
+            b.add(@as(c_int, @intCast(rows)));
+            b.add(s.out);
+            b.add(s.state_out);
+            return cuda.launch.launch(ks.step_wy16_out.?, .{ .grid = .{ .x = @intCast(c.heads) }, .block = .{ .x = 256 }, .pdl = pdl }, stream, &b);
+        }
         const grid: cuda.launch.Dim3 = .{ .x = @intCast(rows), .y = @intCast(c.heads) };
         if (rows >= wide_rows and ks.prep_tile != null) {
             var a: cuda.Args = .{};
