@@ -31,8 +31,8 @@ fn lin(dr: *const Drafter, e: anytype, x: u64, w: df.Lin, out: u64, m: usize, wi
             a.add(dr.gs);
             try go(dr.k.gsum, .{ .x = @intCast(m) }, 128, e, &a);
             var r0: usize = 0;
-            while (r0 < m) : (r0 += 16) {
-                const rows = @min(16, m - r0);
+            while (r0 < m) : (r0 += 128) {
+                const rows = @min(128, m - r0);
                 try q4.matmul(&e.m.q4, e.stream, x + r0 * q.k * 2, q.k, dr.gs + r0 * (q.k / 64) * 4, q, out + r0 * q.n * 2, rows);
             }
         },
@@ -162,8 +162,8 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool) !void {
     try glue.rmsnorm(set(e), e.stream, dr.x, D, dr.norm, dr.hn, D, dr.xs, df.EPS, M, D);
     const head = e.w.draft.?;
     var r0: usize = 0;
-    while (r0 < M) : (r0 += 16) {
-        const rows = @min(16, M - r0);
+    while (r0 < M) : (r0 += 128) {
+        const rows = @min(128, M - r0);
         try q4.matmul(&e.m.q4, e.stream, dr.hn + r0 * D * 2, D, dr.xs + r0 * (D / 64) * 4, head, dr.logits + r0 * head.n * 2, rows);
     }
     const chunks = (head.n + 4095) / 4096;

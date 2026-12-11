@@ -200,10 +200,13 @@ extern "C" __global__ void __launch_bounds__(256) df_attn_part(const __nv_bfloat
     const long long n0 = (long long)c * L, n1 = n0 + L < T ? n0 + L : T;
     float qv[4][4], m[4], l[4], acc[4][4];
     for (int h = 0; h < 4; ++h) {
-        const __nv_bfloat16* qh = q + (long long)r * QH * HD + (kh * 4 + h) * HD + lane * 4;
+        const uint2 qv2 = *reinterpret_cast<const uint2*>(q + (long long)r * QH * HD + (kh * 4 + h) * HD + lane * 4);
+        const __nv_bfloat16* qh = reinterpret_cast<const __nv_bfloat16*>(&qv2);
+#pragma unroll
         for (int i = 0; i < 4; ++i) qv[h][i] = bf(qh[i]) * scale;
         m[h] = -INFINITY;
         l[h] = 0.f;
+#pragma unroll
         for (int i = 0; i < 4; ++i) acc[h][i] = 0.f;
     }
     const __nv_bfloat16* K = ringK(rings[s], layer);
@@ -219,10 +222,15 @@ extern "C" __global__ void __launch_bounds__(256) df_attn_part(const __nv_bfloat
             kr = kb + rb * KVW + kh * HD + lane * 4;
             vr = vb + rb * KVW + kh * HD + lane * 4;
         }
+        const uint2 kv2 = __ldg(reinterpret_cast<const uint2*>(kr));
+        const uint2 vv2 = __ldg(reinterpret_cast<const uint2*>(vr));
+        const __nv_bfloat16* kp = reinterpret_cast<const __nv_bfloat16*>(&kv2);
+        const __nv_bfloat16* vp = reinterpret_cast<const __nv_bfloat16*>(&vv2);
         float kf[4], vf[4];
+#pragma unroll
         for (int i = 0; i < 4; ++i) {
-            kf[i] = bf(kr[i]);
-            vf[i] = bf(vr[i]);
+            kf[i] = bf(kp[i]);
+            vf[i] = bf(vp[i]);
         }
         for (int h = 0; h < 4; ++h) {
             float d = qv[h][0] * kf[0] + qv[h][1] * kf[1] + qv[h][2] * kf[2] + qv[h][3] * kf[3];

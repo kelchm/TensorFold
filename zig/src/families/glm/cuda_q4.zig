@@ -3,9 +3,15 @@
 const std = @import("std");
 const cuda = @import("cuda");
 
-/// qmm_group.cu's tile-2 instantiation (LaneTile<64, 16, 64, 1, 4, 8>, bf16 out), as zig/kernels/cuda exports it.
+/// qmm_group.cu's row-bucket instantiations (BM=16, 32, 64, 128, bf16 out), as zig/kernels/cuda exports them.
 const group_symbol = "_ZN12tf_qmm_group12group_kernelILi64ELi16ELi64ELi1ELi4ELi8ELb0ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii";
+const verify32_symbol = "_ZN12tf_qmm_group12group_kernelILi64ELi32ELi64ELi1ELi4ELi5ELb0ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii";
+const verify64_symbol = "_ZN12tf_qmm_group12group_kernelILi64ELi64ELi64ELi1ELi4ELi4ELb0ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii";
+const verify128_symbol = "_ZN12tf_qmm_group12group_kernelILi64ELi128ELi64ELi1ELi4ELi3ELb0ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii";
 const group_smem: u32 = 35328; // LaneTile<64, 16, 64, 1, 4, 8>::SMEM
+const verify32_smem: u32 = 32640; // LaneTile<64, 32, 64, 1, 4, 5>::SMEM
+const verify64_smem: u32 = 43008; // LaneTile<64, 64, 64, 1, 4, 4>::SMEM
+const verify128_smem: u32 = 57600; // LaneTile<64, 128, 64, 1, 4, 3>::SMEM
 
 /// qmm_group.cu's Part and Parts, passed by value: four projections at most, one used here.
 const Part = extern struct { w: u64, scales: u64, biases: u64, out: u64, n: c_int, npad: c_int, sk: c_int, tiles: c_int, first: c_int };
@@ -20,6 +26,9 @@ pub const Q4 = struct { w: u64, s: u64, b: u64, n: usize, k: usize, npad: usize 
 
 pub const Kernels = struct {
     group: cuda.Function,
+    group32: cuda.Function,
+    group64: cuda.Function,
+    group128: cuda.Function,
     pack_dense: cuda.Function,
     transpose: cuda.Function,
     gb10: bool, // qmm_group_cuda's programmatic dependent launch: on for GB10 (sm_121)
@@ -28,11 +37,17 @@ pub const Kernels = struct {
     pub fn load(group: cuda.Module, ops: cuda.Module, ctx: *const cuda.Context) !Kernels {
         const k: Kernels = .{
             .group = try group.function(group_symbol),
+            .group32 = try group.function(verify32_symbol),
+            .group64 = try group.function(verify64_symbol),
+            .group128 = try group.function(verify128_symbol),
             .pack_dense = try ops.function("tf_pack_dense"),
             .transpose = try ops.function("tf_transpose_pad16"),
             .gb10 = try ctx.attribute(.compute_capability_major) == 12 and try ctx.attribute(.compute_capability_minor) == 1,
         };
         try k.group.allowDynamicShared(group_smem);
+        try k.group32.allowDynamicShared(verify32_smem);
+        try k.group64.allowDynamicShared(verify64_smem);
+        try k.group128.allowDynamicShared(verify128_smem);
         return k;
     }
 };
@@ -76,15 +91,23 @@ pub fn pack(ks: *const Kernels, stream: cuda.Stream, words: u64, scales: u64, bi
     }
 }
 
-/// qmm.matmul of a Q4 (tile 2, up to 16 rows): x bf16 (`ldx` apart), group sums xs fp32 [rows][k/64] -> out bf16.
+/// qmm.matmul of a Q4 (up to 128 rows in one pass: BM=16, 32, 64, 128): x bf16 (`ldx` apart), xs fp32 -> out bf16.
 pub fn matmul(ks: *const Kernels, stream: cuda.Stream, x: u64, ldx: usize, xs: u64, q: Q4, out: u64, rows: usize) !void {
-    if (rows == 0 or rows > 16) return error.WindowTooWide;
+    if (rows == 0 or rows > 128) return error.WindowTooWide;
     const sk = splitK(q.n, q.k);
     const tiles = (q.n + 63) / 64;
     var parts: Parts = std.mem.zeroes(Parts);
     parts.count = 1;
     parts.p[0] = .{ .w = q.w, .scales = q.s, .biases = q.b, .out = out, .n = @intCast(q.n), .npad = @intCast(q.npad), .sk = @intCast(sk), .tiles = @intCast(tiles), .first = 0 };
-    const rows_t = (rows + 15) / 16;
+    const f, const smem: u32 = if (rows <= 16)
+        .{ ks.group, group_smem }
+    else if (rows <= 32)
+        .{ ks.group32, verify32_smem }
+    else if (rows <= 64)
+        .{ ks.group64, verify64_smem }
+    else
+        .{ ks.group128, verify128_smem };
+    const rows_t: usize = 1;
     const clusters = rows_t * tiles; // one part: a cluster is the sk K slices of one column tile
     var a: cuda.Args = .{};
     a.add(x);
@@ -94,11 +117,11 @@ pub fn matmul(ks: *const Kernels, stream: cuda.Stream, x: u64, ldx: usize, xs: u
     const cfg: cuda.Config = .{
         .grid = .{ .x = @intCast(clusters * sk) },
         .block = .{ .x = 128 },
-        .shared = group_smem,
+        .shared = smem,
         .cluster = if (sk > 1) .{ .x = @intCast(sk) } else null,
         .pdl = ks.gb10,
     };
-    try cuda.launch.launch(ks.group, cfg, stream, &a);
+    try cuda.launch.launch(f, cfg, stream, &a);
 }
 
 test "the draft head's shape takes one K slice; npad rounds to 128s" {
