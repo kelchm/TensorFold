@@ -48,7 +48,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_glm_kda_step(
         const __nv_bfloat16* __restrict__ v_save, const float* __restrict__ g_save, const float* __restrict__ b_save,
         int rows, __nv_bfloat16* __restrict__ y_out, float* __restrict__ state_out) {
     glm_pdl::enter();
-    step_kernel_body<8, 16>(H, state_in, q_in, k_save, v_save, g_save, b_save, rows, y_out, state_out);
+    step_kernel_body<8, 8>(H, state_in, q_in, k_save, v_save, g_save, b_save, rows, y_out, state_out);
 }
 
 extern "C" __global__ void __launch_bounds__(128) tf_glm_kda_out(
