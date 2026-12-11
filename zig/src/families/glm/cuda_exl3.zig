@@ -259,27 +259,69 @@ pub fn linearSupported(info: MatrixInfo) bool {
     return info.cb == .mul1 and (info.k2 == 10 or info.k2 == 12) and info.k % 128 == 0 and info.n % 128 == 0;
 }
 
+pub fn linearCutSupported(info: MatrixInfo, row_lo: usize, row_hi: usize, col_lo: usize, col_hi: usize) bool {
+    return linearSupported(info) and
+        row_lo < row_hi and row_hi <= info.n and (row_lo % 128) == 0 and (row_hi % 128) == 0 and
+        col_lo < col_hi and col_hi <= info.k and (col_lo % 128) == 0 and (col_hi % 128) == 0;
+}
+
 /// Upload an EXL3 linear `module` from `ck` directly (trellis, suh, svh) without dequantization.
 pub fn loadLinear(L: anytype, ck: *core.Checkpoint, module: []const u8, comptime name: []const u8, args: anytype) !cuda.exl3.Weight {
     const info = try matrixInfo(ck, module);
-    if (!linearSupported(info)) return error.UnreadableExl3;
+    return loadLinearCut(L, ck, module, 0, info.n, 0, info.k, null, name, args);
+}
+
+/// Upload a 128-aligned slice [row_lo, row_hi) x [col_lo, col_hi) of an EXL3 linear `module` directly without dequantization.
+/// Because EXL3 Hadamard transforms operate independently on 128-element blocks along both K and N, any 128-aligned slice is exact.
+pub fn loadLinearCut(
+    L: anytype,
+    ck: *core.Checkpoint,
+    module: []const u8,
+    row_lo: usize,
+    row_hi: usize,
+    col_lo: usize,
+    col_hi: usize,
+    shared_suh: ?u64,
+    comptime name: []const u8,
+    args: anytype,
+) !cuda.exl3.Weight {
+    const info = try matrixInfo(ck, module);
+    if (!linearCutSupported(info, row_lo, row_hi, col_lo, col_hi)) return error.UnreadableExl3;
     var buf: [256]u8 = undefined;
     const t = try ck.get(try std.fmt.bufPrint(&buf, "{s}.trellis", .{module}));
     const suh = try ck.get(try std.fmt.bufPrint(&buf, "{s}.suh", .{module}));
     const svh = try ck.get(try std.fmt.bufPrint(&buf, "{s}.svh", .{module}));
     if (suh.dtype != .f16 or suh.numel() != info.k or svh.dtype != .f16 or svh.numel() != info.n) return error.UnreadableExl3;
+    const sub_n = row_hi - row_lo;
+    const sub_k = col_hi - col_lo;
+    const tile = tileBytes(info.k2);
+    const full_row_bytes = (info.n / 16) * tile;
+    const kt0 = col_lo / 16;
+    const kt_len = sub_k / 16;
+    const nt0 = row_lo / 16;
+    const nt_len = sub_n / 16;
     const keep_mod = @import("cuda_upload_owner.zig");
-    const pt = try keep_mod.keep(L, try cuda.DeviceBuffer.fromHost(L.d, t.bytes), name ++ ".t", args);
-    const psuh = try keep_mod.keep(L, try cuda.DeviceBuffer.fromHost(L.d, suh.bytes), name ++ ".suh", args);
-    const psvh = try keep_mod.keep(L, try cuda.DeviceBuffer.fromHost(L.d, svh.bytes), name ++ ".svh", args);
-    const st = cuda.exl3.strides(info.k, info.n, info.k2, false);
+    const pt = if (row_lo == 0 and row_hi == info.n)
+        try keep_mod.keep(L, try cuda.DeviceBuffer.fromHost(L.d, t.bytes[kt0 * full_row_bytes ..][0 .. kt_len * full_row_bytes]), name ++ ".t", args)
+    else blk: {
+        const sliced = try L.gpa.alloc(u8, kt_len * nt_len * tile);
+        defer L.gpa.free(sliced);
+        for (0..kt_len) |kr| {
+            const src_off = (kt0 + kr) * full_row_bytes + nt0 * tile;
+            @memcpy(sliced[kr * nt_len * tile ..][0 .. nt_len * tile], t.bytes[src_off..][0 .. nt_len * tile]);
+        }
+        break :blk try keep_mod.keep(L, try cuda.DeviceBuffer.fromHost(L.d, sliced), name ++ ".t", args);
+    };
+    const psuh = shared_suh orelse try keep_mod.keep(L, try cuda.DeviceBuffer.fromHost(L.d, suh.bytes[col_lo * 2 .. col_hi * 2]), name ++ ".suh", args);
+    const psvh = try keep_mod.keep(L, try cuda.DeviceBuffer.fromHost(L.d, svh.bytes[row_lo * 2 .. row_hi * 2]), name ++ ".svh", args);
+    const st = cuda.exl3.strides(sub_k, sub_n, info.k2, false);
     return .{
         .trellis = pt,
         .suh = psuh,
         .svh = psvh,
         .bias = 0,
-        .k = @intCast(info.k),
-        .n = @intCast(info.n),
+        .k = @intCast(sub_k),
+        .n = @intCast(sub_n),
         .halves = info.k2,
         .codebook = info.cb,
         .stride_k = st.k,

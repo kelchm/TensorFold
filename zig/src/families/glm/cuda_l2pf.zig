@@ -92,7 +92,7 @@ const Sources = struct {
         switch (w) {
             .bf16 => |p| s.add(p),
             .fp8g, .mxfp8 => |q| s.lane(q),
-            .exl3 => |ex| if (ex.len > 0) s.add(ex.parts[0].trellis),
+            .exl3 => |ex| for (ex.parts[0..ex.len]) |part| s.add(part.trellis),
         }
     }
 };

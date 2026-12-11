@@ -329,17 +329,28 @@ pub const Linear = struct {
     pub fn matmulGroupStrided(l: *const Linear, s: Stream, ws: []const Weight, x: u64, x_dtype: DType, m: usize, ys: []const u64, y_dtype: DType, o_stride: usize, xh: u64, z: u64, counters: u64) !void {
         if (!groupable(ws, m) or ys.len != ws.len) return error.Exl3Group;
         const k = ws[0].k;
-        var rot: RotGroupC = .{ .x = x, .suh = @splat(0), .xh = @splat(0), .x_dtype = @backingInt(x_dtype), .m = @intCast(m), .k = @intCast(k), .count = @intCast(ws.len) };
+        var shared_suh = true;
+        for (ws[1..]) |w| {
+            if (w.suh != ws[0].suh) shared_suh = false;
+        }
+        var rot: RotGroupC = .{ .x = x, .suh = @splat(0), .xh = @splat(0), .x_dtype = @backingInt(x_dtype), .m = @intCast(m), .k = @intCast(k), .count = @intCast(if (shared_suh) 1 else ws.len) };
         var g: GroupArgsC = .{ .l = undefined, .ends = @splat(0) };
         var zat = z;
         var cat = counters;
         var end: i32 = 0;
+        if (shared_suh) {
+            rot.suh[0] = ws[0].suh;
+            rot.xh[0] = xh;
+        }
         for (ws, ys, 0..) |w, y, i| {
             const p = planOf(w);
             if (p.sk > 1 and z == 0) return error.Exl3Scratch;
-            rot.suh[i] = w.suh;
-            rot.xh[i] = xh + i * m * k * 2;
-            g.l[i] = .{ .xh = rot.xh[i], .t = w.trellis, .stride_k = @intCast(w.stride_k), .stride_nb = @intCast(w.stride_nb), .svh = w.svh, .bias = w.bias, .y = y, .z = if (p.sk > 1) zat else 0, .counters = cat, .y_dtype = @backingInt(y_dtype), .n = @intCast(w.n), .sk = @intCast(p.sk), .m = @intCast(m), .k = @intCast(k), .o_stride = @intCast(if (o_stride > 0) o_stride else w.n) };
+            const slot_xh = if (shared_suh) xh else xh + i * m * k * 2;
+            if (!shared_suh) {
+                rot.suh[i] = w.suh;
+                rot.xh[i] = slot_xh;
+            }
+            g.l[i] = .{ .xh = slot_xh, .t = w.trellis, .stride_k = @intCast(w.stride_k), .stride_nb = @intCast(w.stride_nb), .svh = w.svh, .bias = w.bias, .y = y, .z = if (p.sk > 1) zat else 0, .counters = cat, .y_dtype = @backingInt(y_dtype), .n = @intCast(w.n), .sk = @intCast(p.sk), .m = @intCast(m), .k = @intCast(k), .o_stride = @intCast(if (o_stride > 0) o_stride else w.n) };
             zat += zBytes(w, m);
             cat += counterBytes(w);
             end += @intCast(w.n / 128 * p.sk);
@@ -359,6 +370,47 @@ pub const Linear = struct {
             else => return error.Exl3Group,
         };
         try launch_.launch(l.group[hidx + @as(usize, if (wk == 4) 0 else 1)], .{ .grid = .{ .x = @intCast(end), .y = 1, .z = 1 }, .block = .{ .x = wk * 32, .y = 1, .z = 1 }, .shared = sharedBytes(ws[0], m), .pdl = l.pdl }, s, &ga);
+    }
+
+    /// Single-weight FP16 rotation of `x` [m, k] into `xh` (`m * k` fp16).
+    pub fn rotIn(l: *const Linear, s: Stream, w: Weight, x: u64, x_dtype: DType, m: usize, xh: u64) !void {
+        if (m == 0 or xh == 0 or (w.k & 127) != 0) return error.Exl3Shape;
+        var r: launch_.Args = .{};
+        r.add(x);
+        r.add(w.suh);
+        r.add(xh);
+        r.add(@as(i32, @backingInt(x_dtype)));
+        r.add(@as(i32, @intCast(m)));
+        r.add(@as(i32, @intCast(w.k)));
+        try launch_.launch(l.rot_in, .{
+            .grid = .{ .x = @intCast((w.k / 128 + 3) / 4), .y = @intCast(m), .z = 1 },
+            .block = .{ .x = 128, .y = 1, .z = 1 },
+            .shared = 0,
+            .pdl = l.pdl,
+        }, s, &r);
+    }
+
+    /// Single-weight FP8 rotation of `x` [m, k] into `xh`: `x8` (`m * k` B) + aligned `xsc` (`m * 4` B).
+    pub fn rotInFp8(l: *const Linear, s: Stream, w: Weight, x: u64, x_dtype: DType, m: usize, xh: u64) !void {
+        if (m == 0 or xh == 0 or w.k > 16384 or (w.k & 127) != 0) return error.Exl3Shape;
+        const sc_off: usize = ((m * w.k + 255) / 256) * 256;
+        const threads: u32 = if (w.k > 8192) 512 else 256;
+        var r: launch_.Args = .{};
+        r.add(RotInFp8C{
+            .x = x,
+            .suh = w.suh,
+            .x8 = xh,
+            .xsc = xh + sc_off,
+            .x_dtype = @backingInt(x_dtype),
+            .m = @intCast(m),
+            .k = @intCast(w.k),
+        });
+        try launch_.launch(l.rot_in_fp8, .{
+            .grid = .{ .x = @intCast(m), .y = 1, .z = 1 },
+            .block = .{ .x = threads, .y = 1, .z = 1 },
+            .shared = 0,
+            .pdl = l.pdl,
+        }, s, &r);
     }
 
     /// Single-pass rotation of `x` [m, k] for 2 or 3 weights sharing `x` into contiguous `xh` slots (`m * k` fp16 each).

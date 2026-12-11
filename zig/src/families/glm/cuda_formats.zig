@@ -254,7 +254,7 @@ pub fn cut(L: anytype, ck: *core.Checkpoint, mods: []const []const u8, parts: []
                 infos[j] = try exl3.matrixInfo(ck, m);
                 const r = q.rows orelse [2]usize{ 0, infos[j].n };
                 const c = q.cols orelse [2]usize{ 0, infos[j].k };
-                if (r[0] != 0 or r[1] != infos[j].n or c[0] != 0 or c[1] != infos[j].k or !exl3.linearSupported(infos[j])) {
+                if (!exl3.linearCutSupported(infos[j], r[0], r[1], c[0], c[1])) {
                     native_ok = false;
                 }
                 if (j == 0) k_width = c[1] - c[0] else if (k_width != c[1] - c[0]) return error.UnreadableFormat;
@@ -262,8 +262,10 @@ pub fn cut(L: anytype, ck: *core.Checkpoint, mods: []const []const u8, parts: []
             }
             if (native_ok) {
                 var ep: projection.Exl3Proj = .{ .len = @intCast(parts.len) };
-                for (mods, 0..) |m, j| {
-                    ep.parts[j] = try exl3.loadLinear(L, ck, m, name, args);
+                for (parts, mods, 0..) |q, m, j| {
+                    const r = q.rows orelse [2]usize{ 0, infos[j].n };
+                    const c = q.cols orelse [2]usize{ 0, infos[j].k };
+                    ep.parts[j] = try exl3.loadLinearCut(L, ck, m, r[0], r[1], c[0], c[1], null, name, args);
                 }
                 return .{ .exl3 = ep };
             }

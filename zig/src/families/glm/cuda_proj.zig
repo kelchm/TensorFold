@@ -71,8 +71,13 @@ pub fn matmulStrided(set: glue.Set, stream: cuda.Stream, w: Proj, x: u64, x_stri
                 try lin.matmulGroupStrided(stream, parts, x_in, .bf16, m, ys[0..ex.len], y_dtype, o_stride, sc.xh, sc.z, sc.counters);
                 return;
             }
-            if (m > 128 and ex.len > 1 and ex.len <= 3 and ex.len * m * k <= sc.xh_elems) {
-                if (set.exl3_pfd) |pfd| {
+            if (m > 128 and ex.len > 1 and ex.len <= 3) {
+                var shared_suh = true;
+                for (parts[1..]) |pw| {
+                    if (pw.suh != parts[0].suh) shared_suh = false;
+                }
+                const xh_slots: usize = if (shared_suh) 1 else ex.len;
+                if (xh_slots * m * k <= sc.xh_elems) if (set.exl3_pfd) |pfd| {
                     var all_pfd = true;
                     for (parts) |pw| {
                         if (!cuda.exl3.Pfdense.supports(pw)) all_pfd = false;
@@ -80,25 +85,35 @@ pub fn matmulStrided(set: glue.Set, stream: cuda.Stream, w: Proj, x: u64, x_stri
                     if (all_pfd) {
                         const use_fp8 = k <= 16384 and cuda.exl3.pfdenseFp8TcOn();
                         if (use_fp8) {
-                            try lin.rotGroupFp8(stream, parts, x_in, .bf16, m, sc.xh);
+                            if (shared_suh) {
+                                try lin.rotInFp8(stream, parts[0], x_in, .bf16, m, sc.xh);
+                            } else {
+                                try lin.rotGroupFp8(stream, parts, x_in, .bf16, m, sc.xh);
+                            }
                             var n_off: usize = 0;
                             for (parts, 0..) |pw, j| {
                                 const out_p = out + n_off * elem_bytes;
-                                try pfd.matmulPreRotFp8(stream, pw, m, out_p, y_dtype, o_stride, sc.xh + j * m * k * 2, j == 0 and lin.pdl);
+                                const slot = if (shared_suh) sc.xh else sc.xh + j * m * k * 2;
+                                try pfd.matmulPreRotFp8(stream, pw, m, out_p, y_dtype, o_stride, slot, j == 0 and lin.pdl);
                                 n_off += pw.n;
                             }
                         } else {
-                            try lin.rotGroup(stream, parts, x_in, .bf16, m, sc.xh);
+                            if (shared_suh) {
+                                try lin.rotIn(stream, parts[0], x_in, .bf16, m, sc.xh);
+                            } else {
+                                try lin.rotGroup(stream, parts, x_in, .bf16, m, sc.xh);
+                            }
                             var n_off: usize = 0;
                             for (parts, 0..) |pw, j| {
                                 const out_p = out + n_off * elem_bytes;
-                                try pfd.matmulPreRot(stream, pw, m, out_p, y_dtype, o_stride, sc.xh + j * m * k * 2, j == 0 and lin.pdl);
+                                const slot = if (shared_suh) sc.xh else sc.xh + j * m * k * 2;
+                                try pfd.matmulPreRot(stream, pw, m, out_p, y_dtype, o_stride, slot, j == 0 and lin.pdl);
                                 n_off += pw.n;
                             }
                         }
                         return;
                     }
-                }
+                };
             }
             var n_off: usize = 0;
             for (parts) |pw| {

@@ -259,15 +259,32 @@ const Loader = struct {
             const ga = try L.get("layers.{d}.self_attn.g_a_proj.weight", .{i});
             const bp = try L.get("layers.{d}.self_attn.b_proj.weight", .{i});
             const qkv_rows = 3 * h.len() * dk;
-            var native_exl3 = h.lo == 0 and h.hi == c.kda_heads;
+            var native_exl3 = true;
             if (std.c.getenv("TF_GLM_EXL3_DENSE")) |v| {
                 if (v[0] == '0') native_exl3 = false;
             }
             if (native_exl3) {
                 const info = try exl3.matrixInfo(L.ck, qkv_mod);
-                if (exl3.linearSupported(info) and info.n == qkv_rows and info.k == c.hidden) {
-                    var ep: projection.Exl3Proj = .{ .len = 1 };
-                    ep.parts[0] = try exl3.loadLinear(L, L.ck, qkv_mod, "layers.{d}.kda.qkv", .{i});
+                if (h.lo == 0 and h.hi == c.kda_heads) {
+                    if (exl3.linearSupported(info) and info.n == qkv_rows and info.k == c.hidden) {
+                        var ep: projection.Exl3Proj = .{ .len = 1 };
+                        ep.parts[0] = try exl3.loadLinear(L, L.ck, qkv_mod, "layers.{d}.kda.qkv", .{i});
+                        try L.whole(fa, .bf16);
+                        try L.whole(ga, .bf16);
+                        try L.rows(bp, h.lo, h.hi, c.kda_heads, .bf16);
+                        const rest = try L.put("layers.{d}.kda.rest", .{i});
+                        break :blk .{ .split = .{ .qkv = .{ .exl3 = ep }, .rest = rest } };
+                    }
+                } else if (info.n == 3 * all and info.k == c.hidden and
+                    exl3.linearCutSupported(info, hr[0], hr[1], 0, c.hidden) and
+                    exl3.linearCutSupported(info, all + hr[0], all + hr[1], 0, c.hidden) and
+                    exl3.linearCutSupported(info, 2 * all + hr[0], 2 * all + hr[1], 0, c.hidden))
+                {
+                    var ep: projection.Exl3Proj = .{ .len = 3 };
+                    ep.parts[0] = try exl3.loadLinearCut(L, L.ck, qkv_mod, hr[0], hr[1], 0, c.hidden, null, "layers.{d}.kda.q", .{i});
+                    const shared_suh = ep.parts[0].suh;
+                    ep.parts[1] = try exl3.loadLinearCut(L, L.ck, qkv_mod, all + hr[0], all + hr[1], 0, c.hidden, shared_suh, "layers.{d}.kda.k", .{i});
+                    ep.parts[2] = try exl3.loadLinearCut(L, L.ck, qkv_mod, 2 * all + hr[0], 2 * all + hr[1], 0, c.hidden, shared_suh, "layers.{d}.kda.v", .{i});
                     try L.whole(fa, .bf16);
                     try L.whole(ga, .bf16);
                     try L.rows(bp, h.lo, h.hi, c.kda_heads, .bf16);
