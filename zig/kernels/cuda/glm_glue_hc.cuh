@@ -540,7 +540,8 @@ __device__ __forceinline__ void hc_post_partial_r16_mma_body(
     const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ xout,
     const void* __restrict__ g_or_ey, int y_f32, const float* __restrict__ sy, const float* __restrict__ wts, int slots,
     const float* __restrict__ post, const float* __restrict__ comb,
-    const __nv_bfloat16* __restrict__ fn, float* __restrict__ part, int64_t d, int64_t rows) {
+    const __nv_bfloat16* __restrict__ fn, float* __restrict__ part, int64_t d, int64_t rows,
+    int64_t g_rs = 0, int world = 1) {
   using glm_glue::bf;
   using glm_glue::rbf;
   constexpr int R = 16, KB = 1024, NB = 16, S = 4;
@@ -597,8 +598,15 @@ __device__ __forceinline__ void hc_post_partial_r16_mma_body(
           }
         }
       } else {
-        if (y_f32) glm_glue::ld8(static_cast<const float*>(g_or_ey) + r * d + c, branch);
-        else glm_glue::ld8(static_cast<const __nv_bfloat16*>(g_or_ey) + r * d + c, branch);
+        if (y_f32) {
+          if (world > 1) {
+            glm_glue::ranks8(static_cast<const float*>(g_or_ey), g_rs, r * d + c, world, branch);
+          } else {
+            glm_glue::ld8(static_cast<const float*>(g_or_ey) + r * d + c, branch);
+          }
+        } else {
+          glm_glue::ld8(static_cast<const __nv_bfloat16*>(g_or_ey) + r * d + c, branch);
+        }
       }
       float xv[S][8];
 #pragma unroll
@@ -713,6 +721,15 @@ extern "C" __global__ void __launch_bounds__(256, 2)
                                float* __restrict__ part, int64_t d, int64_t rows) {
   glm_pdl::enter();
   hc_post_partial_r16_mma_body<false>(x, xout, g, 1, nullptr, nullptr, 0, post, comb, fn, part, d, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+    tf_glm_hc_post_partial_mma_tp(const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ xout,
+                                  const float* __restrict__ g, const float* __restrict__ post,
+                                  const float* __restrict__ comb, const __nv_bfloat16* __restrict__ fn,
+                                  float* __restrict__ part, int64_t d, int64_t rows, int64_t g_rs, int world) {
+  glm_pdl::enter();
+  hc_post_partial_r16_mma_body<false>(x, xout, g, 1, nullptr, nullptr, 0, post, comb, fn, part, d, rows, g_rs, world);
 }
 
 extern "C" __global__ void __launch_bounds__(256, 2)

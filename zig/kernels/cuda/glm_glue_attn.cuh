@@ -94,6 +94,13 @@ extern "C" __global__ void __launch_bounds__(512, 1)
   glm_pdl::enter();
   glm_attn::chunks_64_fp8_tc_direct(qa, lc, scales, pos, tok, cnt, ol, rows, heads, w, scale, sparse, pt, pstep);
 }
+extern "C" __global__ void __launch_bounds__(256, 1)
+    tf_glm_chunks_32_fp8_tc_direct(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales,
+                                   const int* pos, const int* tok, const int* cnt, __nv_bfloat16* ol, int64_t rows,
+                                   int64_t heads, int64_t w, float scale, int sparse, const int* pt, int64_t pstep) {
+  glm_pdl::enter();
+  glm_attn::chunks_32_fp8_tc_direct(qa, lc, scales, pos, tok, cnt, ol, rows, heads, w, scale, sparse, pt, pstep);
+}
 
 // latent._merge, block (row, head), 128 threads: chunks merged in order, o / l by div.full; skips sparse count-0 rows.
 extern "C" __global__ void __launch_bounds__(128)

@@ -376,6 +376,10 @@ pub fn exl3AtomicSyOn() bool {
         return f.ffnOut(r, l, rows, out, true);
     }
 
+    fn usePiecedAtomicSy(l: weights.Layer, rows: usize, prefill: bool) bool {
+        return prefill and rows >= 128 and l.ffn == .moe and moe.canAtomicSy(l.ffn.moe) and exl3AtomicSyOn();
+    }
+
     fn ffnOut(f: *const Forward, r: Rank, l: weights.Layer, rows: usize, out: ?u64, wide: bool) !void {
         const stamp = prof_mod.span(f.prof, f.stream, .ffn);
         defer stamp.end();
@@ -387,6 +391,10 @@ pub fn exl3AtomicSyOn() bool {
                 if (out) |o| try mlp.fillOut(f.mlpKernels(), f.stream, m, b.dense, 0, rows, b.prefill, o, wide);
             },
             .moe => |m| {
+                if (out == null and usePiecedAtomicSy(l, rows, b.prefill)) {
+                    try moe.bodyAtomicSy(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, rows, true);
+                    return;
+                }
                 try moe.body(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, rows, b.prefill);
                 if (out) |o| try moe.fill(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, 0, rows, b.prefill, o);
             },
@@ -404,7 +412,7 @@ pub fn exl3AtomicSyOn() bool {
     pub const Site = enum { mixer, ffn };
 
     /// forward.out_proj's fill of rows lo..hi at a site of layer `l` into `out` (this rank's rows of a piece).
-    pub fn fillRows(f: *const Forward, r: Rank, l: weights.Layer, site: Site, lo: usize, hi: usize, out: u64) !void {
+    pub fn fillRows(f: *const Forward, r: Rank, l: weights.Layer, site: Site, lo: usize, hi: usize, total_rows: usize, out: u64) !void {
         const stamp = prof_mod.span(f.prof, f.stream, .output_projection);
         defer stamp.end();
         const c = &r.w.config;
@@ -416,7 +424,10 @@ pub fn exl3AtomicSyOn() bool {
             },
             .ffn => switch (l.ffn) {
                 .dense => |m| try mlp.fill(f.mlpKernels(), f.stream, m, b.dense, lo, hi, b.prefill, out),
-                .moe => |m| try moe.fill(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, lo, hi, b.prefill, out),
+                .moe => |m| if (usePiecedAtomicSy(l, total_rows, b.prefill))
+                    try moe.fillAtomic(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, lo, hi, out)
+                else
+                    try moe.fill(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, lo, hi, b.prefill, out),
             },
         }
     }
@@ -461,12 +472,26 @@ pub fn exl3AtomicSyOn() bool {
         try glue.hcPre(f.set(), f.stream, b.x + lo * S * D * 2, hc.fn_w, hc.base, hc.scale, norm, b.normed + lo * D * 2, b.xs + lo * (D / 64) * 4, b.post + lo * S * 4, b.comb + lo * S * S * 4, b.hcpart, c.eps, c.hc_eps, c.sinkhorn, hi - lo, D, S);
     }
 
+    /// Fused hc_post + hc_pre of rows lo..hi from partials `g` [world][hi - lo][D].
+    fn postPreRows(f: *const Forward, r: Rank, g: u64, hc: weights.Hc, norm: glue.Norm, lo: usize, hi: usize) !void {
+        const c = &r.w.config;
+        const b = r.b;
+        const S: usize = c.hc;
+        const D: usize = c.hidden;
+        try glue.hcPostPreTp(f.set(), f.stream, b.x + lo * S * D * 2, g, b.post + lo * S * 4, b.comb + lo * S * S * 4, hc.fn_w, hc.base, hc.scale, norm, b.normed + lo * D * 2, b.xs + lo * (D / 64) * 4, b.post + lo * S * 4, b.comb + lo * S * S * 4, b.hcpart, c.eps, c.hc_eps, c.sinkhorn, hi - lo, D, S, r.w.share.world);
+    }
+
     /// One piece's glue after a site: hc_post, then the next layer's hc_pre or (after the last layer) the stream mean.
     pub fn glueRows(f: *const Forward, r: Rank, j: usize, site: Site, lo: usize, hi: usize, g: u64) !void {
         const stamp = prof_mod.span(f.prof, f.stream, .glue);
         defer stamp.end();
         const c = &r.w.config;
         const layers = r.w.layers;
+        const nr = hi - lo;
+        if (nr >= 64 and c.hidden == 4096 and c.hc == 4 and glue.hcMmaOn() and (site == .mixer or j + 1 < layers.len)) {
+            if (site == .mixer) return f.postPreRows(r, g, layers[j].ffn_hc, layers[j].post_norm, lo, hi);
+            return f.postPreRows(r, g, layers[j + 1].attn_hc, layers[j + 1].in_norm, lo, hi);
+        }
         try f.postRows(r, lo, hi, g);
         if (site == .mixer) return f.preRows(r, layers[j].ffn_hc, layers[j].post_norm, lo, hi);
         if (j + 1 < layers.len) return f.preRows(r, layers[j + 1].attn_hc, layers[j + 1].in_norm, lo, hi);

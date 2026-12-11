@@ -149,7 +149,7 @@ pub fn latentWriteFormatBatch(set: glue.Set, stream: cuda.Stream, lat: u64, lat_
 }
 
 pub fn attentionDenseBatch(set: glue.Set, stream: cuda.Stream, qa: u64, p: Partials, out: u64, total_rows: usize, heads: usize, max_nch: usize, scale: f32, batch: MlaDenseBatch) !void {
-    const use_32 = heads == 64 and total_rows * max_nch >= 14;
+    const use_32 = (heads == 64 and total_rows * max_nch >= 14) or (heads == 32 and total_rows * max_nch >= 24);
     const hb: usize = if (use_32) heads_tile_wide else heads_tile;
     const f = if (use_32) set.glue.chunks_32_fp8_paged_batch else set.glue.chunks_16_fp8_paged_batch;
     var a: cuda.Args = .{};
@@ -179,7 +179,7 @@ pub fn attention(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, t: Tab
 }
 
 pub fn useDirect64(scales: u64, t: Table, rows: usize, heads: usize) bool {
-    return scales != 0 and t.pt != 0 and heads == 64 and rows >= 64 and mla64On();
+    return scales != 0 and t.pt != 0 and (heads == 64 or (heads == 32 and mlaFp8TcOn())) and rows >= 64 and mla64On();
 }
 
 fn chunksDirect64(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, t: Table, pos: u64, tokens: u64, counts: u64, out: u64, rows: usize, heads: usize, lw: usize, w: usize, scale: f32, sparse: bool) !void {
@@ -187,7 +187,9 @@ fn chunksDirect64(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scale
     if (sparse and !t.logical) return error.TokenUnits;
     var a: cuda.Args = .{};
     inline for (.{ qa, cache, scales, pos, tokens, counts, out, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)), @as(i64, @intCast(w)), scale, @as(c_int, @intFromBool(sparse)), t.pt, @as(i64, @intCast(t.ps)) }) |v| a.add(v);
-    if (mlaFp8TcOn()) {
+    if (heads == 32) {
+        try cuda_pdl.launch(set.glue.chunks_32_fp8_tc_direct, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 256 }, .shared = glue.chunks32_fp8_tc_smem }, stream, &a);
+    } else if (mlaFp8TcOn()) {
         try cuda_pdl.launch(set.glue.chunks_64_fp8_tc_direct, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 512 }, .shared = glue.chunks64_fp8_tc_smem }, stream, &a);
     } else {
         try cuda_pdl.launch(set.glue.chunks_64_fp8_paged_direct, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 512 }, .shared = glue.chunks64_fp8_smem }, stream, &a);
@@ -213,7 +215,7 @@ fn chunks(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, 
     const use_64 = paged8 and heads == 64 and (rows >= 16 or (rows * nch >= 24)) and mla64On();
     // On 48-SM GB10, rows * nch in [14..23] (e.g. R=4..5 sparse decode with 4 chunks) spills chunks_16 (64 CTAs)
     // into a partial 2nd wave; chunks_32 (32 CTAs) fits in 1 wave and saves ~0.8 ms/round.
-    const eff_hb = if (!use_64 and paged8 and heads == 64 and hb == heads_tile and rows * nch >= 14) heads_tile_wide else hb;
+    const eff_hb = if (!use_64 and paged8 and hb == heads_tile and ((heads == 64 and rows * nch >= 14) or (heads == 32 and rows * nch >= 24))) heads_tile_wide else hb;
     const use_sp_kt16 = !use_64 and paged8 and sparse and (eff_hb == heads_tile or eff_hb == heads_tile_wide);
     const f = if (use_64) set.glue.chunks_64_fp8_paged else switch (eff_hb) {
         heads_tile => if (!kv8) set.glue.chunks_16 else if (use_sp_kt16) set.glue.chunks_16_fp8_paged_sp else if (paged8) set.glue.chunks_16_fp8_paged else set.glue.chunks_16_fp8,

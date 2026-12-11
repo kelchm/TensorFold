@@ -970,26 +970,29 @@ __device__ __forceinline__ int swzp_off(int row, int c) {
   return row * 32 + ((c ^ (row & 1)) << 4);
 }
 
-// Single-pass 64-head FP8 Tensor Core MLA (QMMA.16832.F32.E4M3.E4M3, KT=32, ST=2, 512t, 71,680 B SMEM, 0 spills):
+// Single-pass FP8 Tensor Core MLA (QMMA.16832.F32.E4M3.E4M3, KT=32, ST=2, 0 spills):
 // Uses per-head dynamic Q scale + per-tile KV scale S_tile with direct-accumulate QMMA PV (3 barriers/32-key tile)
 // and zero-conflict ldmatrix.m8n8.x4.trans + PRMT V transpose. Eliminates all FP8->BF16 KV dequantization.
-__device__ void chunks_64_fp8_tc_direct(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales,
-                                        const int* pos, const int* tok, const int* cnt, __nv_bfloat16* ol,
-                                        int64_t rows, int64_t heads, int64_t w, float scale, int sparse,
-                                        const int* pt, int64_t pstep) {
-  constexpr int HB = 64, KT32 = 32, MT = 2, KW = LW;
+// Instantiated for (HB=64, WARPS=16, 512t) on TP=1 and (HB=32, WARPS=8, 256t) on TP=2.
+template <int HB, int WARPS>
+__device__ void chunks_fp8_tc_direct_body(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales,
+                                          const int* pos, const int* tok, const int* cnt, __nv_bfloat16* ol,
+                                          int64_t rows, int64_t heads, int64_t w, float scale, int sparse,
+                                          const int* pt, int64_t pstep) {
+  constexpr int KT32 = 32, MT = 2, KW = LW;
+  constexpr int KEYS_PER_WARP = KT32 / WARPS;
   extern __shared__ __align__(16) unsigned char smem[];
-  unsigned char* qs8 = smem;                               // 32,768 B
+  unsigned char* qs8 = smem;                               // HB * 512 B
   unsigned char* kv8_ring = qs8 + HB * KW;                 // 32,768 B (2 * 32 * 512)
-  unsigned char* ps8 = kv8_ring + 2 * KT32 * KW;           // 2,048 B
-  float* qsc = reinterpret_cast<float*>(ps8 + HB * KT32);  // 256 B
+  unsigned char* ps8 = kv8_ring + 2 * KT32 * KW;           // HB * 32 B
+  float* qsc = reinterpret_cast<float*>(ps8 + HB * KT32);  // HB * 4 B
   float* ksc_ring = qsc + HB;                              // 256 B
-  float* red = ksc_ring + 2 * KT32;                        // 1,024 B
-  float* stat = red + HB * 4;                              // 1,024 B
-  float* m_sh = stat + HB * 4;                             // 256 B
-  float* m_next = m_sh + HB;                               // 256 B
-  float* l_sh = m_next + HB;                               // 256 B
-  float* alp_sh = l_sh + HB;                               // 256 B
+  float* red = ksc_ring + 2 * KT32;                        // HB * 16 B
+  float* stat = red + HB * 4;                              // HB * 16 B
+  float* m_sh = stat + HB * 4;                             // HB * 4 B
+  float* m_next = m_sh + HB;                               // HB * 4 B
+  float* l_sh = m_next + HB;                               // HB * 4 B
+  float* alp_sh = l_sh + HB;                               // HB * 4 B
   float* s_sh = alp_sh + HB;                               // 16 B (running S_tile, 448/S_tile, S_prev/S_tile)
 
   const int t = threadIdx.x, lane = t & 31, warp = t >> 5, g = lane >> 2, q = lane & 3;
@@ -1008,7 +1011,7 @@ __device__ void chunks_64_fp8_tc_direct(const __nv_bfloat16* qa, const unsigned 
   if (n <= 0) return;
   const int64_t tiles = (n + KT32 - 1) / KT32;
 
-  for (int h = warp; h < HB; h += 16) {
+  for (int h = warp; h < HB; h += WARPS) {
     const __nv_bfloat16* qr = qa + (r * heads + h) * KW;
     float amax = 0.0f;
 #pragma unroll
@@ -1039,8 +1042,8 @@ __device__ void chunks_64_fp8_tc_direct(const __nv_bfloat16* qa, const unsigned 
     float* dst_ksc = ksc_ring + st * KT32;
     const int64_t first = tile * KT32;
 #pragma unroll
-    for (int kk = 0; kk < 2; ++kk) {
-      const int key = warp * 2 + kk;
+    for (int kk = 0; kk < KEYS_PER_WARP; ++kk) {
+      const int key = warp * KEYS_PER_WARP + kk;
       const int64_t ki = first + key;
       const bool ok = ki < n;
       int64_t page = 0;
@@ -1217,6 +1220,20 @@ __device__ void chunks_64_fp8_tc_direct(const __nv_bfloat16* qa, const unsigned 
       *reinterpret_cast<uint2*>(dst1 + c * 16 + q * 4) = p1;
     }
   }
+}
+
+__device__ void chunks_64_fp8_tc_direct(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales,
+                                        const int* pos, const int* tok, const int* cnt, __nv_bfloat16* ol,
+                                        int64_t rows, int64_t heads, int64_t w, float scale, int sparse,
+                                        const int* pt, int64_t pstep) {
+  chunks_fp8_tc_direct_body<64, 16>(qa, lc, scales, pos, tok, cnt, ol, rows, heads, w, scale, sparse, pt, pstep);
+}
+
+__device__ void chunks_32_fp8_tc_direct(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales,
+                                        const int* pos, const int* tok, const int* cnt, __nv_bfloat16* ol,
+                                        int64_t rows, int64_t heads, int64_t w, float scale, int sparse,
+                                        const int* pt, int64_t pstep) {
+  chunks_fp8_tc_direct_body<32, 8>(qa, lc, scales, pos, tok, cnt, ol, rows, heads, w, scale, sparse, pt, pstep);
 }
 
 // Sparse / decode chunked attention: one warp per key tile...

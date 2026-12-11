@@ -143,6 +143,7 @@ extern "C" __global__ void tf_glm_combine(
 }
 
 // glue._combine + shared slot read directly from sy (fp32 [rows][d]): skips tf_glm_put_slot copy, bit-identical!
+// When slots == 0, y holds Q16 int32 atomic-accumulated routed outputs [rows][d] and out = sy + y * (1/65536).
 extern "C" __global__ void tf_glm_combine_shared(
         const void* y, int y_f32, const float* sy, const float* wts, float* out, int64_t d, int slots) {
   glm_pdl::enter();
@@ -150,23 +151,38 @@ extern "C" __global__ void tf_glm_combine_shared(
   if (c >= d) return;
   const int64_t r = blockIdx.x;
   float a[8] = {};
-  for (int k = 0; k < slots - 1; ++k) {
-    const int64_t i = (r * slots + k) * d + c;
-    float v[8];
-    if (y_f32)
-      glm_glue::ld8(static_cast<const float*>(y) + i, v);
-    else
-      glm_glue::ld8(static_cast<const __nv_bfloat16*>(y) + i, v);
-    const float w = wts[r * slots + k];
-    for (int j = 0; j < 8; ++j) a[j] = __fmaf_rn(v[j], w, a[j]);
-  }
-  {
-    float v[8];
-    glm_glue::ld8(sy + r * d + c, v);
-    const float w = wts[r * slots + (slots - 1)];
-    for (int j = 0; j < 8; ++j) {
-      const float sv = y_f32 ? v[j] : rbf(v[j]);
-      a[j] = __fmaf_rn(sv, w, a[j]);
+  if (slots == 0) {
+    if (sy != nullptr) glm_glue::ld8(sy + r * d + c, a);
+    const int4 a0 = *reinterpret_cast<const int4*>(static_cast<const int*>(y) + r * d + c);
+    const int4 a1 = *reinterpret_cast<const int4*>(static_cast<const int*>(y) + r * d + c + 4);
+    constexpr float INV_SCALE = 1.0f / 65536.0f;
+    a[0] += static_cast<float>(a0.x) * INV_SCALE;
+    a[1] += static_cast<float>(a0.y) * INV_SCALE;
+    a[2] += static_cast<float>(a0.z) * INV_SCALE;
+    a[3] += static_cast<float>(a0.w) * INV_SCALE;
+    a[4] += static_cast<float>(a1.x) * INV_SCALE;
+    a[5] += static_cast<float>(a1.y) * INV_SCALE;
+    a[6] += static_cast<float>(a1.z) * INV_SCALE;
+    a[7] += static_cast<float>(a1.w) * INV_SCALE;
+  } else {
+    for (int k = 0; k < slots - 1; ++k) {
+      const int64_t i = (r * slots + k) * d + c;
+      float v[8];
+      if (y_f32)
+        glm_glue::ld8(static_cast<const float*>(y) + i, v);
+      else
+        glm_glue::ld8(static_cast<const __nv_bfloat16*>(y) + i, v);
+      const float w = wts[r * slots + k];
+      for (int j = 0; j < 8; ++j) a[j] = __fmaf_rn(v[j], w, a[j]);
+    }
+    {
+      float v[8];
+      glm_glue::ld8(sy + r * d + c, v);
+      const float w = wts[r * slots + (slots - 1)];
+      for (int j = 0; j < 8; ++j) {
+        const float sv = y_f32 ? v[j] : rbf(v[j]);
+        a[j] = __fmaf_rn(sv, w, a[j]);
+      }
     }
   }
   float* o = out + r * d + c;

@@ -74,12 +74,13 @@ pub const Pieces = struct {
 pub fn exchangePieces(f: *const Forward, p: *const Pieces, j: usize, site: Site, cut: []const [2]usize) !void {
     defer prof.context(f.prof, j, null, if (site == .mixer) .mixer else .ffn);
     const D = f.ranks[0].w.config.hidden;
+    const total_rows = if (cut.len > 0) cut[cut.len - 1][1] else 0;
     for (cut, 0..) |piece, q| {
         prof.context(f.prof, j, q, if (site == .mixer) .mixer else .ffn);
         const lo = piece[0];
         const n = piece[1] - lo;
         const split = f.splits(n);
-        for (f.ranks) |r| try f.fillRows(r, r.w.layers[j], site, lo, piece[1], if (split) r.b.part + lo * D * 4 else room(r, lo) + r.w.share.rank * n * D * 4);
+        for (f.ranks) |r| try f.fillRows(r, r.w.layers[j], site, lo, piece[1], total_rows, if (split) r.b.part + lo * D * 4 else room(r, lo) + r.w.share.rank * n * D * 4);
         try p.filled[q].record(f.stream);
         var stamp = prof.span(f.prof, p.side, .wait_filled);
         try p.side.wait(p.filled[q]);

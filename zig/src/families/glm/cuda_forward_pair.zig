@@ -61,11 +61,12 @@ fn exchangeGlue(f: *const Forward, p: *const Pieces, j: usize, site: Site, cut: 
     const last = site == .ffn and j + 1 == f.ranks[0].w.layers.len;
     var g = f.*; // the glue's launches go on the side stream
     g.stream = p.side;
+    const total_rows = if (cut.len > 0) cut[cut.len - 1][1] else 0;
     for (cut, 0..) |piece, q| {
         const lo = piece[0];
         const n = piece[1] - lo;
         const split = f.splits(n);
-        for (f.ranks) |r| try f.fillRows(r, r.w.layers[j], site, lo, piece[1], if (split) r.b.part + lo * D * 4 else room(r, lo) + r.w.share.rank * n * D * 4);
+        for (f.ranks) |r| try f.fillRows(r, r.w.layers[j], site, lo, piece[1], total_rows, if (split) r.b.part + lo * D * 4 else room(r, lo) + r.w.share.rank * n * D * 4);
         try p.filled[q].record(f.stream);
         try p.side.wait(p.filled[q]);
         try pieces.partials(f, p, lo, n, split);
