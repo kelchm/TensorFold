@@ -24,14 +24,14 @@ fn built(k2: u32) bool {
 pub fn eligible(l: ex.Layer) bool {
     const w = widths(l);
     const ok_cb = (l.codebook == .mcg and built(w.gu) and built(w.d)) or
-        (l.codebook == .mul1 and (w.gu == 4 or w.gu == 5) and (w.d == 4 or w.d == 5));
+        (l.codebook == .mul1 and (w.gu == 4 or w.gu == 5 or w.gu == 8) and (w.d == 4 or w.d == 5 or w.d == 8));
     return ok_cb and l.gu_stride == 0 and l.dims > 0 and l.width > 0 and l.dims % 256 == 0 and l.width % 128 == 0 and (l.act_mode == 0 or l.act_mode == 1);
 }
-/// Atomic-sy prompt path (3-bit mcg, or 2/2.5-bit mul1 down): accumulates weighted routed outputs directly into pre-populated `sy[rows, D]` via column-grouped bit-deterministic atomicAdd.
+/// Atomic-sy prompt path (3-bit mcg, or 2/2.5/4-bit mul1 down): accumulates weighted routed outputs directly into pre-populated `sy[rows, D]` via column-grouped bit-deterministic atomicAdd.
 pub fn canAtomicSy(l: ex.Layer) bool {
     if (!eligible(l)) return false;
     const w = widths(l);
-    const ok_down = (l.codebook == .mcg and w.d == 6) or (l.codebook == .mul1 and (w.d == 4 or w.d == 5));
+    const ok_down = (l.codebook == .mcg and w.d == 6) or (l.codebook == .mul1 and (w.d == 4 or w.d == 5 or w.d == 8));
     return ok_down and (l.width & 63) == 0 and (l.dims / 128) % 4 == 0;
 }
 fn mul(a: usize, b: usize) !usize {
@@ -43,10 +43,11 @@ fn add(a: usize, b: usize) !usize {
 fn aligned(n: usize) !usize {
     return (try add(n, 255)) / 256 * 256;
 }
-/// Whether the specialized 2.5-bit mul1 non-shared-X interleaved prompt path applies.
+/// Whether the specialized 2.5-bit / 4-bit mul1 non-shared-X interleaved prompt path applies.
 pub fn useNsx(l: ex.Layer, slots: usize, has_skip: bool) bool {
     const w = widths(l);
-    return l.codebook == .mul1 and w.gu == 5 and (w.d == 4 or w.d == 5) and !l.shared_input and has_skip and
+    const ok_gu = w.gu == 5 or (w.gu == 8 and l.dims <= 8192 and expertsFp8TcOn());
+    return l.codebook == .mul1 and ok_gu and (w.d == 4 or w.d == 5 or w.d == 8) and !l.shared_input and has_skip and
         slots >= 2 and slots - 1 <= 8 and (l.dims & 127) == 0 and (l.width & 63) == 0 and l.act_mode == 0;
 }
 fn sizesFor(l: ex.Layer, rows: usize, slots: usize, has_skip: bool) ![3]usize {
@@ -163,6 +164,13 @@ pub const Kernels = struct {
     down_k5_m1_atomic_mul1: Function, // 2.5-bit mul1 down column-grouped atomicAdd directly into sy
     down_k5_m1_atomic_mul1_fp8: Function, // sm_121 FP8 Tensor Core (QMMA.16832) 2.5-bit mul1 down (128 cols/CTA, 128-K fused scale, G=16)
     down_k5_m2_atomic_mul1: Function, // 2.5-bit mul1 down (256 cols/CTA, TMT=2, TBK=64, ST=3, G=8 L2-tiled sy_i32)
+    gateup_k8_mul1: Function, // 4-bit mul1 gate and up fallback
+    gateup_k8_mul1_nsx_fp8: Function, // sm_121 FP8 Tensor Core (QMMA.16832) 4-bit mul1 non-shared-X gate/up (49.2 KiB dyn SMEM)
+    gateup_k8_mul1_nsx_fp8_xd8: Function, // same, emitting k16-permuted FP8 Xd8 + per-128-block Xd_sc
+    down_k8_mul1: Function, // 4-bit mul1 down fallback
+    down_k8_m1_mul1: Function, // 4-bit mul1 down (128 cols/CTA, MT_W=1, TBK=64, ST=3)
+    down_k8_m1_atomic_mul1: Function, // 4-bit mul1 down column-grouped atomicAdd directly into sy
+    down_k8_m1_atomic_mul1_fp8: Function, // sm_121 FP8 Tensor Core (QMMA.16832) 4-bit mul1 down (128 cols/CTA, 128-K fused scale, ST=4)
     pub fn resolve(mod: Module) !Kernels {
         const gu_k4 = try mod.function("tf_exl3_prompt_gu_k4");
         try gu_k4.allowDynamicShared(49152);
@@ -172,6 +180,10 @@ pub const Kernels = struct {
         try gu_k4_mul1.allowDynamicShared(49152);
         const gu_k5_mul1 = try mod.function("tf_exl3_prompt_gu_k5_mul1");
         try gu_k5_mul1.allowDynamicShared(49152);
+        const gu_k8_mul1_nsx_fp8 = try mod.function("tf_exl3_prompt_gu_k8_mul1_nsx_fp8");
+        try gu_k8_mul1_nsx_fp8.allowDynamicShared(49152);
+        const gu_k8_mul1_nsx_fp8_xd8 = try mod.function("tf_exl3_prompt_gu_k8_mul1_nsx_fp8_xd8");
+        try gu_k8_mul1_nsx_fp8_xd8.allowDynamicShared(49152);
         return .{
             .rotate = try mod.function("tf_exl3_prompt_rotate"),
             .gateup = try mod.function("tf_exl3_prompt_gu"),
@@ -200,6 +212,13 @@ pub const Kernels = struct {
             .down_k5_m1_atomic_mul1 = try mod.function("tf_exl3_prompt_down_k5_m1_atomic_mul1"),
             .down_k5_m1_atomic_mul1_fp8 = try mod.function("tf_exl3_prompt_down_k5_m1_atomic_mul1_fp8"),
             .down_k5_m2_atomic_mul1 = try mod.function("tf_exl3_prompt_down_k5_m2_atomic_mul1"),
+            .gateup_k8_mul1 = try mod.function("tf_exl3_prompt_gu_k8_mul1"),
+            .gateup_k8_mul1_nsx_fp8 = gu_k8_mul1_nsx_fp8,
+            .gateup_k8_mul1_nsx_fp8_xd8 = gu_k8_mul1_nsx_fp8_xd8,
+            .down_k8_mul1 = try mod.function("tf_exl3_prompt_down_k8_mul1"),
+            .down_k8_m1_mul1 = try mod.function("tf_exl3_prompt_down_k8_m1_mul1"),
+            .down_k8_m1_atomic_mul1 = try mod.function("tf_exl3_prompt_down_k8_m1_atomic_mul1"),
+            .down_k8_m1_atomic_mul1_fp8 = try mod.function("tf_exl3_prompt_down_k8_m1_atomic_mul1_fp8"),
         };
     }
     /// `skip` is the shared expert's id, equal to the routed count; its output slot stays owned by the caller.
@@ -217,7 +236,7 @@ pub const Kernels = struct {
         try router.route(s, picks, pairs, route_count, tile, p);
         const items = grouped.maxItems(routed_pairs, route_count, tile);
         const use_nsx = useNsx(l, sc.slots, skip_shared);
-        const use_fp8_gu = use_nsx and rows >= 128 and l.dims <= 8192 and expertsFp8TcOn();
+        const use_fp8_gu = use_nsx and (w.gu == 8 or rows >= 128) and l.dims <= 8192 and expertsFp8TcOn();
         const xgu_sc_ptr: u64 = if (use_fp8_gu) sc.xg + try aligned(routed_pairs * 2 * l.dims) else 0;
         if (use_fp8_gu) {
             try go(k.invert_members, s, .{ items, 1, 1 }, 64, e.pdl, .{ p.items, p.counts, p.members, p.rank });
@@ -238,23 +257,27 @@ pub const Kernels = struct {
         }
         const gu_smem: u32 = if (w.gu == 4 or (l.codebook == .mul1 and w.gu == 5)) 49152 else 0;
         const use_shx = l.codebook == .mcg and w.gu == 4 and l.shared_input and (l.dims & 63) == 0 and l.limit == 0.0 and l.act_mode == 0;
-        const use_m1 = ((l.codebook == .mcg and w.d == 6) or (l.codebook == .mul1 and (w.d == 4 or w.d == 5))) and (l.width & 63) == 0;
+        const use_m1 = ((l.codebook == .mcg and w.d == 6) or (l.codebook == .mul1 and (w.d == 4 or w.d == 5 or w.d == 8))) and (l.width & 63) == 0;
         const contig_xd: i32 = if ((use_shx or use_nsx) and use_m1) 1 else 0;
         if (use_fp8_gu) {
-            try go(k.gateup_k5_mul1_nsx_fp8, s, .{ l.width / 128, items, 1 }, 256, e.pdl, .{ sc.xg, xgu_sc_ptr, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), l.limit, skip_id, contig_xd });
+            if (w.gu == 8) {
+                try goSmem(k.gateup_k8_mul1_nsx_fp8, s, .{ l.width / 128, items, 1 }, 256, 49152, e.pdl, .{ sc.xg, xgu_sc_ptr, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), l.limit, skip_id, contig_xd });
+            } else {
+                try go(k.gateup_k5_mul1_nsx_fp8, s, .{ l.width / 128, items, 1 }, 256, e.pdl, .{ sc.xg, xgu_sc_ptr, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), l.limit, skip_id, contig_xd });
+            }
         } else if (use_nsx) {
             try go(k.gateup_k5_mul1_nsx, s, .{ l.width / 128, items, 1 }, 256, e.pdl, .{ sc.xg, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), l.limit, skip_id, contig_xd });
         } else if (use_shx) {
             try goSmem(k.gateup_k4_shx, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(sc.slots), skip_id, contig_xd });
         } else {
-            const gu_fn = if (l.codebook == .mul1) (if (w.gu == 5) k.gateup_k5_mul1 else k.gateup_k4_mul1) else if (w.gu == 4) k.gateup_k4 else if (w.gu == 6) k.gateup_k6 else k.gateup;
+            const gu_fn = if (l.codebook == .mul1) (if (w.gu == 8) k.gateup_k8_mul1 else if (w.gu == 5) k.gateup_k5_mul1 else k.gateup_k4_mul1) else if (w.gu == 4) k.gateup_k4 else if (w.gu == 6) k.gateup_k6 else k.gateup;
             try goSmem(gu_fn, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id });
         }
         if (use_m1) {
-            const dn_m1_fn = if (l.codebook == .mul1) (if (w.d == 5) k.down_k5_m1_mul1 else k.down_k4_m1_mul1) else k.down_k6_m1;
+            const dn_m1_fn = if (l.codebook == .mul1) (if (w.d == 8) k.down_k8_m1_mul1 else if (w.d == 5) k.down_k5_m1_mul1 else k.down_k4_m1_mul1) else k.down_k6_m1;
             try go(dn_m1_fn, s, .{ l.dims / 128, items, 1 }, 256, e.pdl, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, y, i(l.width), i(l.dims), skip_id, contig_xd });
         } else {
-            const dn_fn = if (l.codebook == .mul1) (if (w.d == 5) k.down_k5_mul1 else k.down_k4_mul1) else if (w.d == 4) k.down_k4 else if (w.d == 6) k.down_k6 else k.down;
+            const dn_fn = if (l.codebook == .mul1) (if (w.d == 8) k.down_k8_mul1 else if (w.d == 5) k.down_k5_mul1 else k.down_k4_mul1) else if (w.d == 4) k.down_k4 else if (w.d == 6) k.down_k6 else k.down;
             try go(dn_fn, s, .{ l.dims / 256, items, 1 }, 256, e.pdl, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, y, i(l.width), i(l.dims), skip_id });
         }
     }
@@ -272,7 +295,7 @@ pub const Kernels = struct {
         try router.route(s, picks, pairs, route_count, tile, p);
         const items = grouped.maxItems(routed_pairs, route_count, tile);
         const use_nsx = useNsx(l, sc.slots, skip_shared);
-        const use_fp8_gu = use_nsx and rows >= 128 and l.dims <= 8192 and expertsFp8TcOn();
+        const use_fp8_gu = use_nsx and (w.gu == 8 or rows >= 128) and l.dims <= 8192 and expertsFp8TcOn();
         const xgu_sc_ptr: u64 = if (use_fp8_gu) sc.xg + try aligned(routed_pairs * 2 * l.dims) else 0;
         if (use_fp8_gu) {
             try go(k.invert_members, s, .{ items, 1, 1 }, 64, e.pdl, .{ p.items, p.counts, p.members, p.rank });
@@ -294,18 +317,26 @@ pub const Kernels = struct {
         const gu_smem: u32 = if (w.gu == 4 or (l.codebook == .mul1 and w.gu == 5)) 49152 else 0;
         const use_shx = l.codebook == .mcg and w.gu == 4 and l.shared_input and (l.dims & 63) == 0 and l.limit == 0.0 and l.act_mode == 0;
         const contig_xd: i32 = if (use_shx or use_nsx) 1 else 0;
-        const use_fp8_down = use_fp8_gu and l.codebook == .mul1 and w.d == 5 and l.width <= 1024 and rows >= 1024 and (l.dims % 128) == 0 and (l.width % 128) == 0 and contig_xd == 1 and expertsDownFp8On();
+        const use_fp8_down = use_fp8_gu and l.codebook == .mul1 and (w.d == 5 or w.d == 8) and l.width <= 1024 and rows >= 1024 and (l.dims % 128) == 0 and (l.width % 128) == 0 and contig_xd == 1 and expertsDownFp8On();
         const xd_sc_ptr: u64 = if (use_fp8_down) sc.xd + try aligned(routed_pairs * l.width) else 0;
         if (use_fp8_down) {
-            try go(k.gateup_k5_mul1_nsx_fp8_xd8, s, .{ l.width / 128, items, 1 }, 256, e.pdl, .{ sc.xg, xgu_sc_ptr, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, xd_sc_ptr, i(l.dims), i(l.width), l.limit, skip_id, contig_xd });
+            if (w.gu == 8) {
+                try goSmem(k.gateup_k8_mul1_nsx_fp8_xd8, s, .{ l.width / 128, items, 1 }, 256, 49152, e.pdl, .{ sc.xg, xgu_sc_ptr, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, xd_sc_ptr, i(l.dims), i(l.width), l.limit, skip_id, contig_xd });
+            } else {
+                try go(k.gateup_k5_mul1_nsx_fp8_xd8, s, .{ l.width / 128, items, 1 }, 256, e.pdl, .{ sc.xg, xgu_sc_ptr, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, xd_sc_ptr, i(l.dims), i(l.width), l.limit, skip_id, contig_xd });
+            }
         } else if (use_fp8_gu) {
-            try go(k.gateup_k5_mul1_nsx_fp8, s, .{ l.width / 128, items, 1 }, 256, e.pdl, .{ sc.xg, xgu_sc_ptr, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), l.limit, skip_id, contig_xd });
+            if (w.gu == 8) {
+                try goSmem(k.gateup_k8_mul1_nsx_fp8, s, .{ l.width / 128, items, 1 }, 256, 49152, e.pdl, .{ sc.xg, xgu_sc_ptr, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), l.limit, skip_id, contig_xd });
+            } else {
+                try go(k.gateup_k5_mul1_nsx_fp8, s, .{ l.width / 128, items, 1 }, 256, e.pdl, .{ sc.xg, xgu_sc_ptr, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), l.limit, skip_id, contig_xd });
+            }
         } else if (use_nsx) {
             try go(k.gateup_k5_mul1_nsx, s, .{ l.width / 128, items, 1 }, 256, e.pdl, .{ sc.xg, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), l.limit, skip_id, contig_xd });
         } else if (use_shx) {
             try goSmem(k.gateup_k4_shx, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(sc.slots), skip_id, contig_xd });
         } else {
-            const gu_fn = if (l.codebook == .mul1) (if (w.gu == 5) k.gateup_k5_mul1 else k.gateup_k4_mul1) else if (w.gu == 4) k.gateup_k4 else if (w.gu == 6) k.gateup_k6 else k.gateup;
+            const gu_fn = if (l.codebook == .mul1) (if (w.gu == 8) k.gateup_k8_mul1 else if (w.gu == 5) k.gateup_k5_mul1 else k.gateup_k4_mul1) else if (w.gu == 4) k.gateup_k4 else if (w.gu == 6) k.gateup_k6 else k.gateup;
             try goSmem(gu_fn, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id });
         }
         if (zero_sy) try s.d.check(s.d.api.cuMemsetD32Async(sy, 0, rows * l.dims, s.handle), "cuMemsetD32Async");
@@ -313,7 +344,8 @@ pub const Kernels = struct {
             const total_cb = l.dims / 128;
             const groups: usize = expertsDownFp8Groups(total_cb, l.width);
             const cb_per_g: usize = total_cb / groups;
-            try go(k.down_k5_m1_atomic_mul1_fp8, s, .{ cb_per_g, items, groups }, 256, e.pdl, .{ sc.xd, xd_sc_ptr, l.down, p.items, p.counts, p.members, l.svh_d, wts, sy, i(l.width), i(l.dims), i(sc.slots), i(cb_per_g), skip_id, contig_xd });
+            const dn_fp8_fn = if (w.d == 8) k.down_k8_m1_atomic_mul1_fp8 else k.down_k5_m1_atomic_mul1_fp8;
+            try go(dn_fp8_fn, s, .{ cb_per_g, items, groups }, 256, e.pdl, .{ sc.xd, xd_sc_ptr, l.down, p.items, p.counts, p.members, l.svh_d, wts, sy, i(l.width), i(l.dims), i(sc.slots), i(cb_per_g), skip_id, contig_xd });
         } else if (l.codebook == .mul1 and w.d == 5 and (l.dims % 256) == 0) {
             const total_cb2 = l.dims / 256;
             // TP=1 (width=1536): G=1 avoids 8x Xd DRAM re-reads at rows=4096.
@@ -324,7 +356,7 @@ pub const Kernels = struct {
         } else {
             const groups: usize = if (l.codebook == .mul1) 1 else if (rows > 2048) 4 else if (rows > 1024) 2 else 1;
             const cb_per_g: usize = (l.dims / 128) / groups;
-            const dn_atomic_fn = if (l.codebook == .mul1) (if (w.d == 5) k.down_k5_m1_atomic_mul1 else k.down_k4_m1_atomic_mul1) else k.down_k6_m1_atomic;
+            const dn_atomic_fn = if (l.codebook == .mul1) (if (w.d == 8) k.down_k8_m1_atomic_mul1 else if (w.d == 5) k.down_k5_m1_atomic_mul1 else k.down_k4_m1_atomic_mul1) else k.down_k6_m1_atomic;
             try go(dn_atomic_fn, s, .{ cb_per_g, items, groups }, 256, e.pdl, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, wts, sy, i(l.width), i(l.dims), i(sc.slots), i(cb_per_g), skip_id, contig_xd });
         }
     }

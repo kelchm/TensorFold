@@ -134,6 +134,10 @@ pub const Experts = struct {
     grouped_mul1_k5_m8: Function = undefined, // specialized mul1 2.5-bit with xdiv (MR=8, rows<=8)
     grouped_mul1_k5_down: Function = undefined, // fused down epilogue (sk==1, MR=16)
     grouped_mul1_k5_m8_down: Function = undefined, // fused down epilogue (sk==1, MR=8)
+    grouped_mul1_k8: Function = undefined, // specialized mul1 4-bit with xdiv (MR=16)
+    grouped_mul1_k8_m8: Function = undefined, // specialized mul1 4-bit with xdiv (MR=8, rows<=8)
+    grouped_mul1_k8_down: Function = undefined, // fused down epilogue (sk==1, MR=16)
+    grouped_mul1_k8_m8_down: Function = undefined, // fused down epilogue (sk==1, MR=8)
     gateup_sk_env: u32 = 0, // TF_EXL3_GATEUP_SK override (0: auto)
     pdl: bool = false, // dependent launches for specialized/strided EXL3 kernels
     group_bm_on: bool = true, // TF_EXL3_GROUP_BM: O(1) bitmask grouping for E<=320, rows*slots<=256
@@ -195,6 +199,10 @@ pub const Experts = struct {
         e.grouped_mul1_k5_m8 = try e.mod.function("tf_exl3_grouped_2_k5_m8");
         e.grouped_mul1_k5_down = try e.mod.function("tf_exl3_grouped_2_k5_down");
         e.grouped_mul1_k5_m8_down = try e.mod.function("tf_exl3_grouped_2_k5_m8_down");
+        e.grouped_mul1_k8 = try e.mod.function("tf_exl3_grouped_2_k8");
+        e.grouped_mul1_k8_m8 = try e.mod.function("tf_exl3_grouped_2_k8_m8");
+        e.grouped_mul1_k8_down = try e.mod.function("tf_exl3_grouped_2_k8_down");
+        e.grouped_mul1_k8_m8_down = try e.mod.function("tf_exl3_grouped_2_k8_m8_down");
         if (std.c.getenv("TF_EXL3_GATEUP_SK")) |raw| {
             const v = std.fmt.parseInt(u32, std.mem.span(raw), 10) catch 0;
             if (v == 1 or v == 2 or v == 4) e.gateup_sk_env = v;
@@ -312,6 +320,7 @@ pub const Experts = struct {
                     .mul1 => switch (k2) {
                         4 => if (m8) ex.grouped_mul1_k4_m8 else ex.grouped_mul1_k4,
                         5 => if (m8) ex.grouped_mul1_k5_m8 else ex.grouped_mul1_k5,
+                        8 => if (m8) ex.grouped_mul1_k8_m8 else ex.grouped_mul1_k8,
                         else => null,
                     },
                     else => null,
@@ -443,6 +452,7 @@ pub const Experts = struct {
                     .mul1 => switch (k2) {
                         4 => if (use_m8) ex.grouped_mul1_k4_m8_down else ex.grouped_mul1_k4_down,
                         5 => if (use_m8) ex.grouped_mul1_k5_m8_down else ex.grouped_mul1_k5_down,
+                        8 => if (use_m8) ex.grouped_mul1_k8_m8_down else ex.grouped_mul1_k8_down,
                         else => null,
                     },
                     else => null,
@@ -527,6 +537,7 @@ pub const Experts = struct {
                     .mul1 => switch (k2) {
                         4 => if (m8) ex.grouped_mul1_k4_m8 else ex.grouped_mul1_k4,
                         5 => if (m8) ex.grouped_mul1_k5_m8 else ex.grouped_mul1_k5,
+                        8 => if (m8) ex.grouped_mul1_k8_m8 else ex.grouped_mul1_k8,
                         else => null,
                     },
                     else => null,

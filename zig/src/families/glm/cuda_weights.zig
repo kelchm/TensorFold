@@ -77,6 +77,19 @@ pub const Weights = struct {
         return .other;
     }
 
+    /// Routed EXL3 half-bit width (e.g. 5 for 2.5bpw, 8 for 4.0bpw), or 0 if not uniform EXL3.
+    pub fn routedK2(w: *const Weights) u32 {
+        for (w.layers) |l| switch (l.ffn) {
+            .moe => |m| if (m.exl3) |x3| {
+                if (x3.uniform_gu != 0) return x3.uniform_gu;
+                if (x3.uniform_d != 0) return x3.uniform_d;
+                return 0;
+            },
+            .dense => {},
+        };
+        return 0;
+    }
+
     /// Whether non-expert dense projections loaded as native EXL3 (e.g. 5/6-bit mul1 dense + head).
     pub fn hasExl3Dense(w: *const Weights) bool {
         if (w.head == .exl3) return true;

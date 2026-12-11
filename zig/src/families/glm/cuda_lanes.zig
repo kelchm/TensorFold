@@ -134,11 +134,12 @@ fn allocLambdaOn() bool {
         const sharing = drafting and !self.alone;
         const tp1 = self.x.e.share.world == 1;
         const mul1_native = self.x.e.w.quantPath() == .mul1 and self.x.e.w.hasExl3Dense();
-        const tp2_mul1 = self.x.e.share.world == 2 and mul1_native;
+        const tp2_mul1_k8 = self.x.e.share.world == 2 and mul1_native and self.x.e.w.routedK2() == 8;
+        const tp2_mul1 = self.x.e.share.world == 2 and mul1_native and !tp2_mul1_k8;
         return .{
             .fixed_draft_block = block,
-            .global_lambda = block and (tp1 or tp2_mul1) and allocLambdaOn(),
-            .lambda_ms_seed = if (block and tp1 and mul1_native) .{ 1.0, 60.2, 84.0, 103.0, 121.5, 134.0, 146.0, 158.0 } else if (block and tp2_mul1) .{ 1.0, 35.0, 47.5, 56.5, 65.5, 74.5, 83.5, 92.5 } else null,
+            .global_lambda = block and (tp1 or tp2_mul1 or tp2_mul1_k8) and allocLambdaOn(),
+            .lambda_ms_seed = if (block and tp1 and mul1_native) .{ 1.0, 60.2, 84.0, 103.0, 121.5, 134.0, 146.0, 158.0 } else if (block and tp2_mul1_k8) .{ 1.0, 42.0, 56.0, 67.0, 77.5, 88.0, 98.5, 109.0 } else if (block and tp2_mul1) .{ 1.0, 35.0, 47.5, 56.5, 65.5, 74.5, 83.5, 92.5 } else null,
             .allocate_shared_drafts = drafting and !block, // cut chances would price a block's stream at none
             .exact_width = if (drafting) max_rows else 1,
             .first_copy_rows = 4, // a first copy starts narrow; it grows as its tokens land
@@ -151,8 +152,8 @@ fn allocLambdaOn() bool {
             .shared_step_ms = if (costs == null) null else 0,
             .draft_probabilities = block or self.mtp_confidence != null, // chances size each window (DFlash2's by the costs)
             .draft_confidence = if (block) null else self.mtp_confidence,
-            .window_costs = if (costs) |c| &c.window else if (block) (if (tp1) (if (mul1_native) &copy_policy.window_costs_tp1_mul1 else &copy_policy.window_costs_tp1) else if (tp2_mul1) &copy_policy.window_costs_tp2_mul1 else &copy_policy.window_costs) else &.{},
-            .shared_costs = if (block) (if (tp1) (if (mul1_native) &copy_policy.shared_costs_tp1_mul1 else &copy_policy.shared_costs_tp1) else if (tp2_mul1) &copy_policy.shared_costs_tp2_mul1 else &copy_policy.shared_costs) else &.{}, // DFlash2's shared rounds keep main's prices
+            .window_costs = if (costs) |c| &c.window else if (block) (if (tp1) (if (mul1_native) &copy_policy.window_costs_tp1_mul1 else &copy_policy.window_costs_tp1) else if (tp2_mul1_k8) &copy_policy.window_costs_tp2_mul1_k8 else if (tp2_mul1) &copy_policy.window_costs_tp2_mul1 else &copy_policy.window_costs) else &.{},
+            .shared_costs = if (block) (if (tp1) (if (mul1_native) &copy_policy.shared_costs_tp1_mul1 else &copy_policy.shared_costs_tp1) else if (tp2_mul1_k8) &copy_policy.shared_costs_tp2_mul1_k8 else if (tp2_mul1) &copy_policy.shared_costs_tp2_mul1 else &copy_policy.shared_costs) else &.{}, // DFlash2's shared rounds keep main's prices
             .shared_costs_by_s = if (block and tp1) (if (mul1_native) .{
                 &copy_policy.shared_costs_tp1_mul1_s2,
                 &copy_policy.shared_costs_tp1_mul1_s3,
@@ -163,7 +164,12 @@ fn allocLambdaOn() bool {
                 &copy_policy.shared_costs_tp1_s3,
                 &copy_policy.shared_costs_tp1_s4,
                 &copy_policy.shared_costs_tp1_s4,
-            }) else if (block and tp2_mul1) .{
+            }) else if (block and tp2_mul1_k8) .{
+                &copy_policy.shared_costs_tp2_mul1_k8_s2,
+                &copy_policy.shared_costs_tp2_mul1_k8_s3,
+                &copy_policy.shared_costs_tp2_mul1_k8_s4,
+                &copy_policy.shared_costs_tp2_mul1_k8_s4,
+            } else if (block and tp2_mul1) .{
                 &copy_policy.shared_costs_tp2_mul1_s2,
                 &copy_policy.shared_costs_tp2_mul1_s3,
                 &copy_policy.shared_costs_tp2_mul1_s4,

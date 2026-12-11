@@ -29,6 +29,13 @@ pub const shared_costs_tp2_mul1 = piecewiseCostTable(engine.shared_rows, 39.0, 8
 pub const shared_costs_tp2_mul1_s2 = costTable(engine.shared_rows, 32.5, 3.05);
 pub const shared_costs_tp2_mul1_s3 = costTable(engine.shared_rows, 35.0, 2.95);
 pub const shared_costs_tp2_mul1_s4 = costTable(engine.shared_rows, 39.0, 2.85);
+/// On two GB10s (TP=2, EXL3 4.0bpw mul1 K2=8 + sharded native 5/6-bit EXL3 dense/head, ~81.9 GiB/rank):
+/// Scaled for 4bpw routed weight bandwidth while keeping 2.5bpw (K2=5) tables untouched.
+pub const window_costs_tp2_mul1_k8 = costTable(@import("cuda_forward.zig").window_rows, 36.0, 4.40);
+pub const shared_costs_tp2_mul1_k8 = piecewiseCostTable(engine.shared_rows, 47.0, 8, 3.65, 3.50);
+pub const shared_costs_tp2_mul1_k8_s2 = costTable(engine.shared_rows, 40.0, 3.80);
+pub const shared_costs_tp2_mul1_k8_s3 = costTable(engine.shared_rows, 43.0, 3.65);
+pub const shared_costs_tp2_mul1_k8_s4 = costTable(engine.shared_rows, 47.0, 3.50);
 
 fn costTable(comptime n: usize, comptime one: f64, comptime row: f64) [n]lanes.config.Cost {
     var c: [n]lanes.config.Cost = undefined;
