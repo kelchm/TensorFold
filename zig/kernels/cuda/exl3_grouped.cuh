@@ -23,16 +23,99 @@ struct GroupedArgs {
     int k, n, p, sk, maxm, slots, nexp_max, mats, ns, standard, skip;
 };
 
+// Flat struct (no inheritance padding) for specialized kernels with shared-input row divisor `xdiv` at offset 124.
+struct GroupedKArgs {
+    const half* x0;
+    const half* x1;
+    const long long* tp0;
+    const long long* tp1;
+    const int* k2_0;
+    const int* k2_1;
+    const int* uids;
+    const int* ucount;
+    const int* members;
+    float* z;
+    int k, n, p, sk, maxm, slots, nexp_max, mats, ns, standard, skip, xdiv;
+};
+
 // How a warp reads its k tiles: main's loop, or a tile ahead (sm_120 up); SKIP and STALE are the contract's faults.
 enum Load : int { PLAIN = 0, AHEAD = 1, SKIP = 2, STALE = 3 };
 
 // One warp's k tiles [kt0, kt0 + nkt) of an expert matrix into acc: per-lane loads and the shared decode (same bits).
-template <int CB, int K2, int NT, int LOAD>
+// For K2==4 (2-bit) and K2==6 (3-bit) with NT==8, use cooperative vectorized global loads (uint4 / 3x uint2) through a
+// tiny per-warp shared buffer: 16x / 5.3x fewer LSU ops, coalesced 128B bursts, and 10-12 fewer prefetch registers.
+template <int CB, int K2, int NT, int LOAD, bool MR8 = false, bool VEC = false>
 __device__ __forceinline__ void warp_tiles(const uint32_t* T, int ntiles, int kt0, int nkt, int nt0, const half* x0,
-                                           const half* x1, bool ok0, bool ok1, int lane, float (&acc)[NT][2][4]) {
+                                           const half* x1, bool ok0, bool ok1, int lane, float (&acc)[NT][2][4],
+                                           uint32_t* wsh = nullptr) {
     constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
     const size_t kstride = (size_t)ntiles * TW;
     const uint32_t* tb = T + (size_t)kt0 * kstride + (size_t)nt0 * TW;
+    if constexpr (VEC && LOAD == AHEAD && NT == 8 && (K2 == 4 || K2 == 6)) {
+        if constexpr (K2 == 4) {
+            // 8 tiles * 16 u32 = 128 u32 = 32 uint4 (one 16B coalesced load per lane)
+            uint4 nx4 = make_uint4(0u, 0u, 0u, 0u);
+            if (nkt > 0) nx4 = tf_common::ld_nc(reinterpret_cast<const uint4*>(tb) + lane);
+            for (int i = 0; i < nkt; ++i) {
+                reinterpret_cast<uint4*>(wsh)[lane] = nx4;
+                if (i + 1 < nkt) nx4 = tf_common::ld_nc(reinterpret_cast<const uint4*>(tb + (size_t)(i + 1) * kstride) + lane);
+                __syncwarp();
+                const int k = (kt0 + i) * 16;
+                const uint32_t a[4] = {ok0 ? *reinterpret_cast<const uint32_t*>(x0 + k) : 0u,
+                                       (!MR8 && ok1) ? *reinterpret_cast<const uint32_t*>(x1 + k) : 0u,
+                                       ok0 ? *reinterpret_cast<const uint32_t*>(x0 + k + 8) : 0u,
+                                       (!MR8 && ok1) ? *reinterpret_cast<const uint32_t*>(x1 + k + 8) : 0u};
+#pragma unroll
+                for (int j = 0; j < NT; ++j) {
+                    uint32_t w[LW];
+                    load_lane_words<K2>(wsh + j * TW, lane, w);
+                    uint32_t b0[2], b1[2];
+                    decode_lane<K2, CB>(w, lane, b0, b1);
+                    mma16816(acc[j][0], a, b0);
+                    mma16816(acc[j][1], a, b1);
+                }
+                __syncwarp();
+            }
+        } else {
+            // K2 == 6: 8 tiles * 24 u32 = 192 u32 = 96 uint2 (three 8B coalesced loads per lane)
+            uint2 nx2[3] = {make_uint2(0u, 0u), make_uint2(0u, 0u), make_uint2(0u, 0u)};
+            if (nkt > 0) {
+                const uint2* p0 = reinterpret_cast<const uint2*>(tb);
+                nx2[0] = tf_common::ld_nc2(p0 + lane);
+                nx2[1] = tf_common::ld_nc2(p0 + 32 + lane);
+                nx2[2] = tf_common::ld_nc2(p0 + 64 + lane);
+            }
+            for (int i = 0; i < nkt; ++i) {
+                uint2* dst = reinterpret_cast<uint2*>(wsh);
+                dst[lane] = nx2[0];
+                dst[32 + lane] = nx2[1];
+                dst[64 + lane] = nx2[2];
+                if (i + 1 < nkt) {
+                    const uint2* pn = reinterpret_cast<const uint2*>(tb + (size_t)(i + 1) * kstride);
+                    nx2[0] = tf_common::ld_nc2(pn + lane);
+                    nx2[1] = tf_common::ld_nc2(pn + 32 + lane);
+                    nx2[2] = tf_common::ld_nc2(pn + 64 + lane);
+                }
+                __syncwarp();
+                const int k = (kt0 + i) * 16;
+                const uint32_t a[4] = {ok0 ? *reinterpret_cast<const uint32_t*>(x0 + k) : 0u,
+                                       (!MR8 && ok1) ? *reinterpret_cast<const uint32_t*>(x1 + k) : 0u,
+                                       ok0 ? *reinterpret_cast<const uint32_t*>(x0 + k + 8) : 0u,
+                                       (!MR8 && ok1) ? *reinterpret_cast<const uint32_t*>(x1 + k + 8) : 0u};
+#pragma unroll
+                for (int j = 0; j < NT; ++j) {
+                    uint32_t w[LW];
+                    load_lane_words<K2>(wsh + j * TW, lane, w);
+                    uint32_t b0[2], b1[2];
+                    decode_lane<K2, CB>(w, lane, b0, b1);
+                    mma16816(acc[j][0], a, b0);
+                    mma16816(acc[j][1], a, b1);
+                }
+                __syncwarp();
+            }
+        }
+        return;
+    }
     uint32_t nx[NT][LW];  // the next tile's words, in flight while this one decodes
     if (LOAD != PLAIN && nkt > 0)
 #pragma unroll
@@ -56,9 +139,9 @@ __device__ __forceinline__ void warp_tiles(const uint32_t* T, int ntiles, int kt
         }
         const int k = (kt0 + i) * 16;
         const uint32_t a[4] = {ok0 ? *reinterpret_cast<const uint32_t*>(x0 + k) : 0u,
-                               ok1 ? *reinterpret_cast<const uint32_t*>(x1 + k) : 0u,
+                               (!MR8 && ok1) ? *reinterpret_cast<const uint32_t*>(x1 + k) : 0u,
                                ok0 ? *reinterpret_cast<const uint32_t*>(x0 + k + 8) : 0u,
-                               ok1 ? *reinterpret_cast<const uint32_t*>(x1 + k + 8) : 0u};
+                               (!MR8 && ok1) ? *reinterpret_cast<const uint32_t*>(x1 + k + 8) : 0u};
 #pragma unroll
         for (int j = 0; j < NT; ++j) {
             uint32_t b0[2], b1[2];
@@ -69,9 +152,10 @@ __device__ __forceinline__ void warp_tiles(const uint32_t* T, int ntiles, int kt
     }
 }
 
-// Program (expert u, n block, split, member tile): 16 members times W_q over the split's K range, summed in warp order.
-template <int CB, int NT, int W, int LOAD>
-__device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nblock, int zz) {
+// Program (expert u, n block, split, member tile): MR members (16, or 8 for decode <=8 rows) times W_q over K, summed in warp order.
+// FIXED_K2: 0 for runtime dispatch from k2_0/k2_1; >0 for compile-time specialized width (fewer regs, higher occupancy).
+template <int CB, int NT, int W, int LOAD, int FIXED_K2 = 0, int MR = 16, typename ArgsT = GroupedArgs>
+__device__ __forceinline__ void grouped_body(const ArgsT a, int u, int nblock, int zz, int xdiv_arg = 1) {
     if (u >= a.ucount[0]) return;
     const int MT = (a.maxm + 15) / 16;
     const int mtile = zz % MT;
@@ -81,13 +165,13 @@ __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nbl
     const int e = a.standard ? a.uids[3 * u] : a.uids[u];
     if (a.standard && e == a.skip) return;
     const uint32_t* T = reinterpret_cast<const uint32_t*>(mat ? a.tp1[e] : a.tp0[e]);
-    const int k2 = mat ? a.k2_1[e] : a.k2_0[e];
+    const int k2 = FIXED_K2 > 0 ? FIXED_K2 : (mat ? a.k2_1[e] : a.k2_0[e]);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int g = lane >> 2, t = lane & 3;
     const int NTILES = a.ns > 0 ? a.ns : (a.n >> 4); // row stride of the trellis, in tiles
 
-    __shared__ int rows_sh[16];
-    if (threadIdx.x < 16) {
+    __shared__ int rows_sh[MR];
+    if (threadIdx.x < MR) {
         const int m = mtile * 16 + threadIdx.x;
         const int count = a.standard ? a.uids[3 * u + 2] : a.maxm;
         const int first = a.standard ? a.uids[3 * u + 1] : u * a.maxm;
@@ -96,9 +180,11 @@ __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nbl
     }
     __syncthreads();
     if (rows_sh[0] < 0) return; // members come first, so this tile is empty
-    const int r0 = rows_sh[g], r1 = rows_sh[g + 8];
-    const half* x0 = X + (size_t)(r0 < 0 ? 0 : r0) * a.k + 2 * t;
-    const half* x1 = X + (size_t)(r1 < 0 ? 0 : r1) * a.k + 2 * t;
+    const int xdiv = xdiv_arg > 1 ? xdiv_arg : 1;
+    const int r0 = rows_sh[g];
+    const int r1 = MR == 16 ? rows_sh[g + 8] : -1;
+    const half* x0 = X + (size_t)(r0 < 0 ? 0 : (r0 / xdiv)) * a.k + 2 * t;
+    const half* x1 = MR == 16 ? (X + (size_t)(r1 < 0 ? 0 : (r1 / xdiv)) * a.k + 2 * t) : x0;
     const int per_warp = (a.k >> 4) / a.sk / W;
     const int kt0 = split * (per_warp * W) + warp * per_warp;
     const int nt0 = nblock * NT;
@@ -111,30 +197,37 @@ __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nbl
 #pragma unroll
             for (int c = 0; c < 4; ++c) acc[i][h][c] = 0.f;
 
-    __shared__ __align__(16) float red[W][16][NT * 16];
-    switch (k2) {
+    __shared__ __align__(16) float red[W][MR][NT * 16];
+    constexpr bool USE_VEC = (LOAD == AHEAD && NT == 8 && (FIXED_K2 == 4 || FIXED_K2 == 6));
+    constexpr int WSH_WORDS = USE_VEC ? (NT * tile_words<FIXED_K2>()) : 1;
+    __shared__ __align__(16) uint32_t wsh[W][WSH_WORDS];
+    if constexpr (FIXED_K2 > 0) {
+        warp_tiles<CB, FIXED_K2, NT, LOAD, (MR == 8), USE_VEC>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0 >= 0, r1 >= 0, lane, acc, wsh[warp]);
+    } else {
+        switch (k2) {
 #define TF_EXL3X_CASE(K2_)                                                                                   \
     case K2_:                                                                                                \
         warp_tiles<CB, K2_, NT, LOAD>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0 >= 0, r1 >= 0, lane, acc);          \
         break;
-        TF_EXL3X_CASE(2)
-        TF_EXL3X_CASE(3)
-        TF_EXL3X_CASE(4)
-        TF_EXL3X_CASE(5)
-        TF_EXL3X_CASE(6)
-        TF_EXL3X_CASE(7)
-        TF_EXL3X_CASE(8)
-        TF_EXL3X_CASE(9)
-        TF_EXL3X_CASE(10)
-        TF_EXL3X_CASE(11)
-        TF_EXL3X_CASE(12)
-        TF_EXL3X_CASE(13)
-        TF_EXL3X_CASE(14)
-        TF_EXL3X_CASE(15)
-        TF_EXL3X_CASE(16)
+            TF_EXL3X_CASE(2)
+            TF_EXL3X_CASE(3)
+            TF_EXL3X_CASE(4)
+            TF_EXL3X_CASE(5)
+            TF_EXL3X_CASE(6)
+            TF_EXL3X_CASE(7)
+            TF_EXL3X_CASE(8)
+            TF_EXL3X_CASE(9)
+            TF_EXL3X_CASE(10)
+            TF_EXL3X_CASE(11)
+            TF_EXL3X_CASE(12)
+            TF_EXL3X_CASE(13)
+            TF_EXL3X_CASE(14)
+            TF_EXL3X_CASE(15)
+            TF_EXL3X_CASE(16)
 #undef TF_EXL3X_CASE
-        default:
-            __trap();
+            default:
+                __trap();
+        }
     }
 
 #pragma unroll
@@ -144,11 +237,13 @@ __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nbl
             const int col = i * 16 + h * 8 + 2 * t;
             red[warp][g][col] = acc[i][h][0];
             red[warp][g][col + 1] = acc[i][h][1];
-            red[warp][g + 8][col] = acc[i][h][2];
-            red[warp][g + 8][col + 1] = acc[i][h][3];
+            if constexpr (MR == 16) {
+                red[warp][g + 8][col] = acc[i][h][2];
+                red[warp][g + 8][col + 1] = acc[i][h][3];
+            }
         }
     __syncthreads();
-    for (int idx = threadIdx.x; idx < 16 * NT * 16; idx += W * 32) {
+    for (int idx = threadIdx.x; idx < MR * NT * 16; idx += W * 32) {
         const int row = idx / (NT * 16), col = idx % (NT * 16);
         const int r = rows_sh[row];
         if (r < 0) continue;

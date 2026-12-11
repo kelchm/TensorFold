@@ -112,6 +112,13 @@ pub const Experts = struct {
     group: Function,
     rot_in: Function,
     grouped: [3]Function, // one per codebook
+    grouped_mcg_k4: Function = undefined, // specialized mcg 2-bit with xdiv (MR=16)
+    grouped_mcg_k6: Function = undefined, // specialized mcg 3-bit with xdiv (MR=16)
+    grouped_mcg_k8: Function = undefined, // specialized mcg 4-bit with xdiv (MR=16)
+    grouped_mcg_k4_m8: Function = undefined, // specialized mcg 2-bit with xdiv (MR=8, rows<=8)
+    grouped_mcg_k6_m8: Function = undefined, // specialized mcg 3-bit with xdiv (MR=8, rows<=8)
+    grouped_mcg_k8_m8: Function = undefined, // specialized mcg 4-bit with xdiv (MR=8, rows<=8)
+    gateup_sk_env: u32 = 0, // TF_EXL3_GATEUP_SK override (0: auto)
     gateup: Function,
     down_combine: Function,
     prompt: prompt.Kernels = undefined,
@@ -142,6 +149,16 @@ pub const Experts = struct {
             try e.mod.function("tf_exl3_grouped_1"),
             try e.mod.function("tf_exl3_grouped_2"),
         };
+        e.grouped_mcg_k4 = try e.mod.function("tf_exl3_grouped_1_k4");
+        e.grouped_mcg_k6 = try e.mod.function("tf_exl3_grouped_1_k6");
+        e.grouped_mcg_k8 = try e.mod.function("tf_exl3_grouped_1_k8");
+        e.grouped_mcg_k4_m8 = try e.mod.function("tf_exl3_grouped_1_k4_m8");
+        e.grouped_mcg_k6_m8 = try e.mod.function("tf_exl3_grouped_1_k6_m8");
+        e.grouped_mcg_k8_m8 = try e.mod.function("tf_exl3_grouped_1_k8_m8");
+        if (std.c.getenv("TF_EXL3_GATEUP_SK")) |raw| {
+            const v = std.fmt.parseInt(u32, std.mem.span(raw), 10) catch 0;
+            if (v == 1 or v == 2 or v == 4) e.gateup_sk_env = v;
+        }
         e.gateup = try e.mod.function("tf_exl3_gateup_epilogue");
         e.down_combine = try e.mod.function("tf_exl3_down_combine");
         return e;
@@ -165,7 +182,11 @@ pub const Experts = struct {
         std.debug.assert(slots >= 1 and slots <= 32);
         std.debug.assert(l.experts >= 1 and l.experts <= 4096);
         if (l.act_mode != 0 and l.act_mode != 1) return error.BadExperts; // SwiGLU-OAI runs through Grouped only
-        const g_sk = try plan(d, w, true);
+        const plan_g_sk = try plan(d, w, true);
+        const g_sk: u32 = if (e.gateup_sk_env != 0 and e.gateup_sk_env <= plan_g_sk and d % (16 * e.gateup_sk_env * 4) == 0)
+            e.gateup_sk_env
+        else
+            plan_g_sk;
         const d_sk = try plan(w, d, false);
         const p = rows * slots;
         const maxu = @min(p, l.experts);
@@ -175,6 +196,22 @@ pub const Experts = struct {
                 return @intCast(v);
             }
         }.f;
+        const fixedFn = struct {
+            fn f(ex: *const Experts, cb: Codebook, k2: u32, m8: bool) ?Function {
+                if (cb != .mcg) return null;
+                return switch (k2) {
+                    4 => if (m8) ex.grouped_mcg_k4_m8 else ex.grouped_mcg_k4,
+                    6 => if (m8) ex.grouped_mcg_k6_m8 else ex.grouped_mcg_k6,
+                    8 => if (m8) ex.grouped_mcg_k8_m8 else ex.grouped_mcg_k8,
+                    else => null,
+                };
+            }
+        }.f;
+        const ws = prompt.widths(l);
+        const m8 = rows <= 8;
+        const gu_fixed = fixedFn(e, l.codebook, ws.gu, m8);
+        const dn_fixed = fixedFn(e, l.codebook, ws.d, m8);
+        const shared_rot = l.shared_input and x_dtype == .bf16 and gu_fixed != null;
 
         var a: launch_.Args = .{};
         a.add(pick);
@@ -187,23 +224,33 @@ pub const Experts = struct {
         a.add(i32d(rows));
         try launch_.launch(e.group, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 1024, .y = 1, .z = 1 }, .shared = @intCast(rows * slots * 4) }, s, &a);
 
-        var r: launch_.Args = .{};
-        r.add(x);
-        r.add(i32d(x_stride));
-        r.add(@as(i32, @backingInt(x_dtype)));
-        r.add(pick);
-        r.add(l.suh_g);
-        r.add(l.suh_u);
-        r.add(sc.xg);
-        r.add(sc.xu);
-        r.add(i32d(d));
-        r.add(i32d(slots));
-        r.add(i32d(l.experts));
-        try launch_.launch(e.rot_in, .{ .grid = .{ .x = @intCast(p), .y = @intCast(d / 128), .z = 2 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &r);
+        if (shared_rot) {
+            var r: launch_.Args = .{};
+            r.add(x);
+            r.add(i32d(x_stride));
+            r.add(l.suh_g);
+            r.add(sc.xg);
+            r.add(i32d(d));
+            try launch_.launch(e.prompt.rotate, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(d / 128), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &r);
+        } else {
+            var r: launch_.Args = .{};
+            r.add(x);
+            r.add(i32d(x_stride));
+            r.add(@as(i32, @backingInt(x_dtype)));
+            r.add(pick);
+            r.add(l.suh_g);
+            r.add(l.suh_u);
+            r.add(sc.xg);
+            r.add(sc.xu);
+            r.add(i32d(d));
+            r.add(i32d(slots));
+            r.add(i32d(l.experts));
+            try launch_.launch(e.rot_in, .{ .grid = .{ .x = @intCast(p), .y = @intCast(d / 128), .z = 2 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &r);
+        }
 
         var g: launch_.Args = .{};
         g.add(sc.xg);
-        g.add(sc.xu);
+        g.add(if (shared_rot) sc.xg else sc.xu);
         g.add(l.gate);
         g.add(l.up);
         g.add(l.gate_k2);
@@ -223,7 +270,12 @@ pub const Experts = struct {
         g.add(i32d(l.gu_stride));
         g.add(@as(i32, 0));
         g.add(@as(i32, -1));
-        try launch_.launch(e.grouped[@backingInt(l.codebook)], .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(w / 128), .z = @intCast(2 * g_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &g);
+        if (gu_fixed) |f| {
+            g.add(i32d(if (shared_rot) slots else 1));
+            try launch_.launch(f, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(w / 128), .z = @intCast(2 * g_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &g);
+        } else {
+            try launch_.launch(e.grouped[@backingInt(l.codebook)], .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(w / 128), .z = @intCast(2 * g_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &g);
+        }
 
         var ep: launch_.Args = .{};
         ep.add(sc.z);
@@ -262,7 +314,12 @@ pub const Experts = struct {
         dn.add(@as(i32, 0));
         dn.add(@as(i32, 0));
         dn.add(@as(i32, -1));
-        try launch_.launch(e.grouped[@backingInt(l.codebook)], .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / 128), .z = @intCast(d_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
+        if (dn_fixed) |f| {
+            dn.add(@as(i32, 1));
+            try launch_.launch(f, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / 128), .z = @intCast(d_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
+        } else {
+            try launch_.launch(e.grouped[@backingInt(l.codebook)], .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / 128), .z = @intCast(d_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
+        }
 
         var cb: launch_.Args = .{};
         cb.add(sc.z);

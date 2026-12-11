@@ -14,12 +14,12 @@ fn verified(group: u32, uniform: u32) u32 {
     if (group == 0) return uniform;
     return if (uniform == 0 or uniform == group) group else 0;
 }
-/// The verified widths of gate/up and of down (0: unverified); the prompt kernels take 6 (3 bits) and 8 (4 bits).
+/// The verified widths of gate/up and of down (0: unverified); the prompt kernels take 4 (2 bits), 6 (3 bits) and 8 (4 bits).
 pub fn widths(l: ex.Layer) struct { gu: u32, d: u32 } {
     return .{ .gu = verified(l.uniform_k2_gu, l.uniform_k2), .d = verified(l.uniform_k2_d, l.uniform_k2) };
 }
 fn built(k2: u32) bool {
-    return k2 == 6 or k2 == 8;
+    return k2 == 4 or k2 == 6 or k2 == 8;
 }
 pub fn eligible(l: ex.Layer) bool {
     const w = widths(l);
@@ -67,6 +67,8 @@ pub const Kernels = struct {
     down: Function, // 4-bit down
     gateup_k6: Function, // 3-bit gate and up, gateup's arguments
     down_k6: Function, // 3-bit down, down's arguments
+    gateup_k4: Function, // 2-bit gate and up, gateup's arguments
+    down_k4: Function, // 2-bit down, down's arguments
     pub fn resolve(mod: Module) !Kernels {
         return .{
             .rotate = try mod.function("tf_exl3_prompt_rotate"),
@@ -74,6 +76,8 @@ pub const Kernels = struct {
             .down = try mod.function("tf_exl3_prompt_down"),
             .gateup_k6 = try mod.function("tf_exl3_prompt_gu_k6"),
             .down_k6 = try mod.function("tf_exl3_prompt_down_k6"),
+            .gateup_k4 = try mod.function("tf_exl3_prompt_gu_k4"),
+            .down_k4 = try mod.function("tf_exl3_prompt_down_k4"),
         };
     }
     /// `skip` is the shared expert's id, equal to the routed count; its output slot stays owned by the caller.
@@ -94,8 +98,8 @@ pub const Kernels = struct {
             try launch.launch(e.rot_in, .{ .grid = .{ .x = @intCast(pairs), .y = @intCast(l.dims / 128), .z = 2 }, .block = .{ .x = 32 } }, s, &args);
         }
         const items = grouped.maxItems(pairs, count, tile);
-        try go(if (w.gu == 6) k.gateup_k6 else k.gateup, s, .{ l.width / 128, items, 1 }, 256, .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id });
-        try go(if (w.d == 6) k.down_k6 else k.down, s, .{ l.dims / 256, items, 1 }, 256, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, y, i(l.width), i(l.dims), skip_id });
+        try go(if (w.gu == 4) k.gateup_k4 else if (w.gu == 6) k.gateup_k6 else k.gateup, s, .{ l.width / 128, items, 1 }, 256, .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id });
+        try go(if (w.d == 4) k.down_k4 else if (w.d == 6) k.down_k6 else k.down, s, .{ l.dims / 256, items, 1 }, 256, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, y, i(l.width), i(l.dims), skip_id });
     }
 };
 

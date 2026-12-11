@@ -29,6 +29,32 @@ extern "C" __global__ void tf_exl3_grouped_2(tf_exl3::GroupedArgs a) {  // mul1,
     tf_exl3::grouped_body<2, 8, 4, GROUPED_LOAD>(a, blockIdx.x, blockIdx.y, blockIdx.z);
 }
 
+// Specialized mcg decode kernels for uniform 2-bit (K2=4), 3-bit (K2=6), 4-bit (K2=8): no 15-way switch, shared rotated x.
+// _m8 variants use MR=8 (half reduction SMEM -> 4+ CTAs/SM) when decode rows <= 8.
+extern "C" __global__ void __launch_bounds__(128) tf_exl3_grouped_1_k4(tf_exl3::GroupedKArgs a) {
+    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 4, 16>(a, blockIdx.x, blockIdx.y, blockIdx.z, a.xdiv);
+}
+
+extern "C" __global__ void __launch_bounds__(128) tf_exl3_grouped_1_k6(tf_exl3::GroupedKArgs a) {
+    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 6, 16>(a, blockIdx.x, blockIdx.y, blockIdx.z, a.xdiv);
+}
+
+extern "C" __global__ void __launch_bounds__(128) tf_exl3_grouped_1_k8(tf_exl3::GroupedKArgs a) {
+    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 8, 16>(a, blockIdx.x, blockIdx.y, blockIdx.z, a.xdiv);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k4_m8(tf_exl3::GroupedKArgs a) {
+    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 4, 8>(a, blockIdx.x, blockIdx.y, blockIdx.z, a.xdiv);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k6_m8(tf_exl3::GroupedKArgs a) {
+    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 6, 8>(a, blockIdx.x, blockIdx.y, blockIdx.z, a.xdiv);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k8_m8(tf_exl3::GroupedKArgs a) {
+    tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 8, 8>(a, blockIdx.x, blockIdx.y, blockIdx.z, a.xdiv);
+}
+
 namespace tf_exl3 {
 
 // Grouping in one block: distinct experts (< E) in id order, members row * 32 + slot in row order, -1 after the last.
@@ -307,6 +333,22 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu(const hal
     prompt_gu<8>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh);
 }
 
+// The same at 2 bits: gate and up both 2-bit mcg (tile_words<4>: 64-byte tiles), the arguments tf_exl3_prompt_gu's.
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k4(const half* __restrict__ Xg, const half* __restrict__ Xu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip) {
+
+    const int item = blockIdx.y;
+    if (item >= counts[0]) return;
+    const int e = items[3 * item];
+    if (e == skip) return;
+
+    __shared__ __align__(16) unsigned char smem_raw[tsmem_bytes<4>()];
+    __shared__ int rows_sh[TPM];
+    prompt_gu<4>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh);
+}
+
 // The same at 3 bits: gate and up both 3-bit mcg (tile_words<6>: 96-byte tiles), the arguments tf_exl3_prompt_gu's.
 extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k6(const half* __restrict__ Xg, const half* __restrict__ Xu,
         const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
@@ -369,6 +411,17 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down(const h
     __shared__ int rows_sh[TPM];
     TF_EXL3_PROMPT_DOWN_HEAD()
     prompt_down<8>(Xd, Td, svh_d, y, K, D, smem_raw, rows_sh, cb, e, cnt, warp, lane);
+}
+
+// The same at 2 bits (2-bit mcg down), the arguments tf_exl3_prompt_down's.
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k4(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
+        float* __restrict__ y, int K, int D, int skip) {
+
+    __shared__ __align__(16) unsigned char smem_raw[tsmem_bytes<4>()];
+    __shared__ int rows_sh[TPM];
+    TF_EXL3_PROMPT_DOWN_HEAD()
+    prompt_down<4>(Xd, Td, svh_d, y, K, D, smem_raw, rows_sh, cb, e, cnt, warp, lane);
 }
 
 // The same at 3 bits (3-bit mcg down), the arguments tf_exl3_prompt_down's.

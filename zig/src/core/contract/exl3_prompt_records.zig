@@ -4,6 +4,8 @@ const registry = @import("registry.zig");
 const limits = @import("limits.zig");
 
 pub const cuda = [_]registry.CudaRecord{
+    .{ .launch = .{ .name = "exl3_experts tf_exl3_prompt_gu_k4", .symbol = "tf_exl3_prompt_gu_k4", .image = "exl3_experts", .threads = 256 }, .usage = registry.none },
+    .{ .launch = .{ .name = "exl3_experts tf_exl3_prompt_down_k4", .symbol = "tf_exl3_prompt_down_k4", .image = "exl3_experts", .threads = 256 }, .usage = registry.none },
     .{ .launch = .{ .name = "exl3_experts tf_exl3_prompt_gu_k6", .symbol = "tf_exl3_prompt_gu_k6", .image = "exl3_experts", .threads = 256 }, .usage = registry.none },
     .{ .launch = .{ .name = "exl3_experts tf_exl3_prompt_down_k6", .symbol = "tf_exl3_prompt_down_k6", .image = "exl3_experts", .threads = 256 }, .usage = registry.none },
 };

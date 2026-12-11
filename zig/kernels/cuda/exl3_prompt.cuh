@@ -4,13 +4,18 @@
 #include "common/qmm_frag.cuh"
 namespace tf_exl3_prompt {
 using namespace tf_exl3;
-// One mcg tile of K2 half-bits a value (8: 4 bits, 6: 3 bits) from shared memory into this lane's B fragments.
+// One mcg tile of K2 half-bits a value (8: 4 bits, 6: 3 bits, 4: 2 bits) from shared memory into this lane's B fragments.
 template <int K2>
 __device__ __forceinline__ void decode_tile_p(const uint32_t* tile, int lane, uint32_t (&b0)[2], uint32_t (&b1)[2]) {
+    constexpr int TW = tile_words<K2>();
     uint32_t w[lane_words<K2>()];
     int word, offset;
     lane_start<K2>(lane, word, offset);
-    for (int i = 0; i < lane_words<K2>(); ++i) w[i] = tile[(word + i) % tile_words<K2>()];
+#pragma unroll
+    for (int i = 0; i < lane_words<K2>(); ++i) {
+        const int idx = word + i;
+        w[i] = tile[idx >= TW ? idx - TW : idx];
+    }
     decode_lane<K2, CB_MCG>(w, lane, b0, b1);
 }
 __device__ __forceinline__ void cp_async16(void* dst, const void* src, bool valid) {
@@ -63,23 +68,62 @@ __device__ __forceinline__ void tmain(const half* __restrict__ X0, const half* _
         for (int j = 0; j < TNB; ++j)
 #pragma unroll
             for (int c = 0; c < 4; ++c) acc[i][j][c] = 0.f;
-    auto load = [&](int chunk) {
-        half* dst = stage + (size_t)(chunk % TSTAGES) * SH;
-        const int k0 = chunk * TBK;
-        for (int idx = threadIdx.x; idx < XR * (TBK / 8); idx += TT) {
-            const int m = idx / (TPM * (TBK / 8)), rem = idx % (TPM * (TBK / 8)), i = rem / (TBK / 8), j = rem % (TBK / 8);
-            if (i >= nblocks * 16) continue;   // a 16-member block without a member: never read
+    // Hoist per-thread loop-invariant X and weight cp.async source/dest offsets out of the K-chunk loop
+    // (avoids 128x integer division r / xdiv and non-power-of-2 modulos for K2=6 inside the hot loop).
+    constexpr int X_ITERS = (XR * (TBK / 8) + TT - 1) / TT;
+    const half* x_src_base[X_ITERS];
+    size_t x_dst_off[X_ITERS];
+    bool x_valid[X_ITERS];
+    bool x_live[X_ITERS];
+#pragma unroll
+    for (int u = 0; u < X_ITERS; ++u) {
+        const int idx = threadIdx.x + u * TT;
+        const int m = idx / (TPM * (TBK / 8)), rem = idx % (TPM * (TBK / 8)), i = rem / (TBK / 8), j = rem % (TBK / 8);
+        x_live[u] = (idx < XR * (TBK / 8)) && (i < nblocks * 16);
+        if (x_live[u]) {
             const int r = rows_sh[i];
-            const half* src = (m ? X1 : X0) + (size_t)(r < 0 ? 0 : (r / xdiv)) * K + k0 + j * 8;
-            cp_async16(dst + ((size_t)m * TPM + i) * TXS + j * 8, src, r >= 0);
+            x_valid[u] = r >= 0;
+            x_src_base[u] = (m ? X1 : X0) + (size_t)(r < 0 ? 0 : (xdiv > 1 ? (r / xdiv) : r)) * K + j * 8;
+            x_dst_off[u] = ((size_t)m * TPM + i) * TXS + j * 8;
+        } else {
+            x_valid[u] = false;
+            x_src_base[u] = X0;
+            x_dst_off[u] = 0;
         }
-        uint32_t* wdst = reinterpret_cast<uint32_t*>(dst + (size_t)XR * TXS);
-        for (int idx = threadIdx.x; idx < 16 * TKT * PIECES; idx += TT) {   // 16-byte pieces of the tiles' words
+    }
+    constexpr int W_TOTAL = 16 * TKT * PIECES;
+    constexpr int W_ITERS = (W_TOTAL + TT - 1) / TT;
+    const uint32_t* w_src_base[W_ITERS];
+    size_t w_dst_off[W_ITERS];
+    bool w_live[W_ITERS];
+#pragma unroll
+    for (int u = 0; u < W_ITERS; ++u) {
+        const int idx = threadIdx.x + u * TT;
+        w_live[u] = idx < W_TOTAL;
+        if (w_live[u]) {
             const int q = idx / (TKT * PIECES), kk = (idx / PIECES) % TKT, part = idx % PIECES;
             int wm, nt;
             ttile<MATS>(q, cb, wm, nt);
-            const uint32_t* src = (wm ? T1 : T0) + (((size_t)chunk * TKT + kk) * NTILES + nt) * TW + part * 4;
-            cp_async16(wdst + ((size_t)q * TKT + kk) * TW + part * 4, src, true);
+            w_src_base[u] = (wm ? T1 : T0) + ((size_t)kk * NTILES + nt) * TW + part * 4;
+            w_dst_off[u] = ((size_t)q * TKT + kk) * TW + part * 4;
+        } else {
+            w_src_base[u] = T0;
+            w_dst_off[u] = 0;
+        }
+    }
+    const size_t w_chunk_stride = (size_t)TKT * NTILES * TW;
+    auto load = [&](int chunk) {
+        half* dst = stage + (size_t)(chunk % TSTAGES) * SH;
+        const int k0 = chunk * TBK;
+#pragma unroll
+        for (int u = 0; u < X_ITERS; ++u) {
+            if (x_live[u]) cp_async16(dst + x_dst_off[u], x_src_base[u] + k0, x_valid[u]);
+        }
+        uint32_t* wdst = reinterpret_cast<uint32_t*>(dst + (size_t)XR * TXS);
+        const size_t w_off = (size_t)chunk * w_chunk_stride;
+#pragma unroll
+        for (int u = 0; u < W_ITERS; ++u) {
+            if (w_live[u]) cp_async16(wdst + w_dst_off[u], w_src_base[u] + w_off, true);
         }
     };
 #pragma unroll
