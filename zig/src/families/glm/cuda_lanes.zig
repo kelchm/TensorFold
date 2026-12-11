@@ -138,7 +138,7 @@ fn allocLambdaOn() bool {
         return .{
             .fixed_draft_block = block,
             .global_lambda = block and (tp1 or tp2_mul1) and allocLambdaOn(),
-            .lambda_ms_seed = if (block and tp1 and mul1_native) .{ 1.0, 60.2, 84.0, 103.0, 121.5, 134.0, 146.0, 158.0 } else if (block and tp2_mul1) .{ 1.0, 36.5, 49.0, 59.5, 69.5, 79.5, 89.5, 99.5 } else null,
+            .lambda_ms_seed = if (block and tp1 and mul1_native) .{ 1.0, 60.2, 84.0, 103.0, 121.5, 134.0, 146.0, 158.0 } else if (block and tp2_mul1) .{ 1.0, 35.0, 47.5, 56.5, 65.5, 74.5, 83.5, 92.5 } else null,
             .allocate_shared_drafts = drafting and !block, // cut chances would price a block's stream at none
             .exact_width = if (drafting) max_rows else 1,
             .first_copy_rows = 4, // a first copy starts narrow; it grows as its tokens land

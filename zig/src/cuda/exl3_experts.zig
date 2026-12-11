@@ -279,13 +279,14 @@ pub const Experts = struct {
         const is_mul1 = l.codebook == .mul1;
         // Dedicated quant-path split-K cutoffs:
         // - mcg (2.33bpw, K2=4/6): keep original rows>=9 cutoff (C=1 rows<=8 bit-identical).
-        // - mul1 (2.5bpw, K2=5): TP=1 (w=1536, 12 N-blocks) hits peak BW at sk=1 from rows>=2;
-        //   TP>=2 (w<=768, 6 N-blocks) uses uniform sk=2 from rows>=2 (-0.94/-0.44 ms routed GPU, row-count-invariant for all verify widths).
+        // - mul1 (2.5bpw, K2=5): TP=1 (w=2048) hits peak BW at sk=1 from rows>=2;
+        //   TP>=2 (w<=1024, 8 N-blocks on GLM-5.3-Flash) keeps uniform plan_g_sk (4) across all rows>=1
+        //   (-1.04 ms verify 2, -0.65 ms verify 3, -1.42 ms/r C=4, 100% row-count-invariant across all verify widths).
         const g_sk_cut: usize = if (is_mul1) 2 else 9;
         const g_sk: u32 = if (e.gateup_sk_env != 0 and e.gateup_sk_env <= plan_g_sk and d % (16 * e.gateup_sk_env * 4) == 0)
             e.gateup_sk_env
-        else if (rows >= g_sk_cut and is_mul1 and w <= 768 and 2 <= plan_g_sk and d % (16 * 2 * 4) == 0)
-            2
+        else if (is_mul1 and w <= 1024 and d % (16 * plan_g_sk * 4) == 0)
+            plan_g_sk
         else if (rows >= g_sk_cut and d % (16 * 4) == 0)
             1
         else
@@ -319,7 +320,7 @@ pub const Experts = struct {
         }.f;
         const ws = prompt.widths(l);
         const m8 = rows <= 8;
-        const gu_m8 = if (is_mul1) (rows <= 2 or (w <= 768 and rows >= 6 and rows <= 8)) else rows <= 4;
+        const gu_m8 = if (is_mul1) (if (w <= 1024) rows <= 6 else rows <= 2) else rows <= 4;
         const gu_fixed = fixedFn(e, l.codebook, ws.gu, gu_m8);
         const dn_fixed = fixedFn(e, l.codebook, ws.d, m8);
         if (x_dtype != .bf16 or gu_fixed == null) return error.UnsupportedStrided;
@@ -493,13 +494,14 @@ pub const Experts = struct {
         const is_mul1 = l.codebook == .mul1;
         // Dedicated quant-path split-K cutoffs:
         // - mcg (2.33bpw, K2=4/6): keep original rows>=9 cutoff (C=1 rows<=8 bit-identical).
-        // - mul1 (2.5bpw, K2=5): TP=1 (w=1536, 12 N-blocks) hits peak BW at sk=1 from rows>=2;
-        //   TP>=2 (w<=768, 6 N-blocks) uses uniform sk=2 from rows>=2 (-0.94/-0.44 ms routed GPU, row-count-invariant for all verify widths).
+        // - mul1 (2.5bpw, K2=5): TP=1 (w=2048) hits peak BW at sk=1 from rows>=2;
+        //   TP>=2 (w<=1024, 8 N-blocks on GLM-5.3-Flash) keeps uniform plan_g_sk (4) across all rows>=1
+        //   (-1.04 ms verify 2, -0.65 ms verify 3, -1.42 ms/r C=4, 100% row-count-invariant across all verify widths).
         const g_sk_cut: usize = if (is_mul1) 2 else 9;
         const g_sk: u32 = if (e.gateup_sk_env != 0 and e.gateup_sk_env <= plan_g_sk and d % (16 * e.gateup_sk_env * 4) == 0)
             e.gateup_sk_env
-        else if (rows >= g_sk_cut and is_mul1 and w <= 768 and 2 <= plan_g_sk and d % (16 * 2 * 4) == 0)
-            2
+        else if (is_mul1 and w <= 1024 and d % (16 * plan_g_sk * 4) == 0)
+            plan_g_sk
         else if (rows >= g_sk_cut and d % (16 * 4) == 0)
             1
         else
@@ -533,7 +535,7 @@ pub const Experts = struct {
         }.f;
         const ws = prompt.widths(l);
         const m8 = rows <= 8;
-        const gu_m8 = if (is_mul1) (rows <= 2 or (w <= 768 and rows >= 6 and rows <= 8)) else rows <= 4;
+        const gu_m8 = if (is_mul1) (if (w <= 1024) rows <= 6 else rows <= 2) else rows <= 4;
         const gu_fixed = fixedFn(e, l.codebook, ws.gu, gu_m8);
         const dn_fixed = fixedFn(e, l.codebook, ws.d, m8);
         const shared_rot = l.shared_input and x_dtype == .bf16 and gu_fixed != null;

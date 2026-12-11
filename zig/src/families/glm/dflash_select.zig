@@ -237,7 +237,10 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, S: usize, q: df.Req) vo
                 for (0..@min(@as(usize, 2), lim)) |pj| {
                     const p_id = blk128[pj];
                     if (p_id >= 0 and p_id < df.VOCAB) {
-                        @prefetch(dr.succ.ptr + @as(usize, @intCast(p_id)) * RANK, .{ .rw = .read, .locality = 1 });
+                        const p_base = dr.succ.ptr + @as(usize, @intCast(p_id)) * RANK;
+                        inline for (0..8) |cl| {
+                            @prefetch(p_base + cl * 32, .{ .rw = .read, .locality = 1 });
+                        }
                     }
                 }
                 for (0..lim) |j| {
@@ -247,7 +250,10 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, S: usize, q: df.Req) vo
                     if (j + 2 < lim) {
                         const nxt_id = blk128[j + 2];
                         if (nxt_id >= 0 and nxt_id < df.VOCAB) {
-                            @prefetch(dr.succ.ptr + @as(usize, @intCast(nxt_id)) * RANK, .{ .rw = .read, .locality = 1 });
+                            const n_base = dr.succ.ptr + @as(usize, @intCast(nxt_id)) * RANK;
+                            inline for (0..8) |cl| {
+                                @prefetch(n_base + cl * 32, .{ .rw = .read, .locality = 1 });
+                            }
                         }
                     }
                     const v_j: f32 = @bitCast(blk128[df.RERANK_M + j]);
@@ -256,10 +262,8 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, S: usize, q: df.Req) vo
                     var k: usize = 0;
                     while (k < RANK) : (k += 8) {
                         const a: @Vector(8, f32) = pg[k..][0..8].*;
-                        const b: @Vector(8, f32) = .{
-                            bf(Sc[k + 0]), bf(Sc[k + 1]), bf(Sc[k + 2]), bf(Sc[k + 3]),
-                            bf(Sc[k + 4]), bf(Sc[k + 5]), bf(Sc[k + 6]), bf(Sc[k + 7]),
-                        };
+                        const raw8: @Vector(8, u16) = Sc[k..][0..8].*;
+                        const b: @Vector(8, f32) = @bitCast(@as(@Vector(8, u32), raw8) << @as(@Vector(8, u5), @splat(16)));
                         vsum += a * b;
                     }
                     const dot = @reduce(.Add, vsum);

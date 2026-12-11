@@ -21,14 +21,14 @@ pub const shared_costs_tp1_mul1 = piecewiseCostTable(engine.shared_rows, 58.7, 8
 pub const shared_costs_tp1_mul1_s2 = costTable(engine.shared_rows, 47.7, 6.65);
 pub const shared_costs_tp1_mul1_s3 = costTable(engine.shared_rows, 53.7, 6.22);
 pub const shared_costs_tp1_mul1_s4 = costTable(engine.shared_rows, 58.7, 6.04);
-/// On two GB10s (TP=2, EXL3 2.5bpw mul1 + sharded native 5/6-bit EXL3 dense/head, patches 0078-0080):
-/// Measured TF_GLM_PROF=1 (verify 2 = 30.63 ms, verify 3 = 34.06 ms) + DFlash2 (3.80/4.11/4.82 ms):
-/// C=1: 31.2 + 3.25*(w-1); shared: S=2 34.5 + 3.10*(R-1), S=3 37.5 + 3.05*(R-1), S>=4 41.5 + 2.95*(R-1).
-pub const window_costs_tp2_mul1 = costTable(@import("cuda_forward.zig").window_rows, 31.2, 3.25);
-pub const shared_costs_tp2_mul1 = piecewiseCostTable(engine.shared_rows, 41.5, 8, 3.05, 2.95);
-pub const shared_costs_tp2_mul1_s2 = costTable(engine.shared_rows, 34.5, 3.10);
-pub const shared_costs_tp2_mul1_s3 = costTable(engine.shared_rows, 37.5, 3.05);
-pub const shared_costs_tp2_mul1_s4 = costTable(engine.shared_rows, 41.5, 2.95);
+/// On two GB10s (TP=2, EXL3 2.5bpw mul1 + sharded native 5/6-bit EXL3 dense/head, post-0088 + g_sk=4):
+/// Measured TF_GLM_PROF=1 (verify 2 = 29.41 ms, verify 3 = 33.37 ms, verify 4 = 36.86 ms) + DFlash2 (3.40/3.70/4.25 ms):
+/// C=1: 29.3 + 3.60*(w-1); shared: S=2 32.5 + 3.05*(R-1), S=3 35.0 + 2.95*(R-1), S>=4 39.0 + 2.85*(R-1).
+pub const window_costs_tp2_mul1 = costTable(@import("cuda_forward.zig").window_rows, 29.3, 3.60);
+pub const shared_costs_tp2_mul1 = piecewiseCostTable(engine.shared_rows, 39.0, 8, 2.95, 2.85);
+pub const shared_costs_tp2_mul1_s2 = costTable(engine.shared_rows, 32.5, 3.05);
+pub const shared_costs_tp2_mul1_s3 = costTable(engine.shared_rows, 35.0, 2.95);
+pub const shared_costs_tp2_mul1_s4 = costTable(engine.shared_rows, 39.0, 2.85);
 
 fn costTable(comptime n: usize, comptime one: f64, comptime row: f64) [n]lanes.config.Cost {
     var c: [n]lanes.config.Cost = undefined;
