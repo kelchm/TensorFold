@@ -55,35 +55,46 @@ pub fn fill(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, lo: usize, hi
     return fillOut(k, stream, l, s, lo, hi, prompt, out, true);
 }
 
-/// The block up to its down projection: [gate | up] and SwiGLU into s.act.
-pub fn body(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, rows: usize, prompt: bool) !void {
+/// The block up to its down projection: [gate | up] and SwiGLU into s.act for rows lo..hi.
+pub fn bodyRange(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, lo: usize, hi: usize, prompt: bool) !void {
+    const rows = hi - lo;
+    if (rows == 0) return;
     const w = l.width;
+    const x_off = x + lo * x_stride * 2;
+    const gu_off = s.gu + lo * 2 * w * 2;
+    const act_off = s.act + lo * w * 2;
+    const xs_off = s.xs_act + lo * (w / 64) * 4;
     const q = switch (l.w) {
         .nvfp4 => |q| q,
         .bf16 => |b| { // [gate | up] in one matmul, as the shared expert's
-            try b16.matmul(k.set, stream, x, x_stride, b.gu, s.gu, s.mm_part, rows, 2 * w, l.dims, false);
-            return glue.swiglu(k.set, stream, s.gu, s.act, s.xs_act, l.limit, rows, w);
+            try b16.matmul(k.set, stream, x_off, x_stride, b.gu, gu_off, s.mm_part, rows, 2 * w, l.dims, false);
+            return glue.swiglu(k.set, stream, gu_off, act_off, xs_off, l.limit, rows, w);
         },
         .mxfp8 => |m| { // [gate | up] stacked on the lane, its rows straight into s.gu
-            try projection.matmul(k.set, stream, .{ .mxfp8 = m.gu }, x, x_stride, s.gu, s.mm_part, rows, 2 * w, l.dims, false);
-            return glue.swiglu(k.set, stream, s.gu, s.act, s.xs_act, l.limit, rows, w);
+            try projection.matmul(k.set, stream, .{ .mxfp8 = m.gu }, x_off, x_stride, gu_off, s.mm_part, rows, 2 * w, l.dims, false);
+            return glue.swiglu(k.set, stream, gu_off, act_off, xs_off, l.limit, rows, w);
         },
         .proj => |m| {
-            try projection.matmul(k.set, stream, m.gu, x, x_stride, s.gu, s.mm_part, rows, 2 * w, l.dims, false);
-            return glue.swiglu(k.set, stream, s.gu, s.act, s.xs_act, l.limit, rows, w);
+            try projection.matmul(k.set, stream, m.gu, x_off, x_stride, gu_off, s.mm_part, rows, 2 * w, l.dims, false);
+            return glue.swiglu(k.set, stream, gu_off, act_off, xs_off, l.limit, rows, w);
         },
     };
     for ([_]cuda.qmmf.Weight{ q.gate, q.up }, 0..) |proj, j| {
         // Fp4Linear(out=a column slice): the rows computed contiguous, then copied into their half of each row
-        try mm(k, stream, proj, x, x_stride, rows, s.tmp, false, prompt);
+        try mm(k, stream, proj, x_off, x_stride, rows, s.tmp, false, prompt);
         var a: cuda.Args = .{};
         a.add(s.tmp);
         a.add(@as(c_longlong, @intCast(w * 2)));
-        a.add(s.gu + j * w * 2);
+        a.add(gu_off + j * w * 2);
         a.add(@as(c_longlong, @intCast(2 * w * 2)));
         a.add(@as(c_int, @intCast(rows)));
         a.add(@as(c_int, @intCast(w * 2)));
         try cuda_pdl.launch(k.copy_rows, .{ .grid = .{ .x = @intCast((rows * w * 2 + 255) / 256) }, .block = .{ .x = 256 } }, stream, &a);
     }
-    try glue.swiglu(k.set, stream, s.gu, s.act, s.xs_act, l.limit, rows, w);
+    try glue.swiglu(k.set, stream, gu_off, act_off, xs_off, l.limit, rows, w);
+}
+
+/// The block up to its down projection: [gate | up] and SwiGLU into s.act.
+pub fn body(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, rows: usize, prompt: bool) !void {
+    return bodyRange(k, stream, l, s, x, x_stride, 0, rows, prompt);
 }

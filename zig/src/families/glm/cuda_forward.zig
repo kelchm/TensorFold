@@ -616,17 +616,33 @@ pub fn exl3AtomicSyOn() bool {
             try f.exchangePieces(p, j, .mixer, cut);
             const sent_m = try f.gluePiecesBegin(p, j, .mixer, cut);
             const p0_shared = overlap and layers[j].ffn == .moe and usePiecedAtomicSy(layers[j], R, true) and !f.useSharedInFfn(layers[j], R, true);
+            const p0_dense = overlap and layers[j].ffn == .dense;
             if (p0_shared) {
                 try f.awaitSharedPiece(p, j, .mixer, sent_m, 0);
                 prof_mod.context(f.prof, j, 0, .ffn);
                 const r = f.ranks[0];
                 try moe.fillShared(f.moeKernels(), f.stream, r.w.layers[j].ffn.moe, r.b.moe, r.b.normed, r.w.config.hidden, cut[0][0], cut[0][1]);
                 try f.awaitSharedFrom(p, j, .mixer, sent_m, 1, cut.len);
+            } else if (p0_dense) {
+                try f.awaitSharedPiece(p, j, .mixer, sent_m, 0);
+                prof_mod.context(f.prof, j, 0, .ffn);
+                const r = f.ranks[0];
+                const stamp = prof_mod.span(f.prof, f.stream, .ffn);
+                try mlp.bodyRange(f.mlpKernels(), f.stream, r.w.layers[j].ffn.dense, r.b.dense, r.b.normed, r.w.config.hidden, cut[0][0], cut[0][1], true);
+                stamp.end();
+                try f.awaitSharedFrom(p, j, .mixer, sent_m, 1, cut.len);
             } else {
                 try f.awaitSharedFrom(p, j, .mixer, sent_m, 0, cut.len);
             }
             prof_mod.context(f.prof, j, null, .ffn);
-            for (f.ranks) |r| try f.ffn(r, r.w.layers[j], R, null);
+            if (p0_dense) {
+                const r = f.ranks[0];
+                const stamp = prof_mod.span(f.prof, f.stream, .ffn);
+                try mlp.bodyRange(f.mlpKernels(), f.stream, r.w.layers[j].ffn.dense, r.b.dense, r.b.normed, r.w.config.hidden, cut[0][1], R, true);
+                stamp.end();
+            } else {
+                for (f.ranks) |r| try f.ffn(r, r.w.layers[j], R, null);
+            }
             try f.exchangePiecesOpt(p, j, .ffn, cut, p0_shared);
             const sent_f = try f.gluePiecesBegin(p, j, .ffn, cut);
             if (f.taps) |t| try f.tapPieces(t, j, cut);

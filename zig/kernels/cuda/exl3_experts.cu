@@ -1181,11 +1181,18 @@ extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_prompt_rot_in_inter
 // Pack 4 FP32 values per lane into k16-permuted E4M3 (order [0,1,8,9, 2,3,10,11, 4,5,12,13, 6,7,14,15])
 // so EXL3 decode matches QMMA.16832 A/B fragments with zero inner-loop shuffles.
 __device__ __forceinline__ uint32_t pack_k16_perm_e4m3_ex(const float (&v)[4], float inv_s, int lane) {
+#if __CUDA_ARCH__ >= 890
+    uint16_t lo, hi;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(lo) : "f"(v[1] * inv_s), "f"(v[0] * inv_s));
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(hi) : "f"(v[3] * inv_s), "f"(v[2] * inv_s));
+    const uint32_t p = (uint32_t)lo | ((uint32_t)hi << 16);
+#else
     const __nv_fp8_storage_t b0 = __nv_cvt_float_to_fp8(v[0] * inv_s, __NV_SATFINITE, __NV_E4M3);
     const __nv_fp8_storage_t b1 = __nv_cvt_float_to_fp8(v[1] * inv_s, __NV_SATFINITE, __NV_E4M3);
     const __nv_fp8_storage_t b2 = __nv_cvt_float_to_fp8(v[2] * inv_s, __NV_SATFINITE, __NV_E4M3);
     const __nv_fp8_storage_t b3 = __nv_cvt_float_to_fp8(v[3] * inv_s, __NV_SATFINITE, __NV_E4M3);
     const uint32_t p = (uint32_t)b0 | ((uint32_t)b1 << 8) | ((uint32_t)b2 << 16) | ((uint32_t)b3 << 24);
+#endif
     const int q = lane & 3, base = lane & ~3;
     const uint32_t pa = __shfl_sync(0xffffffffu, p, base | (q >> 1));
     const uint32_t pb = __shfl_sync(0xffffffffu, p, base | ((q >> 1) + 2));
@@ -1208,22 +1215,18 @@ __device__ __forceinline__ void rot_in_fp8_k4096_slot(
 #pragma unroll
     for (int bi = 0; bi < 4; ++bi) {
         const int col = (warp + bi * 8) * 128 + 4 * lane;
-        const uint2 s0_2 = *reinterpret_cast<const uint2*>(suh0 + (size_t)e * K + col);
-        const uint2 s1_2 = *reinterpret_cast<const uint2*>(suh1 + (size_t)e * K + col);
-        const half* hs0 = reinterpret_cast<const half*>(&s0_2);
-        const half* hs1 = reinterpret_cast<const half*>(&s1_2);
-        float vg[4], vu[4];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            vg[j] = xr_f[bi][j] * __half2float(hs0[j]);
-            vu[j] = xr_f[bi][j] * __half2float(hs1[j]);
-        }
+        const uint2 s0_2 = __ldg(reinterpret_cast<const uint2*>(suh0 + (size_t)e * K + col));
+        const uint2 s1_2 = __ldg(reinterpret_cast<const uint2*>(suh1 + (size_t)e * K + col));
+        const float2 g0 = __half22float2(*reinterpret_cast<const half2*>(&s0_2.x));
+        const float2 g1 = __half22float2(*reinterpret_cast<const half2*>(&s0_2.y));
+        const float2 u0 = __half22float2(*reinterpret_cast<const half2*>(&s1_2.x));
+        const float2 u1 = __half22float2(*reinterpret_cast<const half2*>(&s1_2.y));
+        float vg[4] = {xr_f[bi][0] * g0.x, xr_f[bi][1] * g0.y, xr_f[bi][2] * g1.x, xr_f[bi][3] * g1.y};
+        float vu[4] = {xr_f[bi][0] * u0.x, xr_f[bi][1] * u0.y, xr_f[bi][2] * u1.x, xr_f[bi][3] * u1.y};
         fwht128(vg, lane);
         fwht128(vu, lane);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            vg[j] *= HAD_SCALE;
-            vu[j] *= HAD_SCALE;
             bg[bi][j] = vg[j];
             bu[bi][j] = vu[j];
             amax_g = fmaxf(amax_g, fabsf(vg[j]));
@@ -1245,10 +1248,10 @@ __device__ __forceinline__ void rot_in_fp8_k4096_slot(
             mu = fmaxf(mu, __shfl_xor_sync(0xffffffffu, mu, off));
         }
         if (lane == 0) {
-            const float sc_g = fmaxf(mg, 1e-12f) / 448.0f;
-            const float sc_u = fmaxf(mu, 1e-12f) / 448.0f;
-            sm_g[0] = 1.0f / sc_g;
-            sm_u[0] = 1.0f / sc_u;
+            const float sc_g = fmaxf(mg * HAD_SCALE, 1e-12f) / 448.0f;
+            const float sc_u = fmaxf(mu * HAD_SCALE, 1e-12f) / 448.0f;
+            sm_g[0] = HAD_SCALE / sc_g;
+            sm_u[0] = HAD_SCALE / sc_u;
             xgu_sc[(size_t)dst_idx * 2 + 0] = sc_g;
             xgu_sc[(size_t)dst_idx * 2 + 1] = sc_u;
         }
@@ -1275,21 +1278,23 @@ extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_prompt_rot_in_inter
     qmm_frag::grid_wait();
     const int row = blockIdx.x;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    __shared__ float sm_g[8], sm_u[8];
+    __shared__ float sm_g[2][8], sm_u[2][8];
     float xr_f[4][4];
 #pragma unroll
     for (int bi = 0; bi < 4; ++bi) {
         const int col = (warp + bi * 8) * 128 + 4 * lane;
         const uint2 xr2 = *reinterpret_cast<const uint2*>(x + (size_t)row * x_stride + col);
-        const __nv_bfloat16* xr = reinterpret_cast<const __nv_bfloat16*>(&xr2);
-#pragma unroll
-        for (int j = 0; j < 4; ++j) xr_f[bi][j] = __bfloat162float(xr[j]);
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xr2.x));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xr2.y));
+        xr_f[bi][0] = f0.x; xr_f[bi][1] = f0.y; xr_f[bi][2] = f1.x; xr_f[bi][3] = f1.y;
     }
+    int buf_i = 0;
     for (int slot = 0; slot < top_k; ++slot) {
         const int p_src = row * pick_stride + slot;
         const int e = pick[p_src];
         if (e < 0 || e >= experts) continue;
-        rot_in_fp8_k4096_slot(xr_f, e, out_pos[p_src], suh0, suh1, xgu8, xgu_sc, K, warp, lane, sm_g, sm_u);
+        rot_in_fp8_k4096_slot(xr_f, e, out_pos[p_src], suh0, suh1, xgu8, xgu_sc, K, warp, lane, sm_g[buf_i], sm_u[buf_i]);
+        buf_i ^= 1;
     }
 }
 

@@ -610,7 +610,7 @@ pub const Pfdense = struct {
 
     fn launchPreRotFp8(p: *const Pfdense, s: Stream, w: Weight, m: usize, y: u64, out_type: c_int, o_stride: usize, x8: u64, xsc: u64, pdl: bool) !void {
         if (!supports(w) or m == 0 or x8 == 0 or xsc == 0) return error.Exl3Shape;
-        const use_256 = pfdFp8_256On() and w.k >= 4096 and ((m >= 3072 and w.n >= 1024) or (m >= 2048 and w.n >= 6144));
+        const use_256 = pfdFp8_256On() and w.k >= 4096 and ((m >= 3072 and w.n >= 4096) or (m >= 2048 and w.n >= 6144) or (m >= 512 and w.n >= 12288));
         const fn_k = if (use_256)
             (if (w.halves == 10) p.fn_fp8_256_k10 else p.fn_fp8_256_k12)
         else
@@ -621,7 +621,7 @@ pub const Pfdense = struct {
             (if (w.halves == 10) 43008 else 45056);
         const bm: usize = if (use_256) 256 else 128;
         const threads: u32 = if (use_256) 512 else 256;
-        const group: c_int = if (w.n >= 16384 or (m <= 2048 and w.n >= 11264)) 8 else if (w.n >= 4096) 4 else 1;
+        const group: c_int = if (w.n >= 16384 or (m <= 2048 and w.n >= 11264)) 8 else if (use_256 and m >= 3072 and w.n == 4096 and w.k == 4096) 2 else if (w.n >= 2048) 4 else 1;
         var args: launch_.Args = .{};
         args.add(ArgsC{
             .xh = x8,

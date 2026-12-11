@@ -181,11 +181,18 @@ struct RotGroupFp8Args {
 };
 
 __device__ __forceinline__ uint32_t pack_k16_perm_e4m3_lin(const float (&v)[4], float inv_s, int lane) {
+#if __CUDA_ARCH__ >= 890
+    uint16_t lo, hi;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(lo) : "f"(v[1] * inv_s), "f"(v[0] * inv_s));
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(hi) : "f"(v[3] * inv_s), "f"(v[2] * inv_s));
+    const uint32_t p = (uint32_t)lo | ((uint32_t)hi << 16);
+#else
     const __nv_fp8_storage_t b0 = __nv_cvt_float_to_fp8(v[0] * inv_s, __NV_SATFINITE, __NV_E4M3);
     const __nv_fp8_storage_t b1 = __nv_cvt_float_to_fp8(v[1] * inv_s, __NV_SATFINITE, __NV_E4M3);
     const __nv_fp8_storage_t b2 = __nv_cvt_float_to_fp8(v[2] * inv_s, __NV_SATFINITE, __NV_E4M3);
     const __nv_fp8_storage_t b3 = __nv_cvt_float_to_fp8(v[3] * inv_s, __NV_SATFINITE, __NV_E4M3);
     const uint32_t p = (uint32_t)b0 | ((uint32_t)b1 << 8) | ((uint32_t)b2 << 16) | ((uint32_t)b3 << 24);
+#endif
     const int q = lane & 3, base = lane & ~3;
     const uint32_t pa = __shfl_sync(0xffffffffu, p, base | (q >> 1));
     const uint32_t pb = __shfl_sync(0xffffffffu, p, base | ((q >> 1) + 2));
@@ -208,15 +215,15 @@ extern "C" __global__ void tf_exl3_rot_in_fp8(RotInFp8Args a) {
         const int blk = warp + bi * nwarps;
         if (blk < nblks) {
             const int col = blk * 128 + 4 * lane;
-            float v[4], s[4];
+            float v[4];
             load4(a.x, a.x_dtype, (size_t)row * a.k + col, v);
-            load4(a.suh, F16, col, s);
-#pragma unroll
-            for (int j = 0; j < 4; ++j) v[j] *= s[j];
+            const uint2 s2 = __ldg(reinterpret_cast<const uint2*>(a.suh + col));
+            const float2 s0 = __half22float2(*reinterpret_cast<const half2*>(&s2.x));
+            const float2 s1 = __half22float2(*reinterpret_cast<const half2*>(&s2.y));
+            v[0] *= s0.x; v[1] *= s0.y; v[2] *= s1.x; v[3] *= s1.y;
             fwht128(v, lane);
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                v[j] *= HAD_SCALE;
                 buf[bi][j] = v[j];
                 amax = fmaxf(amax, fabsf(v[j]));
             }
@@ -231,8 +238,8 @@ extern "C" __global__ void tf_exl3_rot_in_fp8(RotInFp8Args a) {
         float m = (lane < nwarps) ? sm[lane] : 0.0f;
         for (int off = 8; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
         if (lane == 0) {
-            const float sc = fmaxf(m, 1e-12f) / 448.0f;
-            sm[0] = 1.0f / sc;
+            const float sc = fmaxf(m * HAD_SCALE, 1e-12f) / 448.0f;
+            sm[0] = HAD_SCALE / sc;
             a.xsc[row] = sc;
         }
     }
@@ -271,14 +278,13 @@ extern "C" __global__ void tf_exl3_rot_group_fp8(RotGroupFp8Args a) {
             const int blk = warp + bi * nwarps;
             if (blk < nblks) {
                 const int col = blk * 128 + 4 * lane;
-                float s[4], v[4];
-                load4(a.suh[g], F16, col, s);
-#pragma unroll
-                for (int j = 0; j < 4; ++j) v[j] = xbuf[bi][j] * s[j];
+                const uint2 s2 = __ldg(reinterpret_cast<const uint2*>(a.suh[g] + col));
+                const float2 s0 = __half22float2(*reinterpret_cast<const half2*>(&s2.x));
+                const float2 s1 = __half22float2(*reinterpret_cast<const half2*>(&s2.y));
+                float v[4] = {xbuf[bi][0] * s0.x, xbuf[bi][1] * s0.y, xbuf[bi][2] * s1.x, xbuf[bi][3] * s1.y};
                 fwht128(v, lane);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    v[j] *= HAD_SCALE;
                     buf[bi][j] = v[j];
                     amax = fmaxf(amax, fabsf(v[j]));
                 }
@@ -292,8 +298,8 @@ extern "C" __global__ void tf_exl3_rot_group_fp8(RotGroupFp8Args a) {
             float m = (lane < nwarps) ? sm[lane] : 0.0f;
             for (int off = 8; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
             if (lane == 0) {
-                const float sc = fmaxf(m, 1e-12f) / 448.0f;
-                sm[0] = 1.0f / sc;
+                const float sc = fmaxf(m * HAD_SCALE, 1e-12f) / 448.0f;
+                sm[0] = HAD_SCALE / sc;
                 a.xsc[g][row] = sc;
             }
         }
