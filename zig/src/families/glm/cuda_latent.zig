@@ -27,10 +27,33 @@ fn cdiv(a: usize, b: usize) u32 {
     return @intCast((a + b - 1) / b);
 }
 
+var absorb_mma_state: std.atomic.Value(u8) = .init(0); // 0 unread, 1 off, 2 on
+fn absorbMmaOn() bool {
+    const v = absorb_mma_state.load(.monotonic);
+    if (v != 0) return v == 2;
+    const on = if (std.c.getenv("TF_GLM_ABSORB_MMA")) |raw| !std.mem.eql(u8, std.mem.span(raw), "0") else true;
+    absorb_mma_state.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+var mla64_state: std.atomic.Value(u8) = .init(0); // 0 unread, 1 off, 2 on
+fn mla64On() bool {
+    const v = mla64_state.load(.monotonic);
+    if (v != 0) return v == 2;
+    const on = if (std.c.getenv("TF_GLM_MLA64")) |raw| !std.mem.eql(u8, std.mem.span(raw), "0") else true;
+    mla64_state.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
 /// latent.absorb_q (BF16 kv_b): out [rows][heads][lw] bf16 = q [rows][heads][d] . wk [heads][d][lw], fp32 sums.
 pub fn absorbQ(set: glue.Set, stream: cuda.Stream, q: u64, wk: u64, out: u64, rows: usize, heads: usize, d: usize, lw: usize) !void {
     if (d != 256 or lw != 512) return error.LatentShape;
-    try rowBlocks(set.glue.absorb_q, stream, q, wk, out, rows, heads, lw / 32);
+    if (rows >= 32 and absorbMmaOn()) {
+        var a: cuda.Args = .{};
+        inline for (.{ q, wk, out, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)) }) |v| a.add(v);
+        return cuda_pdl.launch(set.glue.absorb_q_mma, .{ .grid = .{ .x = cdiv(rows, 128), .y = 8, .z = @intCast(heads) }, .block = .{ .x = 256 } }, stream, &a);
+    }
+    try rowBlocks(set.glue.absorb_q_vec, stream, q, wk, out, rows, heads, lw / 32);
 }
 
 /// The absorb and expand launches: rows in one block in decode windows, prompt_rb a block in prompt chunks.
@@ -44,7 +67,12 @@ fn rowBlocks(f: cuda.Function, stream: cuda.Stream, in: u64, w: u64, out: u64, r
 /// latent.expand_v (BF16 kv_b): out [rows][heads][dv] bf16 = o_lat [rows][heads][lw] . wv [heads][dv][lw].
 pub fn expandV(set: glue.Set, stream: cuda.Stream, ol: u64, wv: u64, out: u64, rows: usize, heads: usize, dv: usize, lw: usize) !void {
     if (dv != 256 or lw != 512) return error.LatentShape;
-    try rowBlocks(set.glue.expand_v, stream, ol, wv, out, rows, heads, dv / 16);
+    if (rows >= 32 and absorbMmaOn()) {
+        var a: cuda.Args = .{};
+        inline for (.{ ol, wv, out, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)) }) |v| a.add(v);
+        return cuda_pdl.launch(set.glue.expand_v_mma, .{ .grid = .{ .x = cdiv(rows, 128), .y = 4, .z = @intCast(heads) }, .block = .{ .x = 256 } }, stream, &a);
+    }
+    try rowBlocks(set.glue.expand_v_vec, stream, ol, wv, out, rows, heads, dv / 16);
 }
 
 /// A latent cache holds BF16 rows, or E4M3 rows followed by one FP32 scale per row.
@@ -102,7 +130,8 @@ fn chunks(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, 
     const paged8 = kv8 and t.pt != 0;
     // a paged sparse list's units are the kernel's: positions for E4M3 (Table.logical), the BF16 rows otherwise
     if (sparse and t.pt != 0 and t.logical != paged8) return error.TokenUnits;
-    const f = switch (hb) {
+    const use_64 = paged8 and heads == 64 and (rows >= 16 or (rows * nch >= 24)) and mla64On();
+    const f = if (use_64) set.glue.chunks_64_fp8_paged else switch (hb) {
         heads_tile => if (!kv8) set.glue.chunks_16 else if (paged8) set.glue.chunks_16_fp8_paged else set.glue.chunks_16_fp8,
         heads_tile_wide => if (!kv8) set.glue.chunks_32 else if (paged8) set.glue.chunks_32_fp8_paged else set.glue.chunks_32_fp8,
         else => return error.HeadBlock,
@@ -116,7 +145,10 @@ fn chunks(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, 
         a.add(t.pt);
         a.add(@as(i64, @intCast(t.ps)));
     }
-    const shared = if (hb == heads_tile_wide) glue.chunksSmem(heads_tile_wide) else glue.chunksSmem(heads_tile);
+    if (use_64) {
+        return cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = @intCast(nch) }, .block = .{ .x = 512 }, .shared = glue.chunks64_fp8_smem }, stream, &a);
+    }
+    const shared = if (kv8) (if (hb == heads_tile_wide) glue.chunksSmemFp8(heads_tile_wide) else glue.chunksSmemFp8(heads_tile)) else (if (hb == heads_tile_wide) glue.chunksSmem(heads_tile_wide) else glue.chunksSmem(heads_tile));
     try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = cdiv(heads, hb), .z = @intCast(nch) }, .block = .{ .x = 256 }, .shared = shared }, stream, &a);
 }
 

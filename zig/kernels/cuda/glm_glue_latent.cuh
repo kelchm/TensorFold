@@ -4,6 +4,8 @@
 #include "glm_pdl.cuh"
 
 #include "glm_triton.cuh"
+#include "common/cp_async.cuh"
+#include "common/qmm_frag.cuh"
 
 using namespace glm_triton;
 
@@ -68,6 +70,245 @@ extern "C" __global__ void __launch_bounds__(128)
     }
     __syncthreads();
   }
+}
+
+// Vectorized decode variants of absorb_q and expand_v: identical FMA order, 8x fewer global load instructions (uint4).
+extern "C" __global__ void __launch_bounds__(128)
+    tf_glm_absorb_q_vec(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ wk,
+                        __nv_bfloat16* __restrict__ qa, int64_t rows, int64_t heads, int64_t rb) {
+  glm_pdl::enter();
+  constexpr int D = 256, LW = 512;
+  __shared__ float smem[128];
+  const int t = threadIdx.x, k0 = t >> 2, nq = t & 3, warp = t >> 5;
+  const int64_t h = blockIdx.x, n0 = (int64_t)blockIdx.y * 32 + nq * 8, r0 = blockIdx.z * rb;
+  float w[8][8];
+#pragma unroll
+  for (int rep = 0; rep < 8; ++rep) {
+    const uint4 u = __ldg(reinterpret_cast<const uint4*>(wk + (h * D + k0 + 32 * rep) * LW + n0));
+    const __nv_bfloat16* hp = reinterpret_cast<const __nv_bfloat16*>(&u);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) w[rep][j] = bf(hp[j]);
+  }
+  for (int64_t r = r0; r < r0 + rb && r < rows; ++r) {
+    float qv[8];
+#pragma unroll
+    for (int rep = 0; rep < 8; ++rep) qv[rep] = bf(q[(r * heads + h) * D + k0 + 32 * rep]);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      float a = fmul(w[1][j], qv[1]);
+      a = __fmaf_rn(w[0][j], qv[0], a);
+#pragma unroll
+      for (int rep = 2; rep < 8; ++rep) a = __fmaf_rn(w[rep][j], qv[rep], a);
+#pragma unroll
+      for (int o = 16; o >= 4; o >>= 1) a = a + __shfl_xor_sync(0xffffffffu, a, o);
+      if ((t & 28) == 0) smem[(nq * 8 + j) * 4 + warp] = a;
+    }
+    __syncthreads();
+    float v = smem[t];
+    v = v + __shfl_xor_sync(0xffffffffu, v, 2);
+    v = v + __shfl_xor_sync(0xffffffffu, v, 1);
+    if ((t & 3) == 0) qa[(r * heads + h) * LW + (int64_t)blockIdx.y * 32 + t / 4] = __float2bfloat16_rn(v);
+    __syncthreads();
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+    tf_glm_expand_v_vec(const __nv_bfloat16* __restrict__ ol, const __nv_bfloat16* __restrict__ wv,
+                        __nv_bfloat16* __restrict__ out, int64_t rows, int64_t heads, int64_t rb) {
+  glm_pdl::enter();
+  constexpr int DV = 256, LW = 512;
+  __shared__ float smem[32];
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5, kb = (warp & 1) * 256 + lane * 8, nb = warp >> 1;
+  const int64_t h = blockIdx.x, n0 = (int64_t)blockIdx.y * 16, r0 = blockIdx.z * rb;
+  float w[8][8];
+#pragma unroll
+  for (int rep = 0; rep < 8; ++rep) {
+    const uint4 u = __ldg(reinterpret_cast<const uint4*>(wv + (h * DV + n0 + nb + 2 * rep) * LW + kb));
+    const __nv_bfloat16* hp = reinterpret_cast<const __nv_bfloat16*>(&u);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) w[rep][j] = bf(hp[j]);
+  }
+  for (int64_t r = r0; r < r0 + rb && r < rows; ++r) {
+    const uint4 ou = *reinterpret_cast<const uint4*>(ol + (r * heads + h) * LW + kb);
+    const __nv_bfloat16* op = reinterpret_cast<const __nv_bfloat16*>(&ou);
+    float o[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) o[j] = bf(op[j]);
+#pragma unroll
+    for (int rep = 0; rep < 8; ++rep) {
+      float a = fmul(w[rep][1], o[1]);
+      a = __fmaf_rn(w[rep][0], o[0], a);
+#pragma unroll
+      for (int j = 2; j < 8; ++j) a = __fmaf_rn(w[rep][j], o[j], a);
+#pragma unroll
+      for (int s = 16; s > 0; s >>= 1) a = a + __shfl_xor_sync(0xffffffffu, a, s);
+      if (lane == 0) smem[(nb + 2 * rep) * 2 + (warp & 1)] = a;
+    }
+    __syncthreads();
+    if (t < 32) {
+      float v = smem[t];
+      v = v + __shfl_xor_sync(0xffffffffu, v, 1);
+      if ((t & 1) == 0) out[(r * heads + h) * DV + n0 + t / 2] = __float2bfloat16_rn(v);
+    }
+    __syncthreads();
+  }
+}
+
+// Tensor Core MMA prefill absorb_q: qa[rows, heads, 512] = q[rows, heads, 256] @ wk[heads, 256, 512].
+// Grid (cdiv(rows, 128), 8 [BN=64], heads): row blocks fastest so all row blocks share wk[h, :, n0:n0+64] in L2.
+extern "C" __global__ void __launch_bounds__(256, 2)
+    tf_glm_absorb_q_mma(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ wk,
+                        __nv_bfloat16* __restrict__ qa, int64_t rows, int64_t heads) {
+  glm_pdl::enter();
+  constexpr int BM = 128, BN = 64, KS = 32, D = 256, LW = 512;
+  constexpr int WM = 2, WN = 4, MT = BM / WM / 16, NT = BN / WN / 8;  // MT=4, NT=2
+  __shared__ __align__(128) __nv_bfloat16 sa[2][BM * KS];
+  __shared__ __align__(128) __nv_bfloat16 sb[2][KS * BN];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int wm = (warp / WN) * MT * 16, wn = (warp % WN) * NT * 8;
+  const int64_t m0 = (int64_t)blockIdx.x * BM, n0 = (int64_t)blockIdx.y * BN, h = blockIdx.z;
+  auto swzA = [](int r, int ch) { return ch ^ ((r >> 1) & 3); };
+  auto swzB = [](int k, int ch) { return ch ^ (k & 7); };
+  auto load = [&](int st, int k0) {
+    // sa: 128 * 4 = 512 chunks of 8 bf16 -> 2 per thread
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+      const int idx = tid + u * 256;
+      const int r = idx >> 2, ch = idx & 3;
+      const int64_t row = m0 + r;
+      tf_common::cp16z(&sa[st][r * KS + swzA(r, ch) * 8],
+                       q + ((row < rows ? row : 0) * heads + h) * D + k0 + ch * 8, row < rows);
+    }
+    // sb: 32 * 8 = 256 chunks of 8 bf16 -> 1 per thread
+    const int k = tid >> 3, ch = tid & 7;
+    tf_common::cp16(&sb[st][k * BN + swzB(k, ch) * 8], wk + (h * D + k0 + k) * LW + n0 + ch * 8);
+  };
+  float acc[MT][NT][4] = {};
+  load(0, 0);
+  tf_common::cp_commit();
+  for (int step = 0; step < D / KS; ++step) {
+    if (step + 1 < D / KS) {
+      load((step + 1) & 1, (step + 1) * KS);
+      tf_common::cp_commit();
+      tf_common::cp_wait<1>();
+    } else {
+      tf_common::cp_wait<0>();
+    }
+    __syncthreads();
+    const __nv_bfloat16* A = sa[step & 1];
+    const __nv_bfloat16* B = sb[step & 1];
+#pragma unroll
+    for (int k16 = 0; k16 < KS; k16 += 16) {
+      uint32_t a[MT][4], b[4];
+      const int kr = k16 + (lane & 15);
+      const int nch = (wn + (lane >> 4) * 8) >> 3;
+      qmm_frag::ldmatrix4t(b, &B[kr * BN + swzB(kr, nch) * 8]);
+#pragma unroll
+      for (int i = 0; i < MT; ++i) {
+        const int r = wm + i * 16 + (lane & 15);
+        const int ch = (k16 >> 3) + (lane >> 4);
+        qmm_frag::ldmatrix4(a[i], &A[r * KS + swzA(r, ch) * 8]);
+      }
+#pragma unroll
+      for (int i = 0; i < MT; ++i) {
+        qmm_frag::mma(acc[i][0], a[i], b[0], b[1]);
+        qmm_frag::mma(acc[i][1], a[i], b[2], b[3]);
+      }
+    }
+    __syncthreads();
+  }
+  const int g = lane >> 2, q_col = (lane & 3) * 2;
+#pragma unroll
+  for (int i = 0; i < MT; ++i)
+#pragma unroll
+    for (int j = 0; j < NT; ++j) {
+      const int64_t col = n0 + wn + j * 8 + q_col;
+#pragma unroll
+      for (int hf = 0; hf < 2; ++hf) {
+        const int64_t row = m0 + wm + i * 16 + g + hf * 8;
+        if (row < rows) {
+          *reinterpret_cast<__nv_bfloat162*>(qa + (row * heads + h) * LW + col) =
+              __floats2bfloat162_rn(acc[i][j][2 * hf], acc[i][j][2 * hf + 1]);
+        }
+      }
+    }
+}
+
+// Tensor Core MMA prefill expand_v: out[rows, heads, 256] = ol[rows, heads, 512] @ wv[heads, 256, 512]^T.
+// Grid (cdiv(rows, 128), 4 [BN=64], heads): row blocks fastest so all row blocks share wv[h, n0:n0+64, :] in L2.
+extern "C" __global__ void __launch_bounds__(256, 2)
+    tf_glm_expand_v_mma(const __nv_bfloat16* __restrict__ ol, const __nv_bfloat16* __restrict__ wv,
+                        __nv_bfloat16* __restrict__ out, int64_t rows, int64_t heads) {
+  glm_pdl::enter();
+  constexpr int BM = 128, BN = 64, KS = 32, DV = 256, LW = 512;
+  constexpr int WM = 2, WN = 4, MT = BM / WM / 16, NT = BN / WN / 8;  // MT=4, NT=2
+  __shared__ __align__(128) __nv_bfloat16 sa[2][BM * KS];
+  __shared__ __align__(128) __nv_bfloat16 sb[2][BN * KS];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int wm = (warp / WN) * MT * 16, wn = (warp % WN) * NT * 8;
+  const int64_t m0 = (int64_t)blockIdx.x * BM, n0 = (int64_t)blockIdx.y * BN, h = blockIdx.z;
+  auto swz4 = [](int r, int ch) { return ch ^ ((r >> 1) & 3); };
+  auto load = [&](int st, int k0) {
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+      const int idx = tid + u * 256;
+      const int r = idx >> 2, ch = idx & 3;
+      const int64_t row = m0 + r;
+      tf_common::cp16z(&sa[st][r * KS + swz4(r, ch) * 8],
+                       ol + ((row < rows ? row : 0) * heads + h) * LW + k0 + ch * 8, row < rows);
+    }
+    const int n = tid >> 2, ch = tid & 3;
+    tf_common::cp16(&sb[st][n * KS + swz4(n, ch) * 8], wv + (h * DV + n0 + n) * LW + k0 + ch * 8);
+  };
+  float acc[MT][NT][4] = {};
+  load(0, 0);
+  tf_common::cp_commit();
+  for (int step = 0; step < LW / KS; ++step) {
+    if (step + 1 < LW / KS) {
+      load((step + 1) & 1, (step + 1) * KS);
+      tf_common::cp_commit();
+      tf_common::cp_wait<1>();
+    } else {
+      tf_common::cp_wait<0>();
+    }
+    __syncthreads();
+    const __nv_bfloat16* A = sa[step & 1];
+    const __nv_bfloat16* B = sb[step & 1];
+#pragma unroll
+    for (int k16 = 0; k16 < KS; k16 += 16) {
+      uint32_t a[MT][4], b[4];
+      const int nb = wn + (lane >> 4) * 8 + (lane & 7);
+      const int bch = (k16 >> 3) + ((lane >> 3) & 1);
+      qmm_frag::ldmatrix4(b, &B[nb * KS + swz4(nb, bch) * 8]);
+#pragma unroll
+      for (int i = 0; i < MT; ++i) {
+        const int r = wm + i * 16 + (lane & 15);
+        const int ch = (k16 >> 3) + (lane >> 4);
+        qmm_frag::ldmatrix4(a[i], &A[r * KS + swz4(r, ch) * 8]);
+      }
+#pragma unroll
+      for (int i = 0; i < MT; ++i) {
+        qmm_frag::mma(acc[i][0], a[i], b[0], b[1]);
+        qmm_frag::mma(acc[i][1], a[i], b[2], b[3]);
+      }
+    }
+    __syncthreads();
+  }
+  const int g = lane >> 2, q_col = (lane & 3) * 2;
+#pragma unroll
+  for (int i = 0; i < MT; ++i)
+#pragma unroll
+    for (int j = 0; j < NT; ++j) {
+      const int64_t col = n0 + wn + j * 8 + q_col;
+#pragma unroll
+      for (int hf = 0; hf < 2; ++hf) {
+        const int64_t row = m0 + wm + i * 16 + g + hf * 8;
+        if (row < rows) {
+          *reinterpret_cast<__nv_bfloat162*>(out + (row * heads + h) * DV + col) =
+              __floats2bfloat162_rn(acc[i][j][2 * hf], acc[i][j][2 * hf + 1]);
+        }
+      }
+    }
 }
 
 namespace glm_pages {

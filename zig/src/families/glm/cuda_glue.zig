@@ -50,6 +50,10 @@ pub const Kernels = struct {
     hc_finish_f32w: cuda.Function,
     absorb_q: cuda.Function,
     expand_v: cuda.Function,
+    absorb_q_vec: cuda.Function,
+    expand_v_vec: cuda.Function,
+    absorb_q_mma: cuda.Function,
+    expand_v_mma: cuda.Function,
     lat_write: cuda.Function,
     lat_write_fp8: cuda.Function,
     lat_write_fp8_paged: cuda.Function,
@@ -73,6 +77,7 @@ pub const Kernels = struct {
     chunks_32_fp8: cuda.Function,
     chunks_16_fp8_paged: cuda.Function,
     chunks_32_fp8_paged: cuda.Function,
+    chunks_64_fp8_paged: cuda.Function,
     merge: cuda.Function,
     scores: cuda.Function,
 
@@ -83,10 +88,11 @@ pub const Kernels = struct {
         try k.bmm_tile1.allowDynamicShared(bmm_tile1_smem[1]);
         try k.chunks_16.allowDynamicShared(chunksSmem(16));
         try k.chunks_32.allowDynamicShared(chunksSmem(32));
-        try k.chunks_16_fp8.allowDynamicShared(chunksSmem(16));
-        try k.chunks_32_fp8.allowDynamicShared(chunksSmem(32));
-        try k.chunks_16_fp8_paged.allowDynamicShared(chunksSmem(16));
-        try k.chunks_32_fp8_paged.allowDynamicShared(chunksSmem(32));
+        try k.chunks_16_fp8.allowDynamicShared(chunksSmemFp8(16));
+        try k.chunks_32_fp8.allowDynamicShared(chunksSmemFp8(32));
+        try k.chunks_16_fp8_paged.allowDynamicShared(chunksSmemFp8(16));
+        try k.chunks_32_fp8_paged.allowDynamicShared(chunksSmemFp8(32));
+        try k.chunks_64_fp8_paged.allowDynamicShared(chunks64_fp8_smem);
         return k;
     }
 };
@@ -175,6 +181,12 @@ pub const bmm_tile1_smem = [2]u32{ 3 * (128 + 128) * 32 * 2, 128 * (128 + 4) * 4
 pub fn chunksSmem(comptime hb: u32) u32 {
     return (hb * 512 + 2 * 32 * 512 + hb * 32) * 2 + (hb * 4 + 2 * hb) * 4;
 }
+/// Single-buffer FP8 wide_smem<hb, 0, true>(): q (hb x 512), one 32-key tile, p (hb x 32) in bf16, max/sum scratch.
+pub fn chunksSmemFp8(comptime hb: u32) u32 {
+    return (hb * 512 + 32 * 512 + hb * 32) * 2 + (hb * 4 + 2 * hb) * 4;
+}
+/// 64-head single-buffer FP8 paged MLA chunk kernel (KT=16, 512 threads, 2-way QK^T split): 89,088 B.
+pub const chunks64_fp8_smem: u32 = (64 * 512 + 16 * 512 + 64 * 16) * 2 + (64 * 16 + 64 * 2 + 2 * 64) * 4;
 
 /// K slices of the router's dot (glue.ROUTER_KS): fixed by the shape, as the sliced and the single pass differ in bits.
 pub const router_ks = 8;
