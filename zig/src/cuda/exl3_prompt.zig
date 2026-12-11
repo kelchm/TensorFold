@@ -23,13 +23,16 @@ fn built(k2: u32) bool {
 }
 pub fn eligible(l: ex.Layer) bool {
     const w = widths(l);
-    return l.codebook == .mcg and built(w.gu) and built(w.d) and l.gu_stride == 0 and l.dims > 0 and l.width > 0 and l.dims % 256 == 0 and l.width % 128 == 0 and (l.act_mode == 0 or l.act_mode == 1);
+    const ok_cb = (l.codebook == .mcg and built(w.gu) and built(w.d)) or
+        (l.codebook == .mul1 and (w.gu == 4 or w.gu == 5) and (w.d == 4 or w.d == 5));
+    return ok_cb and l.gu_stride == 0 and l.dims > 0 and l.width > 0 and l.dims % 256 == 0 and l.width % 128 == 0 and (l.act_mode == 0 or l.act_mode == 1);
 }
-/// Atomic-sy prompt path (3-bit down): accumulates weighted routed outputs directly into pre-populated `sy[rows, D]` via column-grouped FP32 atomicAdd.
+/// Atomic-sy prompt path (3-bit mcg, or 2/2.5-bit mul1 down): accumulates weighted routed outputs directly into pre-populated `sy[rows, D]` via column-grouped bit-deterministic atomicAdd.
 pub fn canAtomicSy(l: ex.Layer) bool {
     if (!eligible(l)) return false;
     const w = widths(l);
-    return w.d == 6 and (l.width & 63) == 0 and (l.dims / 128) % 4 == 0;
+    const ok_down = (l.codebook == .mcg and w.d == 6) or (l.codebook == .mul1 and (w.d == 4 or w.d == 5));
+    return ok_down and (l.width & 63) == 0 and (l.dims / 128) % 4 == 0;
 }
 fn mul(a: usize, b: usize) !usize {
     return std.math.mul(usize, a, b) catch error.Exl3Shape;
@@ -81,11 +84,23 @@ pub const Kernels = struct {
     gateup_k4: Function, // 2-bit gate and up, gateup's arguments (49.2 KiB dynamic SMEM)
     gateup_k4_shx: Function, // specialized 2-bit shared-X gate/up (K%64==0, act_mode=0, limit=0, optional contig Xd)
     down_k4: Function, // 2-bit down, down's arguments
+    gateup_k4_mul1: Function, // 2-bit mul1 gate and up (49.2 KiB dynamic SMEM)
+    down_k4_mul1: Function, // 2-bit mul1 down
+    down_k4_m1_mul1: Function, // 2-bit mul1 down (128 cols/CTA, MT_W=1, TBK=64)
+    down_k4_m1_atomic_mul1: Function, // 2-bit mul1 down column-grouped atomicAdd directly into sy
+    gateup_k5_mul1: Function, // 2.5-bit mul1 gate and up (49.2 KiB dynamic SMEM)
+    down_k5_mul1: Function, // 2.5-bit mul1 down
+    down_k5_m1_mul1: Function, // 2.5-bit mul1 down (128 cols/CTA, MT_W=1, TBK=64)
+    down_k5_m1_atomic_mul1: Function, // 2.5-bit mul1 down column-grouped atomicAdd directly into sy
     pub fn resolve(mod: Module) !Kernels {
         const gu_k4 = try mod.function("tf_exl3_prompt_gu_k4");
         try gu_k4.allowDynamicShared(49152);
         const gu_k4_shx = try mod.function("tf_exl3_prompt_gu_k4_shx");
         try gu_k4_shx.allowDynamicShared(49152);
+        const gu_k4_mul1 = try mod.function("tf_exl3_prompt_gu_k4_mul1");
+        try gu_k4_mul1.allowDynamicShared(49152);
+        const gu_k5_mul1 = try mod.function("tf_exl3_prompt_gu_k5_mul1");
+        try gu_k5_mul1.allowDynamicShared(49152);
         return .{
             .rotate = try mod.function("tf_exl3_prompt_rotate"),
             .gateup = try mod.function("tf_exl3_prompt_gu"),
@@ -97,6 +112,14 @@ pub const Kernels = struct {
             .gateup_k4 = gu_k4,
             .gateup_k4_shx = gu_k4_shx,
             .down_k4 = try mod.function("tf_exl3_prompt_down_k4"),
+            .gateup_k4_mul1 = gu_k4_mul1,
+            .down_k4_mul1 = try mod.function("tf_exl3_prompt_down_k4_mul1"),
+            .down_k4_m1_mul1 = try mod.function("tf_exl3_prompt_down_k4_m1_mul1"),
+            .down_k4_m1_atomic_mul1 = try mod.function("tf_exl3_prompt_down_k4_m1_atomic_mul1"),
+            .gateup_k5_mul1 = gu_k5_mul1,
+            .down_k5_mul1 = try mod.function("tf_exl3_prompt_down_k5_mul1"),
+            .down_k5_m1_mul1 = try mod.function("tf_exl3_prompt_down_k5_m1_mul1"),
+            .down_k5_m1_atomic_mul1 = try mod.function("tf_exl3_prompt_down_k5_m1_atomic_mul1"),
         };
     }
     /// `skip` is the shared expert's id, equal to the routed count; its output slot stays owned by the caller.
@@ -120,19 +143,22 @@ pub const Kernels = struct {
             try launch.launch(e.rot_in, .{ .grid = .{ .x = @intCast(pairs), .y = @intCast(l.dims / 128), .z = 2 }, .block = .{ .x = 32 } }, s, &args);
         }
         const items = grouped.maxItems(routed_pairs, route_count, tile);
-        const gu_smem: u32 = if (w.gu == 4) 49152 else 0;
-        const use_shx = w.gu == 4 and l.shared_input and (l.dims & 63) == 0 and l.limit == 0.0 and l.act_mode == 0;
-        const use_m1 = w.d == 6 and (l.width & 63) == 0;
+        const gu_smem: u32 = if (w.gu == 4 or (l.codebook == .mul1 and w.gu == 5)) 49152 else 0;
+        const use_shx = l.codebook == .mcg and w.gu == 4 and l.shared_input and (l.dims & 63) == 0 and l.limit == 0.0 and l.act_mode == 0;
+        const use_m1 = ((l.codebook == .mcg and w.d == 6) or (l.codebook == .mul1 and (w.d == 4 or w.d == 5))) and (l.width & 63) == 0;
         const contig_xd: i32 = if (use_shx and use_m1) 1 else 0;
         if (use_shx) {
             try goSmem(k.gateup_k4_shx, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(sc.slots), skip_id, contig_xd });
         } else {
-            try goSmem(if (w.gu == 4) k.gateup_k4 else if (w.gu == 6) k.gateup_k6 else k.gateup, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id });
+            const gu_fn = if (l.codebook == .mul1) (if (w.gu == 5) k.gateup_k5_mul1 else k.gateup_k4_mul1) else if (w.gu == 4) k.gateup_k4 else if (w.gu == 6) k.gateup_k6 else k.gateup;
+            try goSmem(gu_fn, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id });
         }
         if (use_m1) {
-            try go(k.down_k6_m1, s, .{ l.dims / 128, items, 1 }, 256, e.pdl, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, y, i(l.width), i(l.dims), skip_id, contig_xd });
+            const dn_m1_fn = if (l.codebook == .mul1) (if (w.d == 5) k.down_k5_m1_mul1 else k.down_k4_m1_mul1) else k.down_k6_m1;
+            try go(dn_m1_fn, s, .{ l.dims / 128, items, 1 }, 256, e.pdl, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, y, i(l.width), i(l.dims), skip_id, contig_xd });
         } else {
-            try go(if (w.d == 4) k.down_k4 else if (w.d == 6) k.down_k6 else k.down, s, .{ l.dims / 256, items, 1 }, 256, e.pdl, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, y, i(l.width), i(l.dims), skip_id });
+            const dn_fn = if (l.codebook == .mul1) (if (w.d == 5) k.down_k5_mul1 else k.down_k4_mul1) else if (w.d == 4) k.down_k4 else if (w.d == 6) k.down_k6 else k.down;
+            try go(dn_fn, s, .{ l.dims / 256, items, 1 }, 256, e.pdl, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, y, i(l.width), i(l.dims), skip_id });
         }
     }
 
@@ -155,18 +181,20 @@ pub const Kernels = struct {
             try launch.launch(e.rot_in, .{ .grid = .{ .x = @intCast(pairs), .y = @intCast(l.dims / 128), .z = 2 }, .block = .{ .x = 32 } }, s, &args);
         }
         const items = grouped.maxItems(routed_pairs, route_count, tile);
-        const gu_smem: u32 = if (w.gu == 4) 49152 else 0;
-        const use_shx = w.gu == 4 and l.shared_input and (l.dims & 63) == 0 and l.limit == 0.0 and l.act_mode == 0;
+        const gu_smem: u32 = if (w.gu == 4 or (l.codebook == .mul1 and w.gu == 5)) 49152 else 0;
+        const use_shx = l.codebook == .mcg and w.gu == 4 and l.shared_input and (l.dims & 63) == 0 and l.limit == 0.0 and l.act_mode == 0;
         const contig_xd: i32 = if (use_shx) 1 else 0;
         if (use_shx) {
             try goSmem(k.gateup_k4_shx, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(sc.slots), skip_id, contig_xd });
         } else {
-            try goSmem(if (w.gu == 4) k.gateup_k4 else if (w.gu == 6) k.gateup_k6 else k.gateup, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id });
+            const gu_fn = if (l.codebook == .mul1) (if (w.gu == 5) k.gateup_k5_mul1 else k.gateup_k4_mul1) else if (w.gu == 4) k.gateup_k4 else if (w.gu == 6) k.gateup_k6 else k.gateup;
+            try goSmem(gu_fn, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id });
         }
         const groups: usize = if (rows > 2048) 4 else if (rows > 1024) 2 else 1;
         const cb_per_g: usize = (l.dims / 128) / groups;
         if (zero_sy) try s.d.check(s.d.api.cuMemsetD32Async(sy, 0, rows * l.dims, s.handle), "cuMemsetD32Async");
-        try go(k.down_k6_m1_atomic, s, .{ cb_per_g, items, groups }, 256, e.pdl, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, wts, sy, i(l.width), i(l.dims), i(sc.slots), i(cb_per_g), skip_id, contig_xd });
+        const dn_atomic_fn = if (l.codebook == .mul1) (if (w.d == 5) k.down_k5_m1_atomic_mul1 else k.down_k4_m1_atomic_mul1) else k.down_k6_m1_atomic;
+        try go(dn_atomic_fn, s, .{ cb_per_g, items, groups }, 256, e.pdl, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, wts, sy, i(l.width), i(l.dims), i(sc.slots), i(cb_per_g), skip_id, contig_xd });
     }
 };
 

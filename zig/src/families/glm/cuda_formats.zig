@@ -5,6 +5,7 @@ const core = @import("core");
 const cuda = @import("cuda");
 const fp8 = cuda.fp8;
 const projection = @import("cuda_proj.zig");
+const exl3 = @import("cuda_exl3.zig");
 pub const fp8pb = @import("cuda_fp8pb.zig");
 pub const mxfp8 = @import("cuda_mxfp8.zig");
 
@@ -12,7 +13,7 @@ const Meta = core.nvfp4.Meta;
 const Recipe = core.modelopt.Recipe;
 
 /// A projection's stored format, as the loader reads it.
-pub const Format = enum { bf16, nvfp4, nvfp4_csf, nvfp4_csf0, mxfp8, fp8_pb };
+pub const Format = enum { bf16, nvfp4, nvfp4_csf, nvfp4_csf0, mxfp8, fp8_pb, exl3 };
 
 /// A projection's tensors as stored: its weight, its scale when it has one, or the csf_32x2_v1 or csf0_v1 parts for it.
 pub const Stored = struct {
@@ -60,7 +61,7 @@ fn fromTensors(s: Stored) Refusal!Format {
     const k = if (w.dtype == .u8) try checked(std.math.mul(usize, 2, w.shape[1])) else w.shape[1]; // two FP4 codes a byte
     _ = try checked(std.math.mul(usize, n, k));
     switch (w.dtype) {
-        .bf16 => return if (s.scale == null and !s.csf and s.csf0 == null) .bf16 else error.FormatMismatch,
+        .bf16, .f16 => return if (s.scale == null and !s.csf and s.csf0 == null) .bf16 else error.FormatMismatch,
         .u8 => {
             if (s.csf0) |c| {
                 if (s.csf or s.scale != null or k % 64 != 0) return error.FormatMismatch;
@@ -240,6 +241,28 @@ pub fn cut(L: anytype, ck: *core.Checkpoint, mods: []const []const u8, parts: []
                 shares[j] = .{ .p = &stored[j], .lo = r[0], .hi = r[1], .klo = c[0], .khi = c[1] };
             }
             return .{ .mxfp8 = try mxLane(L, shares[0..parts.len], name, args) };
+        },
+        .exl3 => {
+            var infos: [3]exl3.MatrixInfo = undefined;
+            var total_n: usize = 0;
+            var k_width: usize = 0;
+            for (parts, mods, 0..) |q, m, j| {
+                infos[j] = try exl3.matrixInfo(ck, m);
+                const r = q.rows orelse [2]usize{ 0, infos[j].n };
+                const c = q.cols orelse [2]usize{ 0, infos[j].k };
+                if (j == 0) k_width = c[1] - c[0] else if (k_width != c[1] - c[0]) return error.UnreadableFormat;
+                total_n += r[1] - r[0];
+            }
+            var dst = try cuda.DeviceBuffer.alloc(L.d, total_n * k_width * 2);
+            errdefer dst.free();
+            var row_off: usize = 0;
+            for (parts, mods, 0..) |q, m, j| {
+                const r = q.rows orelse [2]usize{ 0, infos[j].n };
+                const c = q.cols orelse [2]usize{ 0, infos[j].k };
+                try exl3.dequantInto(L, ck, m, r[0], r[1], c[0], c[1], dst.ptr + row_off * k_width * 2, k_width);
+                row_off += r[1] - r[0];
+            }
+            return .{ .bf16 = try @import("cuda_upload_owner.zig").keep(L, dst, name, args) };
         },
         else => return error.UnreadableFormat, // no lane weight here: NVFP4 and csf are read where they are packed
     }

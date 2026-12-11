@@ -29,11 +29,20 @@ pub fn isExl3(gpa: std.mem.Allocator, config_json: []const u8) bool {
 pub const min_k2 = 2;
 pub const max_k2 = 16;
 
-/// A trellis's half-bit width from its last dimension (16 * bits int16 a tile), or null for one the kernels do not read.
+/// A trellis's half-bit width from its last dimension (8 * k2 int16 a tile), for mcg (whole bits only).
 pub fn halves(last: usize) ?u32 {
     if (last % 8 != 0) return null;
     const k2 = last / 8;
     if (k2 < min_k2 or k2 > max_k2 or k2 % 2 != 0) return null;
+    return @intCast(k2);
+}
+
+/// A trellis's half-bit width for a specific codebook: mcg takes whole bits (even k2); mul1 also takes half steps (odd k2).
+pub fn halvesFor(last: usize, cb: cuda.exl3.Codebook) ?u32 {
+    if (last % 8 != 0) return null;
+    const k2 = last / 8;
+    if (k2 < min_k2 or k2 > max_k2) return null;
+    if (cb == .mcg and k2 % 2 != 0) return null;
     return @intCast(k2);
 }
 
@@ -46,9 +55,9 @@ fn number(v: std.json.Value) ?f64 {
     };
 }
 
-/// The EXL3 checkpoints the kernels read: routed experts on the "mcg" codebook at 1 to 8 bits (everything else bf16).
-/// The loader takes each trellis's width from its shape, so "bits" may be absent (a mixed checkpoint gives "avg_bits");
-/// a "bits" or "avg_bits" given must still lie in that range.
+/// The EXL3 checkpoints the kernels read: routed experts on the "mcg" or "mul1" codebook at 1 to 8 bits (non-expert EXL3
+/// linears dequantized to bf16 at load time). The loader takes each trellis's width from its shape, so "bits" may be fractional
+/// (an EXL3 checkpoint's average bpw) or absent ("avg_bits"); any value given must lie in [1, 8].
 pub fn admit(gpa: std.mem.Allocator, config_json: []const u8, why: *modelopt.Why) !void {
     const parsed = try std.json.parseFromSlice(std.json.Value, gpa, config_json, .{});
     defer parsed.deinit();
@@ -60,21 +69,21 @@ pub fn admit(gpa: std.mem.Allocator, config_json: []const u8, why: *modelopt.Why
     const hi: f64 = max_k2 / 2;
     if (q.get("bits")) |bits| {
         const b = number(bits);
-        if (b == null or b.? != @floor(b.?) or !(b.? >= lo and b.? <= hi)) {
-            why.set("EXL3 at {f} bits: the CUDA family reads mcg experts of 1 to 8 whole bits", .{std.json.fmt(bits, .{})});
+        if (b == null or !(b.? >= lo and b.? <= hi)) {
+            why.set("EXL3 at {f} bits: the CUDA family reads mcg or mul1 checkpoints of 1 to 8 bits", .{std.json.fmt(bits, .{})});
             return error.UnsupportedQuant;
         }
     }
     if (q.get("avg_bits")) |avg| {
         const b = number(avg);
         if (b == null or !(b.? >= lo and b.? <= hi)) {
-            why.set("EXL3 averaging {f} bits: the CUDA family reads mcg experts of 1 to 8 bits", .{std.json.fmt(avg, .{})});
+            why.set("EXL3 averaging {f} bits: the CUDA family reads mcg or mul1 checkpoints of 1 to 8 bits", .{std.json.fmt(avg, .{})});
             return error.UnsupportedQuant;
         }
     }
     const book = q.get("codebook") orelse std.json.Value{ .null = {} };
-    if (book != .string or !std.mem.eql(u8, book.string, "mcg")) {
-        why.set("EXL3 codebook {f}: the CUDA family reads \"mcg\"", .{std.json.fmt(book, .{})});
+    if (book != .string or (!std.mem.eql(u8, book.string, "mcg") and !std.mem.eql(u8, book.string, "mul1"))) {
+        why.set("EXL3 codebook {f}: the CUDA family reads \"mcg\" or \"mul1\"", .{std.json.fmt(book, .{})});
         return error.UnsupportedQuant;
     }
 }
@@ -97,6 +106,7 @@ pub const Experts = struct {
     // without them is upstream's: Mia-AiLab's 4-bit checkpoint, 8 half-bits throughout.
     uniform_gu: u32 = 8,
     uniform_d: u32 = 8,
+    codebook: cuda.exl3.Codebook = .mcg,
     shx: bool, // every expert's gate and up share one input rotation: a prompt rotates a row once, not once a pick
 
     /// The gate, up and down width tables.
@@ -117,13 +127,109 @@ fn uniform(k2s: []const i32) u32 {
     return @intCast(k2s[0]);
 }
 
-/// Why trellis `t` of a K x N projection is not one the kernels read, or null when it is.
+/// Why trellis `t` of a K x N projection is not one the kernels read (mcg: whole bits), or null when it is.
 pub fn refusal(t: core.checkpoint.Tensor, k: usize, n: usize) ?[]const u8 {
-    if (t.dtype != .i16 or t.rank != 3) return "not an int16 trellis [K/16, N/16, 16 * bits]";
+    return refusalFor(t, k, n, .mcg);
+}
+
+/// Why trellis `t` of a K x N projection is not readable under codebook `cb`, or null when it is.
+pub fn refusalFor(t: core.checkpoint.Tensor, k: usize, n: usize, cb: cuda.exl3.Codebook) ?[]const u8 {
+    if (t.dtype != .i16 or t.rank != 3) return "not an int16 trellis [K/16, N/16, 8 * k2]";
     if (t.dim(0) != k / 16 or t.dim(1) != n / 16) return "its tiles do not cover the projection's K x N";
-    if (halves(t.dim(2)) == null) return "a width other than 1 to 8 whole bits (16 to 128 int16 a tile)";
+    if (halvesFor(t.dim(2), cb) == null) return if (cb == .mcg)
+        "a width other than 1 to 8 whole bits (16 to 128 int16 a tile)"
+    else
+        "a width other than 1 to 8 bits in 0.5-bit steps (16 to 128 int16 a tile)";
     if (t.bytes.len != t.numel() * 2) return "its bytes do not match its shape";
     return null;
+}
+
+/// Read a module's codebook marker (.mcg or .mul1) through `L` (real Loader uses `ck.has` to avoid missing-tensor logs).
+fn readMarker(L: anytype, hint: ?cuda.exl3.Codebook, comptime fmt: []const u8, args: anytype) !cuda.exl3.Codebook {
+    const check = struct {
+        fn one(loader: anytype, comptime suffix: []const u8, want: u32, comptime f: []const u8, a: anytype) !?bool {
+            if (comptime @hasField(@TypeOf(loader.*), "ck")) {
+                var buf: [224]u8 = undefined;
+                const full = try std.fmt.bufPrint(&buf, "model.language_model." ++ f ++ suffix, a);
+                if (!loader.ck.has(full)) return null;
+            }
+            const marker = loader.get(f ++ suffix, a) catch return null;
+            if (marker.dtype != .i32 or marker.numel() != 1 or marker.bytes.len != 4 or
+                std.mem.readInt(u32, marker.bytes[0..4], .little) != want)
+                return error.UnreadableExl3;
+            return true;
+        }
+    }.one;
+    if (hint == .mul1) {
+        if ((try check(L, ".mul1", core.exl3_load.markers[1].value, fmt, args)) != null) return .mul1;
+        if ((try check(L, ".mcg", core.exl3_load.markers[0].value, fmt, args)) != null) return .mcg;
+    } else {
+        if ((try check(L, ".mcg", core.exl3_load.markers[0].value, fmt, args)) != null) return .mcg;
+        if ((try check(L, ".mul1", core.exl3_load.markers[1].value, fmt, args)) != null) return .mul1;
+    }
+    return error.UnreadableExl3;
+}
+
+/// Shape and codebook of a non-expert EXL3 linear module in `ck`.
+pub const MatrixInfo = struct { k: usize, n: usize, k2: u32, cb: cuda.exl3.Codebook };
+
+pub fn matrixInfo(ck: *core.Checkpoint, module: []const u8) !MatrixInfo {
+    var buf: [256]u8 = undefined;
+    if (ck.has(try std.fmt.bufPrint(&buf, "{s}.out_scales", .{module}))) {
+        std.log.err("{s}: EXL3 out_scales tensors are not supported by the BF16 dequant loader", .{module});
+        return error.UnreadableExl3;
+    }
+    const t = try ck.get(try std.fmt.bufPrint(&buf, "{s}.trellis", .{module}));
+    if (t.dtype != .i16 or t.rank != 3) return error.UnreadableExl3;
+    const k = t.dim(0) * 16;
+    const n = t.dim(1) * 16;
+    var cb: ?cuda.exl3.Codebook = null;
+    if (ck.has(try std.fmt.bufPrint(&buf, "{s}.mcg", .{module}))) {
+        const m = try ck.get(try std.fmt.bufPrint(&buf, "{s}.mcg", .{module}));
+        if (m.dtype != .i32 or m.numel() != 1 or m.bytes.len != 4 or
+            std.mem.readInt(u32, m.bytes[0..4], .little) != core.exl3_load.markers[0].value)
+            return error.UnreadableExl3;
+        cb = .mcg;
+    } else if (ck.has(try std.fmt.bufPrint(&buf, "{s}.mul1", .{module}))) {
+        const m = try ck.get(try std.fmt.bufPrint(&buf, "{s}.mul1", .{module}));
+        if (m.dtype != .i32 or m.numel() != 1 or m.bytes.len != 4 or
+            std.mem.readInt(u32, m.bytes[0..4], .little) != core.exl3_load.markers[1].value)
+            return error.UnreadableExl3;
+        cb = .mul1;
+    }
+    const codebook = cb orelse return error.UnreadableExl3;
+    const k2 = halvesFor(t.dim(2), codebook) orelse return error.UnreadableExl3;
+    if (k == 0 or n == 0 or k % 128 != 0 or n % 128 != 0 or t.bytes.len != t.numel() * 2) return error.UnreadableExl3;
+    return .{ .k = k, .n = n, .k2 = k2, .cb = codebook };
+}
+
+/// Dequantize [row_lo, row_hi) x [col_lo, col_hi) of an EXL3 linear `module` from `ck` directly into BF16 device memory `dst_ptr`.
+pub fn dequantInto(
+    L: anytype,
+    ck: *core.Checkpoint,
+    module: []const u8,
+    row_lo: usize,
+    row_hi: usize,
+    col_lo: usize,
+    col_hi: usize,
+    dst_ptr: u64,
+    out_stride: usize,
+) !void {
+    const xk = L.tools.exl3 orelse return error.UnreadableExl3;
+    const info = try matrixInfo(ck, module);
+    var buf: [256]u8 = undefined;
+    const t = try ck.get(try std.fmt.bufPrint(&buf, "{s}.trellis", .{module}));
+    const suh = try ck.get(try std.fmt.bufPrint(&buf, "{s}.suh", .{module}));
+    const svh = try ck.get(try std.fmt.bufPrint(&buf, "{s}.svh", .{module}));
+    if (suh.dtype != .f16 or suh.numel() != info.k or svh.dtype != .f16 or svh.numel() != info.n) return error.UnreadableExl3;
+    var d_t = try cuda.DeviceBuffer.fromHost(L.d, t.bytes);
+    defer d_t.free();
+    var d_suh = try cuda.DeviceBuffer.fromHost(L.d, suh.bytes);
+    defer d_suh.free();
+    var d_svh = try cuda.DeviceBuffer.fromHost(L.d, svh.bytes);
+    defer d_svh.free();
+    try xk.dequantBf16(L.stream, d_t.ptr, d_suh.ptr, d_svh.ptr, dst_ptr, info.k, info.n, info.k2, info.cb, row_lo, row_hi, col_lo, col_hi, out_stride);
+    try L.stream.synchronize();
 }
 
 /// Layer `i`'s EXL3 experts through `L` (cuda_weights' loader): gate, up by `cut`'s tile columns, down by its rows.
@@ -133,6 +239,7 @@ pub fn load(L: anytype, i: u32, count: usize, dims: usize, inter: usize, cut: Sp
     const width = cut.len();
     var out: Experts = undefined;
     out.shx = true;
+    var layer_cb: ?cuda.exl3.Codebook = null;
     const k2s = try L.gpa.alloc(i32, 3 * count); // gate's, up's, down's by expert
     defer L.gpa.free(k2s);
     const Mat = struct { k: usize, n: usize, by_cols: bool };
@@ -147,17 +254,17 @@ pub fn load(L: anytype, i: u32, count: usize, dims: usize, inter: usize, cut: Sp
         const nt = (if (m.by_cols) width else m.n) / 16;
         const mine = k2s[pi * count ..][0..count];
         for (0..count, mine) |e, *k2| {
+            const cb = try readMarker(L, layer_cb, "layers.{d}.mlp.experts.{d}." ++ proj, .{ i, e });
+            if (layer_cb) |prev| {
+                if (prev != cb) return error.UnreadableExl3;
+            } else layer_cb = cb;
             const t = try L.get("layers.{d}.mlp.experts.{d}." ++ proj ++ ".trellis", .{ i, e });
-            if (refusal(t, m.k, m.n)) |why| {
-                std.log.err("{s}: {s} (shape {any}); GLM's CUDA experts read mcg trellises of 1 to 8 bits", .{ L.last, why, t.shape[0..t.rank] });
+            if (refusalFor(t, m.k, m.n, cb)) |why| {
+                std.log.err("{s}: {s} (shape {any}); GLM's CUDA experts read mcg or mul1 trellises of 1 to 8 bits", .{ L.last, why, t.shape[0..t.rank] });
                 return error.UnreadableExl3;
             }
-            const h = halves(t.dim(2)).?;
+            const h = halvesFor(t.dim(2), cb).?;
             const tile = tileBytes(h);
-            const marker = L.get("layers.{d}.mlp.experts.{d}." ++ proj ++ ".mcg", .{ i, e }) catch return error.UnreadableExl3;
-            if (marker.dtype != .i32 or marker.numel() != 1 or marker.bytes.len != 4 or
-                std.mem.readInt(u32, marker.bytes[0..4], .little) != core.exl3_load.markers[0].value)
-                return error.UnreadableExl3;
             if (m.by_cols) { // every tile row, the rank's tile columns
                 const row = (m.n / 16) * tile;
                 for (0..kt) |r| try L.host.appendSlice(L.gpa, t.bytes[r * row + (cut.lo / 16) * tile ..][0 .. nt * tile]);
@@ -190,6 +297,7 @@ pub fn load(L: anytype, i: u32, count: usize, dims: usize, inter: usize, cut: Sp
         }
         @field(out, sv) = try L.put("layers.{d}.moe.exl3." ++ sv, .{i});
     }
+    out.codebook = layer_cb orelse .mcg;
     out.uniform_gu = uniform(k2s[0 .. 2 * count]);
     out.uniform_d = uniform(k2s[2 * count ..]);
     const tabs = [3][]const i32{ k2s[0..count], k2s[count .. 2 * count], k2s[2 * count ..] };
@@ -242,7 +350,7 @@ pub fn layer(w: Experts, count: usize, dims: usize, width: usize, limit: f32) co
         .experts = count,
         .dims = dims,
         .width = width,
-        .codebook = .mcg,
+        .codebook = w.codebook,
         .limit = limit,
         .act_mode = 0,
         .uniform_k2 = if (w.uniform_gu == w.uniform_d) w.uniform_gu else 0,
@@ -315,7 +423,8 @@ fn compact(k: *const Kernels, stream: cuda.Stream, w: Experts, sc: Scratch, x: u
     const cap: usize = @min(rows, chunk_rows);
     const arena = sc.picks + picksBytes(rows);
     const ws = common.prompt.widths(l);
-    const can_strided = l.shared_input and l.codebook == .mcg and (ws.gu == 4 or ws.gu == 6 or ws.gu == 8);
+    const can_strided = (l.codebook == .mcg and (ws.gu == 4 or ws.gu == 6 or ws.gu == 8)) or
+        (l.codebook == .mul1 and (ws.gu == 4 or ws.gu == 5));
     var at: usize = 0;
     while (at < rows) : (at += chunk_rows) {
         const n: usize = @min(chunk_rows, rows - at);

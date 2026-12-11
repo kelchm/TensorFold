@@ -79,7 +79,7 @@ __device__ __forceinline__ void warp_tiles(const uint32_t* T, int ntiles, int kt
             return tf_common::ld_nc(p);
         }
     };
-    if constexpr (VEC && LOAD == AHEAD && NT == 8 && (K2 == 4 || K2 == 6)) {
+    if constexpr (VEC && LOAD == AHEAD && NT == 8 && (K2 == 4 || K2 == 5 || K2 == 6)) {
         if constexpr (K2 == 4) {
             // 8 tiles * 16 u32 = 128 u32 = 32 uint4 (one 16B coalesced load per lane)
             uint4 nx4 = make_uint4(0u, 0u, 0u, 0u);
@@ -105,21 +105,22 @@ __device__ __forceinline__ void warp_tiles(const uint32_t* T, int ntiles, int kt
                 __syncwarp();
             }
         } else {
-            // K2 == 6: 8 tiles * 24 u32 = 192 u32 = 48 uint4 (16B coalesced loads: lane 0..31 + lane 0..15)
+            // K2 == 5: 40 uint4 (32 + 8 lanes); K2 == 6: 48 uint4 (32 + 16 lanes).
+            constexpr int EXTRA = (K2 == 5) ? 8 : 16;
             uint4 nx0 = make_uint4(0u, 0u, 0u, 0u), nx1 = make_uint4(0u, 0u, 0u, 0u);
             if (nkt > 0) {
                 const uint4* p0 = reinterpret_cast<const uint4*>(tb);
                 nx0 = ld_u4(p0 + lane);
-                if (lane < 16) nx1 = ld_u4(p0 + 32 + lane);
+                if (lane < EXTRA) nx1 = ld_u4(p0 + 32 + lane);
             }
             for (int i = 0; i < nkt; ++i) {
                 uint4* dst = reinterpret_cast<uint4*>(wsh);
                 dst[lane] = nx0;
-                if (lane < 16) dst[32 + lane] = nx1;
+                if (lane < EXTRA) dst[32 + lane] = nx1;
                 if (i + 1 < nkt) {
                     const uint4* pn = reinterpret_cast<const uint4*>(tb + (size_t)(i + 1) * kstride);
                     nx0 = ld_u4(pn + lane);
-                    if (lane < 16) nx1 = ld_u4(pn + 32 + lane);
+                    if (lane < EXTRA) nx1 = ld_u4(pn + 32 + lane);
                 }
                 __syncwarp();
                 const int k = (kt0 + i) * 16;
@@ -230,7 +231,7 @@ __device__ __forceinline__ void grouped_body(const ArgsT a, int u, int nblock, i
     // Half-height reduction buffer (16 KiB instead of 32 KiB) so MR=16 fits 4 CTAs/SM; rows 8..15 reuse it when has_hi.
     constexpr int RED_R = 8;
     __shared__ __align__(16) float red[W][RED_R][NT * 16];
-    constexpr bool USE_VEC = (LOAD == AHEAD && NT == 8 && (FIXED_K2 == 4 || FIXED_K2 == 6));
+    constexpr bool USE_VEC = (LOAD == AHEAD && NT == 8 && (FIXED_K2 == 4 || FIXED_K2 == 5 || FIXED_K2 == 6));
     constexpr int WSH_WORDS = USE_VEC ? (NT * tile_words<FIXED_K2>()) : 1;
     __shared__ __align__(16) uint32_t wsh[W][WSH_WORDS];
     if constexpr (FIXED_K2 > 0) {

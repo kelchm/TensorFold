@@ -29,8 +29,8 @@ pub const Layer = struct { index: u32, attn_hc: Hc, ffn_hc: Hc, in_norm: glue.No
 /// The MTP head (weights.MTPW): norms, eh_proj, a DSA + MoE layer (NVFP4 experts), shared_head.norm, 4-bit draft head.
 pub const Mtp = struct { enorm: u64, hnorm: u64, eh: u64, norm: u64, layer: Layer, draft: q4.Q4 };
 
-/// The kernels a load runs: affine4_pack's tf_pack_dense, the FP8 lane, and the MTP head's quantizers and 4-bit tiling.
-pub const Tools = struct { pack_dense: cuda.Function, lane: *const cuda.qmmf.Lane, quant: ?*const quant.Kernels = null, q4: ?*const q4.Kernels = null };
+/// The kernels a load runs: affine4_pack's tf_pack_dense, the FP8 lane, EXL3 dequant, and the MTP head's quantizers and 4-bit tiling.
+pub const Tools = struct { pack_dense: cuda.Function, lane: *const cuda.qmmf.Lane, exl3: ?*const exl3.Kernels = null, quant: ?*const quant.Kernels = null, q4: ?*const q4.Kernels = null };
 
 /// A loaded tensor by the Python family's attribute path, for digests against its weights.
 pub const Named = struct { name: []u8, ptr: u64, len: usize };
@@ -113,6 +113,12 @@ const Loader = struct {
     /// `module`'s stored format (formats.of) when it is one of `wants`; any other is refused by name.
     pub fn formatOne(L: *Loader, ck: *core.Checkpoint, module: []const u8, wants: []const formats.Format) !formats.Format {
         var buf: [224]u8 = undefined;
+        if (L.w.config.exl3 and ck.has(try std.fmt.bufPrint(&buf, "{s}.trellis", .{module}))) {
+            _ = try exl3.matrixInfo(ck, module);
+            for (wants) |want| if (want == .exl3 or want == .bf16) return .exl3;
+            std.log.err("{s}: stored as exl3; this loader reads it as {any}", .{ module, wants });
+            return error.UnreadableFormat;
+        }
         const w = try ck.get(try std.fmt.bufPrint(&buf, "{s}.weight", .{module}));
         const scale_name = try std.fmt.bufPrint(&buf, "{s}.weight_scale", .{module});
         const s: ?Tensor = if (ck.has(scale_name)) try ck.get(scale_name) else null;
@@ -159,15 +165,19 @@ const Loader = struct {
         for (lo..hi) |i| {
             const v: f32 = switch (t.dtype) {
                 .bf16 => @bitCast(@as(u32, std.mem.readInt(u16, t.bytes[2 * i ..][0..2], .little)) << 16),
+                .f16 => @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, t.bytes[2 * i ..][0..2], .little)))),
                 .f32 => std.mem.bytesToValue(f32, t.bytes[4 * i ..][0..4]),
                 else => return error.UnexpectedTensor,
             };
             switch (to) {
                 .f32 => try L.host.appendSlice(L.gpa, std.mem.asBytes(&v)),
-                .bf16 => try L.host.appendSlice(L.gpa, std.mem.asBytes(&(narrow(v) orelse {
-                    std.log.err("{s}: a float32 value bf16 does not hold, and its kernels read bf16", .{L.last});
-                    return error.InexactBf16;
-                }))),
+                .bf16 => {
+                    const bits: u16 = if (t.dtype == .f16) toBf16(v) else (narrow(v) orelse {
+                        std.log.err("{s}: a float32 value bf16 does not hold, and its kernels read bf16", .{L.last});
+                        return error.InexactBf16;
+                    });
+                    try L.host.appendSlice(L.gpa, std.mem.asBytes(&bits));
+                },
                 else => return error.UnexpectedTensor,
             }
         }
@@ -206,22 +216,53 @@ const Loader = struct {
         const h = L.w.share.kda;
         const dk = c.kda_dim;
         const all = c.kda_heads * dk;
-        const mx = (try L.get("layers.{d}.self_attn.q_proj.weight", .{i})).dtype == .f8_e4m3; // FP4-Local's q, k, v and o
-        inline for (.{ "q", "k", "v" }) |x| try L.format("layers.{d}.self_attn." ++ x ++ "_proj", .{i}, if (mx) .mxfp8 else .bf16);
         const hr: [2]usize = .{ h.lo * dk, h.hi * dk }; // the rank's heads' rows
-        var qkv: ?cuda.qmmf.Weight = null; // [q | k | v] as one lane weight, then the stack's bf16 rest
-        if (mx) {
-            const parts = [_]formats.Part{ .{ .rel = "self_attn.q_proj", .rows = hr }, .{ .rel = "self_attn.k_proj", .rows = hr }, .{ .rel = "self_attn.v_proj", .rows = hr } };
-            qkv = (try formats.cutProj(L, prefix, i, &parts, &.{.mxfp8}, "layers.{d}.kda.qkv")).mxfp8;
-        } else inline for (.{ "q", "k", "v" }) |x| try L.rows(try L.get("layers.{d}.self_attn." ++ x ++ "_proj.weight", .{i}), hr[0], hr[1], all, .bf16);
-        inline for (.{ "f_a", "g_a" }) |x| try L.whole(try L.get("layers.{d}.self_attn." ++ x ++ "_proj.weight", .{i}), .bf16);
-        try L.rows(try L.get("layers.{d}.self_attn.b_proj.weight", .{i}), h.lo, h.hi, c.kda_heads, .bf16);
-        const proj: kda_block.In = if (qkv) |q| .{ .split = .{ .qkv = q, .rest = try L.put("layers.{d}.kda.rest", .{i}) } } else .{ .bf16 = try L.put("layers.{d}.kda.proj", .{i}) };
+        var qkv_mod_buf: [192]u8 = undefined;
+        const fused_qkv_exl3 = c.exl3 and L.ck.has(try std.fmt.bufPrint(&L.name_buf, prefix ++ "layers.{d}.self_attn.qkv_proj.trellis", .{i}));
+        const proj: kda_block.In = if (fused_qkv_exl3) blk: {
+            const qkv_mod = try std.fmt.bufPrint(&qkv_mod_buf, prefix ++ "layers.{d}.self_attn.qkv_proj", .{i});
+            const fa = try L.get("layers.{d}.self_attn.f_a_proj.weight", .{i});
+            const ga = try L.get("layers.{d}.self_attn.g_a_proj.weight", .{i});
+            const bp = try L.get("layers.{d}.self_attn.b_proj.weight", .{i});
+            const qkv_rows = 3 * h.len() * dk;
+            const total_rows = qkv_rows + fa.dim(0) + ga.dim(0) + h.len();
+            var buf = try cuda.DeviceBuffer.alloc(L.d, total_rows * c.hidden * 2);
+            errdefer buf.free();
+            for (0..3) |part| {
+                const r0 = part * all + hr[0];
+                const r1 = part * all + hr[1];
+                try exl3.dequantInto(L, L.ck, qkv_mod, r0, r1, 0, c.hidden, buf.ptr + part * h.len() * dk * c.hidden * 2, c.hidden);
+            }
+            try L.whole(fa, .bf16);
+            try L.whole(ga, .bf16);
+            try L.rows(bp, h.lo, h.hi, c.kda_heads, .bf16);
+            try buf.upload(qkv_rows * c.hidden * 2, L.host.items);
+            L.host.clearRetainingCapacity();
+            break :blk .{ .bf16 = try @import("cuda_upload_owner.zig").keep(L, buf, "layers.{d}.kda.proj", .{i}) };
+        } else blk: {
+            const mx = (try L.get("layers.{d}.self_attn.q_proj.weight", .{i})).dtype == .f8_e4m3; // FP4-Local's q, k, v and o
+            inline for (.{ "q", "k", "v" }) |x| try L.format("layers.{d}.self_attn." ++ x ++ "_proj", .{i}, if (mx) .mxfp8 else .bf16);
+            var qkv: ?cuda.qmmf.Weight = null; // [q | k | v] as one lane weight, then the stack's bf16 rest
+            if (mx) {
+                const parts = [_]formats.Part{ .{ .rel = "self_attn.q_proj", .rows = hr }, .{ .rel = "self_attn.k_proj", .rows = hr }, .{ .rel = "self_attn.v_proj", .rows = hr } };
+                qkv = (try formats.cutProj(L, prefix, i, &parts, &.{.mxfp8}, "layers.{d}.kda.qkv")).mxfp8;
+            } else inline for (.{ "q", "k", "v" }) |x| try L.rows(try L.get("layers.{d}.self_attn." ++ x ++ "_proj.weight", .{i}), hr[0], hr[1], all, .bf16);
+            inline for (.{ "f_a", "g_a" }) |x| try L.whole(try L.get("layers.{d}.self_attn." ++ x ++ "_proj.weight", .{i}), .bf16);
+            try L.rows(try L.get("layers.{d}.self_attn.b_proj.weight", .{i}), h.lo, h.hi, c.kda_heads, .bf16);
+            break :blk if (qkv) |q| .{ .split = .{ .qkv = q, .rest = try L.put("layers.{d}.kda.rest", .{i}) } } else .{ .bf16 = try L.put("layers.{d}.kda.proj", .{i}) };
+        };
         try L.rows(try L.get("layers.{d}.self_attn.f_b_proj.weight", .{i}), h.lo * dk, h.hi * dk, all, .bf16);
         const fb = try L.put("layers.{d}.kda.fb", .{i});
         try L.rows(try L.get("layers.{d}.self_attn.g_b_proj.weight", .{i}), h.lo * dk, h.hi * dk, all, .bf16);
         const gb = try L.put("layers.{d}.kda.gb", .{i});
-        inline for (.{ "q", "k", "v" }) |x| try L.rows(try L.get("layers.{d}.self_attn." ++ x ++ "_conv1d.weight", .{i}), h.lo * dk, h.hi * dk, all, .f32);
+        if (!L.ck.has(try std.fmt.bufPrint(&L.name_buf, prefix ++ "layers.{d}.self_attn.q_conv1d.weight", .{i})) and
+            L.ck.has(try std.fmt.bufPrint(&L.name_buf, prefix ++ "layers.{d}.self_attn.conv1d.weight", .{i})))
+        {
+            const conv_t = try L.get("layers.{d}.self_attn.conv1d.weight", .{i});
+            for (0..3) |part| try L.rows(conv_t, part * all + h.lo * dk, part * all + h.hi * dk, 3 * all, .f32);
+        } else {
+            inline for (.{ "q", "k", "v" }) |x| try L.rows(try L.get("layers.{d}.self_attn." ++ x ++ "_conv1d.weight", .{i}), h.lo * dk, h.hi * dk, all, .f32);
+        }
         const conv = try L.put("layers.{d}.kda.conv", .{i});
         try L.rows(try L.get("layers.{d}.self_attn.A_log", .{i}), h.lo, h.hi, c.kda_heads, .f32);
         const a_log = try L.put("layers.{d}.kda.a_log", .{i});
@@ -329,20 +370,26 @@ const Loader = struct {
         return cuda.nvfp4.weight(words.ptr, bs, l.global, n, k);
     }
 
-    /// weights.load's mlp for a dense layer: gate and up by the rank's rows, down by its columns (NVFP4 or MXFP8).
+    /// weights.load's mlp for a dense layer: gate and up by the rank's rows, down by its columns (NVFP4, MXFP8, BF16, or EXL3->BF16).
     fn dense(L: *Loader, i: u32) !mlp.Layer {
         const c = &L.w.config;
         const s = L.w.share.dense;
         const d = c.hidden;
-        const mx = !c.exl3 and (try L.get("layers.{d}.mlp.gate_proj.weight", .{i})).dtype == .f8_e4m3; // FP4-Local's
-        const want: formats.Format = if (c.exl3) .bf16 else if (mx) .mxfp8 else .nvfp4;
+        if (c.exl3) {
+            const parts = [_]formats.Part{ .{ .rel = "mlp.gate_proj", .rows = .{ s.lo, s.hi } }, .{ .rel = "mlp.up_proj", .rows = .{ s.lo, s.hi } } };
+            const gu = try formats.cutProj(L, prefix, i, &parts, &.{ .bf16, .exl3 }, "layers.{d}.mlp.gu");
+            const down = try formats.cutProj(L, prefix, i, &.{.{ .rel = "mlp.down_proj", .cols = .{ s.lo, s.hi } }}, &.{ .bf16, .exl3 }, "layers.{d}.mlp.down");
+            return .{
+                .w = .{ .bf16 = .{ .gu = gu.bf16, .down = down.bf16 } },
+                .width = s.len(),
+                .dims = d,
+                .limit = c.swiglu_limit,
+            };
+        }
+        const mx = (try L.get("layers.{d}.mlp.gate_proj.weight", .{i})).dtype == .f8_e4m3; // FP4-Local's
+        const want: formats.Format = if (mx) .mxfp8 else .nvfp4;
         inline for (.{ "gate_proj", "up_proj", "down_proj" }) |x| try L.format("layers.{d}.mlp." ++ x, .{i}, want);
-        const w: mlp.Weights = if (c.exl3) bf16: { // an EXL3 checkpoint keeps its dense layers bf16
-            inline for (.{ "gate_proj", "up_proj" }) |x| try L.rows(try L.get("layers.{d}.mlp." ++ x ++ ".weight", .{i}), s.lo, s.hi, c.dense_inter, .bf16);
-            const gu = try L.put("layers.{d}.mlp.gu", .{i});
-            try L.cols(try L.get("layers.{d}.mlp.down_proj.weight", .{i}), s.lo, s.hi, .bf16);
-            break :bf16 .{ .bf16 = .{ .gu = gu, .down = try L.put("layers.{d}.mlp.down", .{i}) } };
-        } else if (mx) mx8: {
+        const w: mlp.Weights = if (mx) mx8: {
             const parts = [_]formats.Part{ .{ .rel = "mlp.gate_proj", .rows = .{ s.lo, s.hi } }, .{ .rel = "mlp.up_proj", .rows = .{ s.lo, s.hi } } };
             const gu = try formats.cutProj(L, prefix, i, &parts, &.{.mxfp8}, "layers.{d}.mlp.gu");
             const down = try formats.cutProj(L, prefix, i, &.{.{ .rel = "mlp.down_proj", .cols = .{ s.lo, s.hi } }}, &.{.mxfp8}, "layers.{d}.mlp.down");

@@ -59,7 +59,7 @@ __device__ __forceinline__ void ttile(int q, int cb, int& mat, int& nt) {
 
 // Main loop: acc[i][nb] = warp tile i x members nb * 8 .. + 7 over K; XR rows a stage (TPM if X0 == X1, else 2 TPM).
 // TBK_ == 64 uses XOR-swizzled X SMEM (zero bank conflicts, 2x fewer barriers, 2x weights in flight, 256 threads active on K2=4 loadW).
-template <int MATS, int XR, int K2, int TBK_ = TBK, int TSTAGES_ = TSTAGES>
+template <int MATS, int XR, int K2, int TBK_ = TBK, int TSTAGES_ = TSTAGES, int CB = CB_MCG>
 __device__ __forceinline__ void tmain(const half* __restrict__ X0, const half* __restrict__ X1, const uint64_t* __restrict__ tp0,
         const uint64_t* __restrict__ tp1, const int* rows_sh, int cnt, int e, int K, int NTILES, int cb, int xdiv,
         half* stage, float (&acc)[TMT][TNB][4]) {
@@ -152,7 +152,7 @@ __device__ __forceinline__ void tmain(const half* __restrict__ X0, const half* _
             w[ii] = tile[idx >= TW ? idx - TW : idx];
         }
         uint32_t b0[2], b1[2];
-        decode_lane<K2, CB_MCG>(w, lane, b0, b1);
+        decode_lane<K2, CB>(w, lane, b0, b1);
         ai[0] = b0[0]; ai[1] = b1[0]; ai[2] = b0[1]; ai[3] = b1[1];
     };
 #pragma unroll
@@ -259,7 +259,7 @@ __device__ __forceinline__ void tspill(float* E, int ES, int col0, const float (
         }
 }
 
-template <int XR, int K2, int TBK_ = TBK, int TSTAGES_ = TSTAGES>
+template <int XR, int K2, int TBK_ = TBK, int TSTAGES_ = TSTAGES, int CB = CB_MCG>
 __device__ __forceinline__ void tgateup(const half* __restrict__ Xg, const half* __restrict__ Xu, const uint64_t* __restrict__ Tg,
         const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
         const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d, half* __restrict__ xd,
@@ -271,7 +271,7 @@ __device__ __forceinline__ void tgateup(const half* __restrict__ Xg, const half*
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     float acc[TMT][TNB][4];
-    tmain<2, XR, K2, TBK_, TSTAGES_>(Xg, Xu, Tg, Tu, rows_sh, cnt, e, K, N >> 4, cb, xdiv, reinterpret_cast<half*>(smem_raw), acc);
+    tmain<2, XR, K2, TBK_, TSTAGES_, CB>(Xg, Xu, Tg, Tu, rows_sh, cnt, e, K, N >> 4, cb, xdiv, reinterpret_cast<half*>(smem_raw), acc);
     float* Eg = reinterpret_cast<float*>(smem_raw);
     int mat, nt;
     ttile<2>(warp * TMT, cb, mat, nt);
@@ -328,7 +328,7 @@ __device__ __forceinline__ void tgateup(const half* __restrict__ Xg, const half*
 
 // Down-projection main loop with MT_W=1 (8 warps x 1 tile = 128 cols/CTA):
 // Coalesced kk-outer L2::256B weight cp.async + ldmatrix4-before-decode + double-buffered ai + optional contiguous Xd[first+i].
-template <int K2, int ST = 4>
+template <int K2, int ST = 4, int CB = CB_MCG>
 __device__ __forceinline__ void tmain_m1_k64(const half* __restrict__ X0, const uint64_t* __restrict__ tp0,
         const int* rows_sh, int cnt, int e, int K, int NTILES, int cb, half* stage, float (&acc)[TNB][4], int contig_first = -1) {
     constexpr int TKT_ = 4, TW = tile_words<K2>(), PIECES = TW / 4;
@@ -402,7 +402,7 @@ __device__ __forceinline__ void tmain_m1_k64(const half* __restrict__ X0, const 
             w[ii] = tile[idx >= TW ? idx - TW : idx];
         }
         uint32_t b0[2], b1[2];
-        decode_lane<K2, CB_MCG>(w, lane, b0, b1);
+        decode_lane<K2, CB>(w, lane, b0, b1);
         ai[0] = b0[0]; ai[1] = b1[0]; ai[2] = b0[1]; ai[3] = b1[1];
     };
 #pragma unroll

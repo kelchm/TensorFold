@@ -23,26 +23,29 @@ test "GLM EXL3: Mia-AiLab's 4-bit block and a mixed block without bits pass; oth
     try x3.admit(gpa, mixed, &why);
     try x3.admit(gpa, "{\"quantization_config\": {\"quant_method\": \"exl3\", \"bits\": 3, \"codebook\": \"mcg\"}}", &why);
     try x3.admit(gpa, "{\"quantization_config\": {\"quant_method\": \"exl3\", \"bits\": 8.0, \"codebook\": \"mcg\"}}", &why);
+    try x3.admit(gpa, "{\"quantization_config\": {\"quant_method\": \"exl3\", \"bits\": 2.56, \"codebook\": \"mul1\"}}", &why);
+    try x3.admit(gpa, "{\"quantization_config\": {\"quant_method\": \"exl3\", \"bits\": 3.5, \"codebook\": \"mcg\"}}", &why);
     try x3.admit(gpa, "{\"quantization_config\": {\"quant_method\": \"exl3\", \"codebook\": \"mcg\"}}", &why);
     try testing.expect(!x3.isExl3(gpa, "{\"quantization_config\": {\"quant_method\": \"modelopt\"}}"));
     try testing.expect(!x3.isExl3(gpa, "{}"));
     try testing.expectError(error.UnsupportedQuant, x3.admit(gpa, "{\"quantization_config\": {\"quant_method\": \"exl3\", \"bits\": 9, \"codebook\": \"mcg\"}}", &why));
-    try testing.expectEqualStrings("EXL3 at 9 bits: the CUDA family reads mcg experts of 1 to 8 whole bits", why.text());
-    try testing.expectError(error.UnsupportedQuant, x3.admit(gpa, "{\"quantization_config\": {\"quant_method\": \"exl3\", \"bits\": 3.5, \"codebook\": \"mcg\"}}", &why));
-    try testing.expectEqualStrings("EXL3 at 3.5 bits: the CUDA family reads mcg experts of 1 to 8 whole bits", why.text());
+    try testing.expectEqualStrings("EXL3 at 9 bits: the CUDA family reads mcg or mul1 checkpoints of 1 to 8 bits", why.text());
     try testing.expectError(error.UnsupportedQuant, x3.admit(gpa, "{\"quantization_config\": {\"quant_method\": \"exl3\", \"bits\": \"4\", \"codebook\": \"mcg\"}}", &why));
     try testing.expectError(error.UnsupportedQuant, x3.admit(gpa, "{\"quantization_config\": {\"quant_method\": \"exl3\", \"avg_bits\": 0.5, \"codebook\": \"mcg\"}}", &why));
-    try testing.expectEqualStrings("EXL3 averaging 0.5 bits: the CUDA family reads mcg experts of 1 to 8 bits", why.text());
-    try testing.expectError(error.UnsupportedQuant, x3.admit(gpa, "{\"text_config\": {\"quantization_config\": {\"quant_method\": \"exl3\", \"bits\": 4, \"codebook\": \"mul1\"}}}", &why));
-    try testing.expectEqualStrings("EXL3 codebook \"mul1\": the CUDA family reads \"mcg\"", why.text());
+    try testing.expectEqualStrings("EXL3 averaging 0.5 bits: the CUDA family reads mcg or mul1 checkpoints of 1 to 8 bits", why.text());
+    try testing.expectError(error.UnsupportedQuant, x3.admit(gpa, "{\"text_config\": {\"quantization_config\": {\"quant_method\": \"exl3\", \"bits\": 4, \"codebook\": \"3inst\"}}}", &why));
+    try testing.expectEqualStrings("EXL3 codebook \"3inst\": the CUDA family reads \"mcg\" or \"mul1\"", why.text());
     try testing.expectError(error.UnsupportedQuant, x3.admit(gpa, "{\"quantization_config\": {\"quant_method\": \"exl3\", \"avg_bits\": 3.5}}", &why));
-    try testing.expectEqualStrings("EXL3 codebook null: the CUDA family reads \"mcg\"", why.text());
+    try testing.expectEqualStrings("EXL3 codebook null: the CUDA family reads \"mcg\" or \"mul1\"", why.text());
 }
 
 test "GLM EXL3: a trellis's last dimension gives whole-bit mcg widths from 1 to 8; half steps and wider are refused" {
     for ([_][2]usize{ .{ 16, 2 }, .{ 32, 4 }, .{ 48, 6 }, .{ 64, 8 }, .{ 80, 10 }, .{ 96, 12 }, .{ 112, 14 }, .{ 128, 16 } }) |c|
         try testing.expectEqual(@as(?u32, @as(u32, @intCast(c[1]))), x3.halves(c[0]));
     for ([_]usize{ 0, 8, 24, 40, 56, 50, 136, 144 }) |last| try testing.expectEqual(@as(?u32, null), x3.halves(last));
+    try testing.expectEqual(@as(?u32, 5), x3.halvesFor(40, .mul1));
+    try testing.expectEqual(@as(?u32, null), x3.halvesFor(40, .mcg));
+    try testing.expectEqual(@as(usize, 80), x3.tileBytes(5));
     try testing.expectEqual(@as(usize, 128), x3.tileBytes(8));
     try testing.expectEqual(@as(usize, 96), x3.tileBytes(6));
 }
@@ -358,4 +361,48 @@ test "GLM EXL3: scratch covers the path each layer takes: the prompt kernels' wh
         try testing.expectEqual(@max(x3.scratchFor(rows, dims, width, true, four)[0], x3.scratchFor(rows, dims, width, true, any)[0]), most[0]);
         try testing.expectEqual([3]usize{ 4, 4, 4 }, most[1..4].*);
     }
+}
+
+test "GLM EXL3: a 2.5-bit mul1 layer (k2=5, non-shared suh) loads cleanly and qualifies for mul1 prompt and atomic-sy paths" {
+    const gpa = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(25);
+    const rng = prng.random();
+    const count = 4;
+    const dims: usize = 512;
+    const inter: usize = 256;
+    var m = Mock.init(gpa);
+    defer m.deinit();
+    const a = m.arena.allocator();
+    for (projs, 0..) |proj, p| {
+        const k = if (p < 2) dims else inter;
+        const n = if (p < 2) inter else dims;
+        for (0..count) |e| {
+            var buf: [128]u8 = undefined;
+            const k2: u32 = 5;
+            const words = try a.alloc(u8, k / 16 * (n / 16) * 16 * k2);
+            rng.bytes(words);
+            try m.add(try std.fmt.bufPrint(&buf, "layers.3.mlp.experts.{d}.{s}.trellis", .{ e, proj }), .i16, &.{ k / 16, n / 16, 8 * k2 }, words);
+            var marker: [4]u8 = undefined;
+            std.mem.writeInt(u32, &marker, core.exl3_load.markers[1].value, .little);
+            try m.add(try std.fmt.bufPrint(&buf, "layers.3.mlp.experts.{d}.{s}.mul1", .{ e, proj }), .i32, &.{1}, &marker);
+            const suh = try a.alloc(u8, k * 2);
+            rng.bytes(suh);
+            try m.add(try std.fmt.bufPrint(&buf, "layers.3.mlp.experts.{d}.{s}.suh", .{ e, proj }), .f16, &.{k}, suh);
+            const svh = try a.alloc(u8, n * 2);
+            rng.bytes(svh);
+            try m.add(try std.fmt.bufPrint(&buf, "layers.3.mlp.experts.{d}.{s}.svh", .{ e, proj }), .f16, &.{n}, svh);
+        }
+    }
+    const five: [count]u32 = @splat(5);
+    const cut: Span = .{ .lo = 0, .hi = inter };
+    const w = try x3.load(&m, 3, count, dims, inter, cut);
+    try expectUploads(&m, w, 3, count, dims, inter, cut, .{ &five, &five, &five });
+    try testing.expectEqual(cuda.exl3.Codebook.mul1, w.codebook);
+    try testing.expectEqual(@as(u32, 5), w.uniform_gu);
+    try testing.expectEqual(@as(u32, 5), w.uniform_d);
+    try testing.expect(!w.shx);
+    const l = x3.layer(w, count, dims, inter, 0);
+    try testing.expectEqual(cuda.exl3.Codebook.mul1, l.codebook);
+    try testing.expect(cuda.exl3_experts.prompt.eligible(l));
+    try testing.expect(cuda.exl3_experts.prompt.canAtomicSy(l));
 }
