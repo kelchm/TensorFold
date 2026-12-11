@@ -62,6 +62,29 @@ __device__ __forceinline__ void bpairs(const uint32_t* __restrict__ p, uint32_t 
     if constexpr (BITS == 16) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) b[i] = p[i];
+    } else if constexpr (BITS == 8) {
+        // Exact bit-identical u8 (q + 128) -> bf16x2 conversion:
+        // t = (u & 0x7F) | 0x4300 (= 128 + (u & 127)), bias = 0x4380 ^ (u & 0x80) (= 256 if u<128 else 128).
+        // t - bias == u - 128 == q for all 256 values u in [0, 255].
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t w = p[i];
+            const uint32_t u0 = __byte_perm(w, 0u, 0x4140);
+            const uint32_t u1 = __byte_perm(w, 0u, 0x4342);
+            const uint32_t t0 = (u0 & 0x007F007Fu) | 0x43004300u;
+            const uint32_t s0 = 0x43804380u ^ (u0 & 0x00800080u);
+            const uint32_t t1 = (u1 & 0x007F007Fu) | 0x43004300u;
+            const uint32_t s1 = 0x43804380u ^ (u1 & 0x00800080u);
+#if __CUDA_ARCH__ >= 900
+            asm("sub.rn.bf16x2 %0, %1, %2;\n" : "=r"(b[2 * i]) : "r"(t0), "r"(s0));
+            asm("sub.rn.bf16x2 %0, %1, %2;\n" : "=r"(b[2 * i + 1]) : "r"(t1), "r"(s1));
+#else
+            const __nv_bfloat162 h0 = __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&t0), *reinterpret_cast<const __nv_bfloat162*>(&s0));
+            const __nv_bfloat162 h1 = __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&t1), *reinterpret_cast<const __nv_bfloat162*>(&s1));
+            b[2 * i] = *reinterpret_cast<const uint32_t*>(&h0);
+            b[2 * i + 1] = *reinterpret_cast<const uint32_t*>(&h1);
+#endif
+        }
     } else {
         int q[16];
         codes16<BITS>(p, q);
@@ -99,12 +122,12 @@ __device__ __forceinline__ void mm_kernel(const __nv_bfloat16* __restrict__ x, l
     const int slice = blockIdx.z, g0 = slice * per;
     const int t0 = n0 >> 3;                                   // the block's first column tile
     auto stage = [&](int st) { return buf + st * T::STAGE; };
+    const int xr = min(BM, M - m0);
     auto loadX = [&](int st, int g) {
         unsigned char* p = stage(st);
-        for (int c = tid; c < BM * T::CHUNKS; c += T::THREADS) {
+        for (int c = tid; c < xr * T::CHUNKS; c += T::THREADS) {
             const int r = c / T::CHUNKS, ch = c % T::CHUNKS;
-            const int row = min(m0 + r, M - 1);
-            cp16z(p + r * T::ROW + swz<T::CHUNKS>(r, ch) * 16, x + (long long)row * ldx + g * 64 + ch * 8, m0 + r < M);
+            cp16(p + r * T::ROW + swz<T::CHUNKS>(r, ch) * 16, x + (long long)(m0 + r) * ldx + g * 64 + ch * 8);
         }
     };
     auto loadW = [&](int st, int g) {
@@ -131,6 +154,16 @@ __device__ __forceinline__ void mm_kernel(const __nv_bfloat16* __restrict__ x, l
         for (int j = 0; j < T::NT; ++j)
 #pragma unroll
             for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
+    // Zero unused X rows once across all stages (instead of predicated zero-cp16z every K step in decode).
+    if (xr < BM) {
+        for (int st = 0; st < STAGES; ++st) {
+            unsigned char* p = stage(st);
+            for (int c = tid; c < (BM - xr) * T::CHUNKS; c += T::THREADS) {
+                const int r = xr + c / T::CHUNKS, ch = c % T::CHUNKS;
+                *reinterpret_cast<uint4*>(p + r * T::ROW + swz<T::CHUNKS>(r, ch) * 16) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+    }
     // dependent launch: first stages' weights stream in early; inputs and outputs only after griddepcontrol.wait
     grid_launch();
 #pragma unroll
@@ -244,10 +277,18 @@ extern "C" __global__ void glm_mm_reduce(const float* __restrict__ part, void* _
     extern "C" __global__ void __launch_bounds__(256) glm_mm##B##_128(const __nv_bfloat16* __restrict__ x, long long ldx, \
         const uint32_t* __restrict__ w, const __half* __restrict__ s, void* __restrict__ out, float* __restrict__ part, \
         int f32, int M, int N, int K, int SK) { mm_kernel<B, 128, 2, 3>(x, ldx, w, s, out, part, f32, M, N, K, SK); }
-// prompts: 128-row blocks, row blocks fastest (one slice: a prompt's rows fill the GPU)
-extern "C" __global__ void __launch_bounds__(256) glm_mm16_rows(const __nv_bfloat16* __restrict__ x, long long ldx,
-    const uint32_t* __restrict__ w, const __half* __restrict__ s, void* __restrict__ out, float* __restrict__ part,
-    int f32, int M, int N, int K, int SK) { mm_kernel<16, 128, 2, 3, true>(x, ldx, w, s, out, part, f32, M, N, K, SK); }
+// prompts: 128-row blocks, row blocks fastest (one slice: a prompt's rows fill the GPU and share weight tiles in L2).
+// Packed variants use STAGES=2 (<=41 KiB SMEM -> 2 CTAs/SM occupancy on GB10).
+#define GLM_MM_ROWS(B, ST)                                                                                              \
+    extern "C" __global__ void __launch_bounds__(256, ST == 2 ? 2 : 1) glm_mm##B##_rows(                                \
+        const __nv_bfloat16* __restrict__ x, long long ldx, const uint32_t* __restrict__ w,                             \
+        const __half* __restrict__ s, void* __restrict__ out, float* __restrict__ part,                                 \
+        int f32, int M, int N, int K, int SK) { mm_kernel<B, 128, 2, ST, true>(x, ldx, w, s, out, part, f32, M, N, K, SK); }
+GLM_MM_ROWS(16, 3)
+GLM_MM_ROWS(8, 2)
+GLM_MM_ROWS(6, 2)
+GLM_MM_ROWS(4, 2)
+#undef GLM_MM_ROWS
 GLM_MM_ALL(4)
 GLM_MM_ALL(6)
 GLM_MM_ALL(8)
