@@ -1547,7 +1547,7 @@ __device__ __forceinline__ void prep_wy16_out_kernel_body(
     }
 }
 
-// Split WY16 Phase 1 for TP>=2 (H<=32): grid=(nchunks, H), block=256. Runs chunk-parallel conv+SiLU+L2Norm+mat_a+mat_m+inv+W_new+U_new.
+// Split WY16 Phase 1 for TP>=2 (H<=32): grid=(H, nchunks), block=256 (reverse ch_i order for L2 handoff to step_dv32).
 __device__ __forceinline__ void prep_wy16_phase1_kernel_body(
         int H, const __nv_bfloat16* __restrict__ P, int p_stride, int b_off,
         const __nv_bfloat16* __restrict__ A, int a_stride, const __nv_bfloat16* __restrict__ cs,
@@ -1557,7 +1557,7 @@ __device__ __forceinline__ void prep_wy16_phase1_kernel_body(
         __nv_bfloat16* __restrict__ W_out, __nv_bfloat16* __restrict__ U_out,
         __nv_bfloat16* __restrict__ M_out, float* __restrict__ G_last_out) {
     constexpr int C = 16, D = 128;
-    const int ch_i = blockIdx.x, h = blockIdx.y;
+    const int h = blockIdx.x, ch_i = gridDim.y - 1 - blockIdx.y;
     const int r0 = ch_i * C;
     const int n = rows - r0 < C ? rows - r0 : C;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -1565,30 +1565,31 @@ __device__ __forceinline__ void prep_wy16_phase1_kernel_body(
     const int C_conv = 3 * H * D;
 
     __shared__ __align__(128) __nv_bfloat16 stage[4][C][D];
-    __shared__ __align__(16) __nv_bfloat16 conv_prev[3][3][D];
     __shared__ __align__(16) float g_s[C][128];
+    __shared__ __align__(16) union {
+        __nv_bfloat16 conv_prev[3][3][D];
+        float mat_p[2][C][16];
+    } u_smem;
     __shared__ __align__(16) float mat_a[C][20];
     __shared__ __align__(16) float mat_m[C][20];
-    __shared__ __align__(16) float mat_p[2][C][16];
     __shared__ float b_s[C];
     __shared__ float decay_rate_s;
 
-    if (tid < D) {
-        const int cq = h * D + tid;
-#pragma unroll
-        for (int tap = 0; tap < 3; ++tap) {
-            const int pr = r0 - 3 + tap;
-            if (pr < 0) {
-                const int ct = pr + 3;
-                conv_prev[0][tap][tid] = cs[(size_t)ct * C_conv + cq];
-                conv_prev[1][tap][tid] = cs[(size_t)ct * C_conv + H * D + cq];
-                conv_prev[2][tap][tid] = cs[(size_t)ct * C_conv + 2 * H * D + cq];
-            } else {
-                const size_t off = (size_t)pr * p_stride + cq;
-                conv_prev[0][tap][tid] = P[off];
-                conv_prev[1][tap][tid] = P[off + H * D];
-                conv_prev[2][tap][tid] = P[off + 2 * H * D];
-            }
+    if (tid < 48) {
+        const int tap = tid >> 4;
+        const int c8 = (tid & 15) * 8;
+        const int cq = h * D + c8;
+        const int pr = r0 - 3 + tap;
+        if (pr < 0) {
+            const int ct = pr + 3;
+            tf_common::cp16(&u_smem.conv_prev[0][tap][c8], cs + (size_t)ct * C_conv + cq);
+            tf_common::cp16(&u_smem.conv_prev[1][tap][c8], cs + (size_t)ct * C_conv + H * D + cq);
+            tf_common::cp16(&u_smem.conv_prev[2][tap][c8], cs + (size_t)ct * C_conv + 2 * H * D + cq);
+        } else {
+            const size_t off = (size_t)pr * p_stride + cq;
+            tf_common::cp16(&u_smem.conv_prev[0][tap][c8], P + off);
+            tf_common::cp16(&u_smem.conv_prev[1][tap][c8], P + off + H * D);
+            tf_common::cp16(&u_smem.conv_prev[2][tap][c8], P + off + 2 * H * D);
         }
     }
     if (tid == 0) decay_rate_s = expf(a_log[h]);
@@ -1624,9 +1625,9 @@ __device__ __forceinline__ void prep_wy16_phase1_kernel_body(
             const int c0 = st * H * D + h * D + d0;
             const float4 w0 = *reinterpret_cast<const float4*>(cw + (size_t)c0 * TAPS);
             const float4 w1 = *reinterpret_cast<const float4*>(cw + (size_t)(c0 + 1) * TAPS);
-            float2 p0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&conv_prev[st][0][d0]));
-            float2 p1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&conv_prev[st][1][d0]));
-            float2 p2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&conv_prev[st][2][d0]));
+            float2 p0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u_smem.conv_prev[st][0][d0]));
+            float2 p1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u_smem.conv_prev[st][1][d0]));
+            float2 p2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u_smem.conv_prev[st][2][d0]));
 #pragma unroll
             for (int rr = 0; rr < C; ++rr) {
                 if (rr < n) {
@@ -1725,13 +1726,13 @@ __device__ __forceinline__ void prep_wy16_phase1_kernel_body(
         }
         const int col0 = nb * 8 + 2 * t;
         if (ks == 1) {
-            mat_p[is_m][g][col0] = d_acc[0]; mat_p[is_m][g][col0 + 1] = d_acc[1];
-            mat_p[is_m][g + 8][col0] = d_acc[2]; mat_p[is_m][g + 8][col0 + 1] = d_acc[3];
+            u_smem.mat_p[is_m][g][col0] = d_acc[0]; u_smem.mat_p[is_m][g][col0 + 1] = d_acc[1];
+            u_smem.mat_p[is_m][g + 8][col0] = d_acc[2]; u_smem.mat_p[is_m][g + 8][col0 + 1] = d_acc[3];
         }
         __syncthreads();
         if (ks == 0) {
-            d_acc[0] += mat_p[is_m][g][col0]; d_acc[1] += mat_p[is_m][g][col0 + 1];
-            d_acc[2] += mat_p[is_m][g + 8][col0]; d_acc[3] += mat_p[is_m][g + 8][col0 + 1];
+            d_acc[0] += u_smem.mat_p[is_m][g][col0]; d_acc[1] += u_smem.mat_p[is_m][g][col0 + 1];
+            d_acc[2] += u_smem.mat_p[is_m][g + 8][col0]; d_acc[3] += u_smem.mat_p[is_m][g + 8][col0 + 1];
             if (!is_m) {
                 const float b0 = b_s[g], b1 = b_s[g + 8];
                 mat_a[g][col0]     = (g > col0)     ? (d_acc[0] * b0) : ((g == col0)     ? 1.0f : 0.0f);
@@ -1762,19 +1763,28 @@ __device__ __forceinline__ void prep_wy16_phase1_kernel_body(
             __syncwarp(0x0000ffffu);
         }
     } else if (tid >= 128) {
-        const int d = tid - 128;
-        const int ch = d >> 3, sub = d & 7;
-        const float g_mid = g_s[7][d], g_last = g_s[C - 1][d];
-        const float e_mid = __expf(g_mid), e_lm = __expf(g_last - g_mid);
-        G_last_out[((size_t)ch_i * H + h) * D + d] = __expf(g_last);
+        const int half = (tid >= 192) ? 1 : 0;
+        const int d0 = (tid & 63) * 2;
+        const int ch = d0 >> 3, sub = d0 & 7;
+        const float2 gm = *reinterpret_cast<const float2*>(&g_s[7][d0]);
+        const float2 gl = *reinterpret_cast<const float2*>(&g_s[C - 1][d0]);
+        const float em0 = __expf(gm.x), em1 = __expf(gm.y);
+        const float elm0 = __expf(gl.x - gm.x), elm1 = __expf(gl.y - gm.y);
+        if (half == 0) {
+            *reinterpret_cast<float2*>(G_last_out + ((size_t)ch_i * H + h) * D + d0) = make_float2(__expf(gl.x), __expf(gl.y));
+        }
 #pragma unroll
-        for (int rr = 0; rr < C; ++rr) {
+        for (int rr = half * 8; rr < half * 8 + 8; ++rr) {
             const float bv = b_s[rr];
             const int col_swz = ((ch ^ (rr & 7)) << 3) + sub;
-            w_b[rr][col_swz] = __float2bfloat16_rn(__bfloat162float(w_b[rr][col_swz]) * (bv * e_mid));
-            q_b[rr][col_swz] = __float2bfloat16_rn(__bfloat162float(q_b[rr][col_swz]) * e_mid);
-            k_b[rr][col_swz] = __float2bfloat16_rn(__bfloat162float(k_b[rr][col_swz]) * e_lm);
-            u_b[rr][col_swz] = __float2bfloat16_rn(__bfloat162float(u_b[rr][col_swz]) * bv);
+            const float2 wf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w_b[rr][col_swz]));
+            const float2 qf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q_b[rr][col_swz]));
+            const float2 kf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&k_b[rr][col_swz]));
+            const float2 uf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u_b[rr][col_swz]));
+            *reinterpret_cast<__nv_bfloat162*>(&w_b[rr][col_swz]) = __floats2bfloat162_rn(wf.x * (bv * em0), wf.y * (bv * em1));
+            *reinterpret_cast<__nv_bfloat162*>(&q_b[rr][col_swz]) = __floats2bfloat162_rn(qf.x * em0, qf.y * em1);
+            *reinterpret_cast<__nv_bfloat162*>(&k_b[rr][col_swz]) = __floats2bfloat162_rn(kf.x * elm0, kf.y * elm1);
+            *reinterpret_cast<__nv_bfloat162*>(&u_b[rr][col_swz]) = __floats2bfloat162_rn(uf.x * bv, uf.y * bv);
         }
     }
     __syncthreads();
@@ -1818,24 +1828,27 @@ __device__ __forceinline__ void prep_wy16_phase1_kernel_body(
     M_out[((size_t)ch_i * H + h) * (C * C) + tid] = __float2bfloat16_rn(mat_m[tid >> 4][tid & 15]);
 }
 
-// Split WY16 Phase 2 for TP>=2 (H<=32): grid=(4, H), block=64 (32 v-cols/CTA, 2-stage cp.async, 100% bit-exact).
+__device__ __forceinline__ int kda_swz4(int r, int c4) { return c4 ^ (r & 3); }
+
+// Split WY16 Phase 2 for TP>=2 (H<=32): grid=(4, H), block=64 (32 v-cols/CTA, compact u_s[2][16][32] -> 28 KiB SMEM -> 3 CTAs/SM = 1 wave, 100% bit-exact).
 __device__ __forceinline__ void step_wy16_dv32_kernel_body(
         int H, const float* __restrict__ state_in,
         const __nv_bfloat16* __restrict__ Q_in, const __nv_bfloat16* __restrict__ K_in,
         const __nv_bfloat16* __restrict__ W_in, const __nv_bfloat16* __restrict__ U_in,
         const __nv_bfloat16* __restrict__ M_in, const float* __restrict__ G_last_in,
         int rows, __nv_bfloat16* __restrict__ y_out, float* __restrict__ state_out) {
-    constexpr int C = 16, D = 128;
+    constexpr int C = 16, D = 128, DV32 = 32;
     const int vb = blockIdx.x;
     const int h = blockIdx.y;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int g = lane >> 2, t = lane & 3;
-    const int v0 = vb * 32 + warp * 16;
+    const int v_loc = warp * 16;
+    const int v0 = vb * 32 + v_loc;
 
     __shared__ __align__(128) __nv_bfloat16 q_s[2][C][D];
     __shared__ __align__(128) __nv_bfloat16 k_s[2][C][D];
     __shared__ __align__(128) __nv_bfloat16 w_s[2][C][D];
-    __shared__ __align__(128) __nv_bfloat16 u_s[2][C][D];
+    __shared__ __align__(128) __nv_bfloat16 u_s[2][C][DV32];
     __shared__ __align__(16) __nv_bfloat16 m_s[2][C][C];
     __shared__ __align__(16) float g_s[2][D];
 
@@ -1861,8 +1874,9 @@ __device__ __forceinline__ void step_wy16_dv32_kernel_body(
         }
         {
             const int lr = tid >> 2, sub4 = tid & 3;
-            const int ch = ((vb * 4 + sub4) ^ (lr & 7));
-            tf_common::cp16(&u_s[buf][lr][ch * 8], U_in + base + (size_t)lr * D + ch * 8);
+            const int src_ch = ((vb * 4 + sub4) ^ (lr & 7));
+            const int dst_ch = kda_swz4(lr, sub4);
+            tf_common::cp16(&u_s[buf][lr][dst_ch * 8], U_in + base + (size_t)lr * D + src_ch * 8);
         }
         if (tid < 32) {
             tf_common::cp16(&m_s[buf][tid >> 1][(tid & 1) * 8], M_in + ((size_t)ch_i * H + h) * (C * C) + tid * 8);
@@ -1887,18 +1901,18 @@ __device__ __forceinline__ void step_wy16_dv32_kernel_body(
         __nv_bfloat16 (*q_b)[D] = q_s[buf];
         __nv_bfloat16 (*k_b)[D] = k_s[buf];
         __nv_bfloat16 (*w_b)[D] = w_s[buf];
-        __nv_bfloat16 (*u_b)[D] = u_s[buf];
+        __nv_bfloat16 (*u_b)[DV32] = u_s[buf];
 
         float unew_t[2][4] = {}, y_t[2][4] = {};
+        const int ch0 = (v_loc + g) >> 3, sub0 = (v_loc + g) & 7;
+        const int ch1 = (v_loc + g + 8) >> 3, sub1 = (v_loc + g + 8) & 7;
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
             const int rt = j * 8 + 2 * t;
-            const int ch0 = (v0 + g) >> 3, sub0 = (v0 + g) & 7;
-            const int ch1 = (v0 + g + 8) >> 3, sub1 = (v0 + g + 8) & 7;
-            unew_t[j][0] = __bfloat162float(u_b[rt][((ch0 ^ (rt & 7)) << 3) + sub0]);
-            unew_t[j][1] = __bfloat162float(u_b[rt + 1][((ch0 ^ ((rt + 1) & 7)) << 3) + sub0]);
-            unew_t[j][2] = __bfloat162float(u_b[rt][((ch1 ^ (rt & 7)) << 3) + sub1]);
-            unew_t[j][3] = __bfloat162float(u_b[rt + 1][((ch1 ^ ((rt + 1) & 7)) << 3) + sub1]);
+            unew_t[j][0] = __bfloat162float(u_b[rt][(kda_swz4(rt, ch0) << 3) + sub0]);
+            unew_t[j][1] = __bfloat162float(u_b[rt + 1][(kda_swz4(rt + 1, ch0) << 3) + sub0]);
+            unew_t[j][2] = __bfloat162float(u_b[rt][(kda_swz4(rt, ch1) << 3) + sub1]);
+            unew_t[j][3] = __bfloat162float(u_b[rt + 1][(kda_swz4(rt + 1, ch1) << 3) + sub1]);
         }
 #pragma unroll
         for (int k2 = 0; k2 < 8; ++k2) {
@@ -1923,19 +1937,17 @@ __device__ __forceinline__ void step_wy16_dv32_kernel_body(
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
             const int rt = j * 8 + 2 * t;
-            const int ch0 = (v0 + g) >> 3, sub0 = (v0 + g) & 7;
-            const int ch1 = (v0 + g + 8) >> 3, sub1 = (v0 + g + 8) & 7;
-            u_b[rt][((ch0 ^ (rt & 7)) << 3) + sub0]         = __float2bfloat16_rn(unew_t[j][0]);
-            u_b[rt + 1][((ch0 ^ ((rt + 1) & 7)) << 3) + sub0] = __float2bfloat16_rn(unew_t[j][1]);
-            u_b[rt][((ch1 ^ (rt & 7)) << 3) + sub1]         = __float2bfloat16_rn(unew_t[j][2]);
-            u_b[rt + 1][((ch1 ^ ((rt + 1) & 7)) << 3) + sub1] = __float2bfloat16_rn(unew_t[j][3]);
+            u_b[rt][(kda_swz4(rt, ch0) << 3) + sub0]         = __float2bfloat16_rn(unew_t[j][0]);
+            u_b[rt + 1][(kda_swz4(rt + 1, ch0) << 3) + sub0] = __float2bfloat16_rn(unew_t[j][1]);
+            u_b[rt][(kda_swz4(rt, ch1) << 3) + sub1]         = __float2bfloat16_rn(unew_t[j][2]);
+            u_b[rt + 1][(kda_swz4(rt + 1, ch1) << 3) + sub1] = __float2bfloat16_rn(unew_t[j][3]);
         }
         __syncwarp();
         uint32_t ua[4];
         {
             const int r_l = ((lane >> 4) << 3) + (lane & 7);
-            const int c_l = (v0 >> 3) + ((lane >> 3) & 1);
-            qmm_frag::ldmatrix4t(ua, &u_b[r_l][kda_swz8(r_l, c_l) << 3]);
+            const int c_l = (v_loc >> 3) + ((lane >> 3) & 1);
+            qmm_frag::ldmatrix4t(ua, &u_b[r_l][kda_swz4(r_l, c_l) << 3]);
         }
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
@@ -1961,20 +1973,20 @@ __device__ __forceinline__ void step_wy16_dv32_kernel_body(
             kda_mma_bf16(s[kt1], ua, bk1);
         }
         __syncthreads();
-        __nv_bfloat16 (*yb)[D] = w_b;
+        __nv_bfloat16 (*yb)[DV32] = u_b;
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
             const int rr0 = j * 8 + 2 * t;
-            yb[rr0][v0 + g]         = __float2bfloat16_rn(y_t[j][0]);
-            yb[rr0][v0 + g + 8]     = __float2bfloat16_rn(y_t[j][2]);
-            yb[rr0 + 1][v0 + g]     = __float2bfloat16_rn(y_t[j][1]);
-            yb[rr0 + 1][v0 + g + 8] = __float2bfloat16_rn(y_t[j][3]);
+            yb[rr0][v_loc + g]         = __float2bfloat16_rn(y_t[j][0]);
+            yb[rr0][v_loc + g + 8]     = __float2bfloat16_rn(y_t[j][2]);
+            yb[rr0 + 1][v_loc + g]     = __float2bfloat16_rn(y_t[j][1]);
+            yb[rr0 + 1][v_loc + g + 8] = __float2bfloat16_rn(y_t[j][3]);
         }
         __syncthreads();
         const int sr = tid >> 2, sc = (tid & 3) * 8;
         if (sr < n) {
             *reinterpret_cast<uint4*>(y_out + ((size_t)(r0 + sr) * H + h) * D + vb * 32 + sc) =
-                *reinterpret_cast<const uint4*>(&yb[sr][vb * 32 + sc]);
+                *reinterpret_cast<const uint4*>(&yb[sr][sc]);
         }
     }
 
@@ -1987,12 +1999,12 @@ __device__ __forceinline__ void step_wy16_dv32_kernel_body(
     }
 }
 
-// Tiled 16-row Gated RMSNorm output for split WY16: grid=((rows+15)/16, H), block=256.
+// Tiled 16-row Gated RMSNorm output for split WY16: grid=(H, (rows+15)/16), block=256 (reverse ch_i order for L2 handoff from step_dv32 & to o_proj).
 __device__ __forceinline__ void out_tile16_kernel_body(
         int H, const __nv_bfloat16* __restrict__ y_in, const __nv_bfloat16* __restrict__ G, int g_stride,
         const __nv_bfloat16* __restrict__ norm_w, float eps, int rows, __nv_bfloat16* __restrict__ out) {
-    const int r0 = blockIdx.x * 16;
-    const int h = blockIdx.y;
+    const int h = blockIdx.x;
+    const int r0 = (gridDim.y - 1 - blockIdx.y) * 16;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     __shared__ float nw_s[DV];
     if (tid < DV) nw_s[tid] = __bfloat162float(norm_w[tid]);

@@ -438,6 +438,10 @@ pub fn exl3AtomicSyOn() bool {
     }
 
     pub fn fillRowsWide(f: *const Forward, r: Rank, l: weights.Layer, site: Site, lo: usize, hi: usize, total_rows: usize, out: u64, wide: bool) !void {
+        return f.fillRowsWideOpt(r, l, site, lo, hi, total_rows, out, wide, false);
+    }
+
+    pub fn fillRowsWideOpt(f: *const Forward, r: Rank, l: weights.Layer, site: Site, lo: usize, hi: usize, total_rows: usize, out: u64, wide: bool, skip_shared: bool) !void {
         const stamp = prof_mod.span(f.prof, f.stream, .output_projection);
         defer stamp.end();
         const c = &r.w.config;
@@ -452,7 +456,10 @@ pub fn exl3AtomicSyOn() bool {
                 .moe => |m| if (f.useSharedInFfn(l, total_rows, b.prefill))
                     (if (wide) try moe.fillAtomicEyOnly(f.moeKernels(), f.stream, m, b.moe, lo, hi, out) else try moe.fillAtomicEyOnlyBf16(f.moeKernels(), f.stream, m, b.moe, lo, hi, out))
                 else if (usePiecedAtomicSy(l, total_rows, b.prefill))
-                    (if (wide) try moe.fillAtomic(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, lo, hi, out) else try moe.fillAtomicBf16(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, lo, hi, out))
+                    (if (skip_shared)
+                        (if (wide) try moe.combineAtomicOnly(f.moeKernels(), f.stream, m, b.moe, lo, hi, out) else try moe.combineAtomicOnlyBf16(f.moeKernels(), f.stream, m, b.moe, lo, hi, out))
+                    else
+                        (if (wide) try moe.fillAtomic(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, lo, hi, out) else try moe.fillAtomicBf16(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, lo, hi, out)))
                 else
                     try moe.fill(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, lo, hi, b.prefill, out),
             },
@@ -479,6 +486,7 @@ pub fn exl3AtomicSyOn() bool {
     }
 
     const exchangePieces = @import("cuda_forward_pieces.zig").exchangePieces;
+    const exchangePiecesOpt = @import("cuda_forward_pieces.zig").exchangePiecesOpt;
 
     /// hc_post of rows lo..hi from partials `g` [world][hi - lo][D] (a gathered room or a split one's own rows).
     fn postRows(f: *const Forward, r: Rank, lo: usize, hi: usize, g: u64) !void {
@@ -552,28 +560,107 @@ pub fn exl3AtomicSyOn() bool {
     }
 
     const gluePieces = @import("cuda_forward_pieces.zig").gluePieces;
+    const gluePiecesBegin = @import("cuda_forward_pieces.zig").gluePiecesBegin;
+    const awaitSharedPiece = @import("cuda_forward_pieces.zig").awaitSharedPiece;
+    const awaitSharedFrom = @import("cuda_forward_pieces.zig").awaitSharedFrom;
     const tapPieces = @import("cuda_forward_pieces.zig").tapPieces;
     const shareTaps = @import("cuda_forward_pieces.zig").shareTaps;
+
+    var pieced_overlap_state: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=off, 2=on
+    fn piecedOverlapOn() bool {
+        const v = pieced_overlap_state.load(.monotonic);
+        if (v != 0) return v == 2;
+        const on = if (std.c.getenv("TF_GLM_PIECED_OVERLAP")) |s| s[0] != '0' else true;
+        pieced_overlap_state.store(if (on) 2 else 1, .monotonic);
+        return on;
+    }
+
+    fn mixerPrefillFrom(f: *const Forward, r: Rank, l: weights.Layer, li: usize, di: usize, prep_lo: usize, rows: usize, nch: usize) !void {
+        const c = &r.w.config;
+        const b = r.b;
+        const st = r.st;
+        switch (l.mixer) {
+            .kda => |k| {
+                const cur = st.cur[li];
+                var s = b.kda;
+                s.p = b.kproj;
+                s.saves.state_out = st.recAt(1 - cur, li);
+                const conv = st.conv + li * 3 * st.conv_c * 2;
+                try kda_block.bodyProfileFrom(f.set(), &f.m.kda, f.stream, k, s, b.normed, c.hidden, prep_lo, rows, conv, st.recAt(cur, li), false, true, f.prof, null);
+                st.cur[li] = 1 - cur;
+            },
+            .mla => |a| {
+                const k: dsa_block.Kernels = .{ .set = f.set(), .ops = f.m.ops(), .prof = f.prof, .split = f.indexSplit(r) };
+                try dsa_block.bodyFrom(k, f.stream, a, st.caches[di], b.dsa, b.normed, c.hidden, prep_lo, rows, st.pos_dev, st.pos, nch, b.part_rows);
+            },
+        }
+    }
 
     /// forward.pieced_layers: a prompt chunk's layers with exchanges in row pieces; same kernels and bits as unpieced.
     fn pieced(f: *const Forward, p: *const Pieces, R: usize, cut: []const [2]usize) !void {
         const layers = f.ranks[0].w.layers;
         for (f.ranks) |r| try f.pre(r, r.w.layers[0].attn_hc, r.w.layers[0].in_norm, R);
+        const overlap = cut.len >= 2 and f.ranks.len == 1 and f.ranks[0].segs.len == 0 and f.ranks[0].w.share.world > 1 and piecedOverlapOn();
         var li: usize = 0;
         var di: usize = 0;
+        var prep_lo: usize = 0;
         for (layers, 0..) |_, j| {
             prof_mod.context(f.prof, j, null, .mixer);
-            for (f.ranks) |r| if (r.segs.len > 0) try shared.mixer(f, r, r.w.layers[j], li, di, R, null) else try f.mixer(r, r.w.layers[j], li, di, R, @min(latent.chunksFor(r.st.pos + R), r.b.nch), null);
+            if (prep_lo > 0) {
+                const r = f.ranks[0];
+                try f.mixerPrefillFrom(r, r.w.layers[j], li, di, prep_lo, R, @min(latent.chunksFor(r.st.pos + R), r.b.nch));
+                prep_lo = 0;
+            } else {
+                for (f.ranks) |r| if (r.segs.len > 0) try shared.mixer(f, r, r.w.layers[j], li, di, R, null) else try f.mixer(r, r.w.layers[j], li, di, R, @min(latent.chunksFor(r.st.pos + R), r.b.nch), null);
+            }
             try f.exchangePieces(p, j, .mixer, cut);
-            try f.gluePieces(p, j, .mixer, cut);
+            const sent_m = try f.gluePiecesBegin(p, j, .mixer, cut);
+            const p0_shared = overlap and layers[j].ffn == .moe and usePiecedAtomicSy(layers[j], R, true) and !f.useSharedInFfn(layers[j], R, true);
+            if (p0_shared) {
+                try f.awaitSharedPiece(p, j, .mixer, sent_m, 0);
+                prof_mod.context(f.prof, j, 0, .ffn);
+                const r = f.ranks[0];
+                try moe.fillShared(f.moeKernels(), f.stream, r.w.layers[j].ffn.moe, r.b.moe, r.b.normed, r.w.config.hidden, cut[0][0], cut[0][1]);
+                try f.awaitSharedFrom(p, j, .mixer, sent_m, 1, cut.len);
+            } else {
+                try f.awaitSharedFrom(p, j, .mixer, sent_m, 0, cut.len);
+            }
             prof_mod.context(f.prof, j, null, .ffn);
             for (f.ranks) |r| try f.ffn(r, r.w.layers[j], R, null);
-            try f.exchangePieces(p, j, .ffn, cut);
-            try f.gluePieces(p, j, .ffn, cut);
+            try f.exchangePiecesOpt(p, j, .ffn, cut, p0_shared);
+            const sent_f = try f.gluePiecesBegin(p, j, .ffn, cut);
             if (f.taps) |t| try f.tapPieces(t, j, cut);
             switch (layers[j].mixer) {
                 .kda => li += 1,
                 .mla => di += 1,
+            }
+            if (overlap and j + 1 < layers.len) {
+                const r = f.ranks[0];
+                const nl = r.w.layers[j + 1];
+                switch (nl.mixer) {
+                    .kda => |k| {
+                        try f.awaitSharedPiece(p, j, .ffn, sent_f, 0);
+                        prof_mod.context(f.prof, j + 1, 0, .mixer);
+                        var s = r.b.kda;
+                        s.p = r.b.kproj;
+                        const stamp = prof_mod.span(f.prof, f.stream, .projections);
+                        try kda_block.projectRange(f.set(), f.stream, k, s, r.b.normed, r.w.config.hidden, cut[0][0], cut[0][1]);
+                        stamp.end();
+                        prep_lo = cut[0][1];
+                        try f.awaitSharedFrom(p, j, .ffn, sent_f, 1, cut.len);
+                    },
+                    .mla => |a| if (!kv_attn.wanted(f, r)) {
+                        try f.awaitSharedPiece(p, j, .ffn, sent_f, 0);
+                        prof_mod.context(f.prof, j + 1, 0, .mixer);
+                        try dsa_block.prepareRange(f.set(), f.stream, a, r.b.dsa, r.b.normed, r.w.config.hidden, cut[0][0], cut[0][1], dsa_block.sparseRows(a, r.st.pos, R), f.prof);
+                        prep_lo = cut[0][1];
+                        try f.awaitSharedFrom(p, j, .ffn, sent_f, 1, cut.len);
+                    } else {
+                        try f.awaitSharedFrom(p, j, .ffn, sent_f, 0, cut.len);
+                    },
+                }
+            } else {
+                try f.awaitSharedFrom(p, j, .ffn, sent_f, 0, cut.len);
             }
         }
         if (f.taps) |t| try f.shareTaps(t, cut);

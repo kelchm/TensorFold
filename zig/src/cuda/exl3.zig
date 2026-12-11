@@ -621,7 +621,7 @@ pub const Pfdense = struct {
             (if (w.halves == 10) 43008 else 45056);
         const bm: usize = if (use_256) 256 else 128;
         const threads: u32 = if (use_256) 512 else 256;
-        const group: c_int = if (w.n >= 16384) 8 else if (w.n >= 4096) 4 else 1;
+        const group: c_int = if (w.n >= 16384 or (m <= 2048 and w.n >= 11264)) 8 else if (w.n >= 4096) 4 else 1;
         var args: launch_.Args = .{};
         args.add(ArgsC{
             .xh = x8,
@@ -651,7 +651,7 @@ pub const Pfdense = struct {
         if (!supports(w) or m == 0 or xh == 0) return error.Exl3Shape;
         const fn_k = if (w.halves == 10) p.fn_k10 else p.fn_k12;
         const smem: u32 = if (w.halves == 10) 37888 else 38912; // Lay<K2, false, Cfg<128,4,2,2,2>>::SMEM
-        const group: c_int = if (w.n >= 16384) 8 else if (w.n >= 4096) 4 else 1;
+        const group: c_int = if (w.n >= 16384 or (m <= 2048 and w.n >= 11264)) 8 else if (w.n >= 4096) 4 else 1;
         var args: launch_.Args = .{};
         args.add(ArgsC{
             .xh = xh,

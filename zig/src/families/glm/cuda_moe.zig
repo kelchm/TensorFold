@@ -139,6 +139,11 @@ pub fn combineOnly(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, lo: us
 /// moe_block's fill of rows lo..hi when bodyAtomicSy accumulated Q16 int32 routed outputs into s.ey[rows, D].
 pub fn fillAtomic(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, lo: usize, hi: usize, out: u64) !void {
     try fillShared(k, stream, l, s, x, x_stride, lo, hi);
+    return combineAtomicOnly(k, stream, l, s, lo, hi, out);
+}
+
+/// Same as `fillAtomic` when `s.sy[lo..hi]` was already computed by `fillShared`.
+pub fn combineAtomicOnly(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, lo: usize, hi: usize, out: u64) !void {
     const stamp = prof_mod.span(k.prof, stream, .shared_expert);
     defer stamp.end();
     const d = l.routed.dims;
@@ -149,6 +154,11 @@ pub fn fillAtomic(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64,
 /// Same as `fillAtomic`, writing BF16 partial directly (pieced BF16 split partials).
 pub fn fillAtomicBf16(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, lo: usize, hi: usize, out: u64) !void {
     try fillShared(k, stream, l, s, x, x_stride, lo, hi);
+    return combineAtomicOnlyBf16(k, stream, l, s, lo, hi, out);
+}
+
+/// Same as `fillAtomicBf16` when `s.sy[lo..hi]` was already computed by `fillShared`.
+pub fn combineAtomicOnlyBf16(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, lo: usize, hi: usize, out: u64) !void {
     const stamp = prof_mod.span(k.prof, stream, .shared_expert);
     defer stamp.end();
     const d = l.routed.dims;

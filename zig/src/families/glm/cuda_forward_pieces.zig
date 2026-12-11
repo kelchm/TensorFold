@@ -92,6 +92,10 @@ pub const Pieces = struct {
 
 /// overlap.Overlap.partials: each piece filled on the main stream, exchanged on the second (gathered or split).
 pub fn exchangePieces(f: *const Forward, p: *const Pieces, j: usize, site: Site, cut: []const [2]usize) !void {
+    return exchangePiecesOpt(f, p, j, site, cut, false);
+}
+
+pub fn exchangePiecesOpt(f: *const Forward, p: *const Pieces, j: usize, site: Site, cut: []const [2]usize, skip_p0_shared: bool) !void {
     defer prof.context(f.prof, j, null, if (site == .mixer) .mixer else .ffn);
     const D = f.ranks[0].w.config.hidden;
     const total_rows = if (cut.len > 0) cut[cut.len - 1][1] else 0;
@@ -101,10 +105,11 @@ pub fn exchangePieces(f: *const Forward, p: *const Pieces, j: usize, site: Site,
         const n = piece[1] - lo;
         const split = f.splits(n);
         const bf16_part = useBf16Part(f, j, site, n, total_rows);
+        const skip_sh = skip_p0_shared and q == 0;
         if (bf16_part) {
-            for (f.ranks) |r| try f.fillRowsWide(r, r.w.layers[j], site, lo, piece[1], total_rows, r.b.part + lo * D * 2, false);
+            for (f.ranks) |r| try f.fillRowsWideOpt(r, r.w.layers[j], site, lo, piece[1], total_rows, r.b.part + lo * D * 2, false, skip_sh);
         } else {
-            for (f.ranks) |r| try f.fillRows(r, r.w.layers[j], site, lo, piece[1], total_rows, if (split) r.b.part + lo * D * 4 else room(r, lo) + r.w.share.rank * n * D * 4);
+            for (f.ranks) |r| try f.fillRowsWideOpt(r, r.w.layers[j], site, lo, piece[1], total_rows, if (split) r.b.part + lo * D * 4 else room(r, lo) + r.w.share.rank * n * D * 4, true, skip_sh);
         }
         try p.filled[q].record(f.stream);
         var stamp = prof.span(f.prof, p.side, .wait_filled);
@@ -123,6 +128,12 @@ pub fn exchangePieces(f: *const Forward, p: *const Pieces, j: usize, site: Site,
 
 /// overlap.Overlap.glue: each piece's glue once its exchange is in, its rows then shared on the second stream.
 pub fn gluePieces(f: *const Forward, p: *const Pieces, j: usize, site: Site, cut: []const [2]usize) !void {
+    const sent = try gluePiecesBegin(f, p, j, site, cut);
+    try awaitSharedFrom(f, p, j, site, sent, 0, cut.len);
+}
+
+/// Glue all pieces and launch shareGlued on `p.side`, returning the bitmask of pieces with pending `p.shared[q]` events.
+pub fn gluePiecesBegin(f: *const Forward, p: *const Pieces, j: usize, site: Site, cut: []const [2]usize) !usize {
     defer prof.context(f.prof, j, null, if (site == .mixer) .mixer else .ffn);
     const D = f.ranks[0].w.config.hidden;
     const world = f.ranks[0].w.share.world;
@@ -159,7 +170,21 @@ pub fn gluePieces(f: *const Forward, p: *const Pieces, j: usize, site: Site, cut
         try p.shared[q].record(p.side);
         sent |= @as(usize, 1) << @intCast(q);
     }
-    for (0..cut.len) |q| if (sent >> @intCast(q) & 1 == 1) {
+    return sent;
+}
+
+pub fn awaitSharedPiece(f: *const Forward, p: *const Pieces, j: usize, site: Site, sent: usize, q: usize) !void {
+    if ((sent >> @intCast(q)) & 1 == 0) return;
+    defer prof.context(f.prof, j, null, if (site == .mixer) .mixer else .ffn);
+    prof.context(f.prof, j, q, if (site == .mixer) .mixer else .ffn);
+    const stamp = prof.span(f.prof, f.stream, .wait_shared);
+    try f.stream.wait(p.shared[q]);
+    stamp.end();
+}
+
+pub fn awaitSharedFrom(f: *const Forward, p: *const Pieces, j: usize, site: Site, sent: usize, start_q: usize, count: usize) !void {
+    defer prof.context(f.prof, j, null, if (site == .mixer) .mixer else .ffn);
+    for (start_q..count) |q| if ((sent >> @intCast(q)) & 1 == 1) {
         prof.context(f.prof, j, q, if (site == .mixer) .mixer else .ffn);
         const stamp = prof.span(f.prof, f.stream, .wait_shared);
         try f.stream.wait(p.shared[q]);

@@ -87,11 +87,17 @@ pub fn body(set: glue.Set, ks: *const kda.Kernels, stream: cuda.Stream, l: Layer
 }
 
 pub fn bodyProfile(set: glue.Set, ks: *const kda.Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, rows: usize, conv_state: u64, state_in: u64, wide: bool, prompt: bool, profile: ?*prof.Prof, o_site: ?l2pf.At) !void {
-    var stamp = prof.span(profile, stream, .projections);
-    try project(set, stream, l, s, x, x_stride, rows);
-    stamp.end();
+    return bodyProfileFrom(set, ks, stream, l, s, x, x_stride, 0, rows, conv_state, state_in, wide, prompt, profile, o_site);
+}
+
+pub fn bodyProfileFrom(set: glue.Set, ks: *const kda.Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, proj_lo: usize, rows: usize, conv_state: u64, state_in: u64, wide: bool, prompt: bool, profile: ?*prof.Prof, o_site: ?l2pf.At) !void {
+    if (proj_lo < rows) {
+        const stamp = prof.span(profile, stream, .projections);
+        defer stamp.end();
+        try projectRange(set, stream, l, s, x, x_stride, proj_lo, rows);
+    }
     if (o_site) |at| try at.fork(stream); // TF_GLM_L2PF: o read into L2 while the chain runs
-    stamp = prof.span(profile, stream, .kda);
+    const stamp = prof.span(profile, stream, .kda);
     defer stamp.end();
     try chainRows(ks, stream, l, s, rows, conv_state, state_in, wide);
     if (prompt) try glue.convShift(set, stream, conv_state, s.p, rows, rows * l.matWidth(), l.matWidth(), 1, 3 * l.heads * kda.dk);
@@ -105,6 +111,18 @@ pub fn bodyProfileLazy(set: glue.Set, ks: *const kda.Kernels, stream: cuda.Strea
     stamp = prof.span(profile, stream, .kda);
     defer stamp.end();
     try chainRowsLazy(ks, stream, l, s, rows, conv_state, state_in, lazy);
+}
+
+/// The projections of rows [lo..hi) into s.p, s.ka and s.kg (row-independent, for piece-0 overlap in pieced()).
+pub fn projectRange(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, lo: usize, hi: usize) !void {
+    if (lo == 0) return project(set, stream, l, s, x, x_stride, hi);
+    const n = l.heads * kda.dk;
+    const w = l.matWidth();
+    var v = s;
+    v.p += lo * w * 2;
+    v.ka += lo * n * 2;
+    v.kg += lo * n * 2;
+    return project(set, stream, l, v, x + lo * x_stride * 2, x_stride, hi - lo);
 }
 
 /// The projections of `rows` rows into s.p, s.ka (decay) and s.kg (gate), row by row so segments share one call.

@@ -360,7 +360,7 @@ pub fn chain(ks: *const Kernels, stream: cuda.Stream, c: Chain, rows: usize, s: 
             p1.add(c.lower);
             p1.add(@as(c_int, @intCast(rows)));
             for ([_]u64{ q_out, k_out, w_out, u_out, m_out, g_last_out }) |v| p1.add(v);
-            try cuda.launch.launch(ks.prep_wy16_phase1.?, .{ .grid = .{ .x = @intCast(nchunks), .y = @intCast(c.heads) }, .block = .{ .x = 256 }, .pdl = pdl }, stream, &p1);
+            try cuda.launch.launch(ks.prep_wy16_phase1.?, .{ .grid = .{ .x = @intCast(c.heads), .y = @intCast(nchunks) }, .block = .{ .x = 256 }, .pdl = pdl }, stream, &p1);
             var p2: cuda.Args = .{};
             p2.add(h);
             for ([_]u64{ c.state_in, q_out, k_out, w_out, u_out, m_out, g_last_out }) |v| p2.add(v);
@@ -377,7 +377,7 @@ pub fn chain(ks: *const Kernels, stream: cuda.Stream, c: Chain, rows: usize, s: 
             p3.add(c.eps);
             p3.add(@as(c_int, @intCast(rows)));
             p3.add(s.out);
-            return cuda.launch.launch(ks.out_tile16.?, .{ .grid = .{ .x = @intCast(nchunks), .y = @intCast(c.heads) }, .block = .{ .x = 256 }, .pdl = pdl }, stream, &p3);
+            return cuda.launch.launch(ks.out_tile16.?, .{ .grid = .{ .x = @intCast(c.heads), .y = @intCast(nchunks) }, .block = .{ .x = 256 }, .pdl = pdl }, stream, &p3);
         }
         if (rows >= wide_rows and ks.prep_wy16_out != null and kdaWyOn()) {
             var f: cuda.Args = .{};

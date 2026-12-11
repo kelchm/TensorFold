@@ -106,7 +106,13 @@ pub fn fill(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, lo: usize,
 
 /// The block up to its out_proj (s.vn holds the expanded rows).
 pub fn body(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, x: u64, x_stride: usize, rows: usize, pos: u64, host_pos: usize, nch: usize, part_rows: usize) !void {
-    try prepareProfile(k.set, stream, l, s, x, x_stride, rows, sparseRows(l, host_pos, rows), k.prof);
+    return bodyFrom(k, stream, l, c, s, x, x_stride, 0, rows, pos, host_pos, nch, part_rows);
+}
+
+pub fn bodyFrom(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, x: u64, x_stride: usize, prep_lo: usize, rows: usize, pos: u64, host_pos: usize, nch: usize, part_rows: usize) !void {
+    if (prep_lo < rows) {
+        try prepareRange(k.set, stream, l, s, x, x_stride, prep_lo, rows, sparseRows(l, host_pos, rows), k.prof);
+    }
     try attend(k, stream, l, c, s, 0, rows, pos, host_pos, nch, part_rows);
     const stamp = prof.span(k.prof, stream, .projections);
     defer stamp.end();
@@ -121,6 +127,23 @@ pub fn sparseRows(l: Layer, host_pos: usize, rows: usize) bool {
 /// The block's row-by-row part for a shared window: projections, norms, q_b, indexer, absorbed query, `qi`'s query.
 pub fn prepare(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, rows: usize, qi: bool) !void {
     return prepareProfile(set, stream, l, s, x, x_stride, rows, qi, null);
+}
+
+pub fn prepareRange(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, lo: usize, hi: usize, qi: bool, profile: ?*prof.Prof) !void {
+    if (lo == 0) return prepareProfile(set, stream, l, s, x, x_stride, hi, qi, profile);
+    const ix = l.index;
+    var v = s;
+    v.dp += lo * (l.q_lora + l.lw) * 2;
+    v.qr += lo * l.q_lora * 2;
+    v.xs_qr += lo * (l.q_lora / 64) * 4;
+    v.lat += lo * l.lw * 2;
+    v.xs_lat += lo * (l.lw / 64) * 4;
+    v.q += lo * l.heads * l.qk * 2;
+    v.ikr += lo * (ix.d + ix.heads) * 2;
+    v.igr += lo * ix.d * 4;
+    v.qa += lo * l.heads * l.lw * 2;
+    v.qi += lo * ix.heads * ix.d * 2;
+    return prepareProfile(set, stream, l, v, x + lo * x_stride * 2, x_stride, hi - lo, qi, profile);
 }
 
 pub fn prepareProfile(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, rows: usize, qi: bool, profile: ?*prof.Prof) !void {
