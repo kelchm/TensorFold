@@ -39,11 +39,12 @@ pub fn wanted(on: bool, solo: bool, world: usize) bool {
     return on and !solo and world > 1;
 }
 
-/// Whether a step at `start` of a `len`-id prompt takes the next chunk too: min_rows or more there, and no mark at it.
+/// Whether a step at `start` of a `len`-id prompt takes the next chunk too: min_rows or more there, and no mark inside the pair.
 pub fn takesTwo(start: usize, len: usize, world: usize, marks: []const u32) bool {
     const next = start + fw.prefill_rows;
     if (next >= len or len - next < @max(min_rows, world)) return false;
-    return std.mem.indexOfScalar(u32, marks, @intCast(next)) == null;
+    const rb = @min(len - next, fw.prefill_rows);
+    return !hasMarkIn(marks, start, start + fw.prefill_rows + rb - 1);
 }
 
 /// Whether a pair with first chunk `ra` and second chunk `rb` at `start` fits in the index ring with matching rebase.
@@ -102,15 +103,16 @@ pub fn pairedRows(e: *const Engine, start: usize, len: usize, from: ?engine.Resu
         if (len > start and len - start <= fw.pair4096_rows) {
             if (tailPairRa(start, len, fw.solo_rows, e.share.world, e.drafter != null)) |ra| {
                 const rb = len - start - ra;
-                if (!hasMarkIn(m_at, start, start + ra) and ringsAgreeFor(base, ring, start, ra, rb)) return fw.pair4096_rows;
+                // A paired step only fires marks at `start`: any mark strictly inside (start, start + ra + rb) would be skipped.
+                if (!hasMarkIn(m_at, start, start + ra + rb - 1) and ringsAgreeFor(base, ring, start, ra, rb)) return fw.pair4096_rows;
             }
         } else {
             const ra = fw.solo_rows;
             const next = start + ra;
-            if (next < len and len - next >= @max(min_rows, e.share.world) and !hasMarkIn(m_at, start, next)) {
+            if (next < len and len - next >= @max(min_rows, e.share.world)) {
                 const rb = @min(len - next, ra);
                 const taps_ok = e.drafter == null or next <= len -| @as(usize, @intCast(dflash.WIN));
-                if (taps_ok and ringsAgreeFor(base, ring, start, ra, rb)) return fw.pair4096_rows;
+                if (!hasMarkIn(m_at, start, start + ra + rb - 1) and taps_ok and ringsAgreeFor(base, ring, start, ra, rb)) return fw.pair4096_rows;
             }
         }
     }
@@ -235,4 +237,17 @@ test "only ranks that exchange make the twin: TP=1 has no exchanges to hide" {
 test "a server with solo passes holds no twin: they take the pair's steps" {
     try std.testing.expect(!wanted(true, true, 2));
     try std.testing.expect(!wanted(true, true, 3));
+}
+
+test "pair4096 and takesTwo decline pairing when a prompt-cache mark sits in chunk b" {
+    const C = fw.prefill_rows;
+    const ra_tail = tailPairRa(0, 2502, fw.solo_rows, 2, true).?;
+    const rb_tail = 2502 - ra_tail;
+    try std.testing.expect(ra_tail < C);
+    try std.testing.expect(hasMarkIn(&.{C}, 0, ra_tail + rb_tail - 1));
+    try std.testing.expect(!hasMarkIn(&.{2502}, 0, ra_tail + rb_tail - 1));
+    try std.testing.expect(hasMarkIn(&.{ 3 * C }, 0, 4 * C - 1));
+    try std.testing.expect(!hasMarkIn(&.{ 4 * C }, 0, 4 * C - 1));
+    try std.testing.expect(!takesTwo(0, 3 * C, 2, &.{ C + 512 }));
+    try std.testing.expect(takesTwo(0, 3 * C, 2, &.{ 2 * C }));
 }
