@@ -113,6 +113,7 @@ pub const Kernels = struct {
     down_k5_mul1: Function, // 2.5-bit mul1 down
     down_k5_m1_mul1: Function, // 2.5-bit mul1 down (128 cols/CTA, MT_W=1, TBK=64)
     down_k5_m1_atomic_mul1: Function, // 2.5-bit mul1 down column-grouped atomicAdd directly into sy
+    down_k5_m2_atomic_mul1: Function, // 2.5-bit mul1 down (256 cols/CTA, TMT=2, TBK=64, ST=3, G=8 L2-tiled sy_i32)
     pub fn resolve(mod: Module) !Kernels {
         const gu_k4 = try mod.function("tf_exl3_prompt_gu_k4");
         try gu_k4.allowDynamicShared(49152);
@@ -144,6 +145,7 @@ pub const Kernels = struct {
             .down_k5_mul1 = try mod.function("tf_exl3_prompt_down_k5_mul1"),
             .down_k5_m1_mul1 = try mod.function("tf_exl3_prompt_down_k5_m1_mul1"),
             .down_k5_m1_atomic_mul1 = try mod.function("tf_exl3_prompt_down_k5_m1_atomic_mul1"),
+            .down_k5_m2_atomic_mul1 = try mod.function("tf_exl3_prompt_down_k5_m2_atomic_mul1"),
         };
     }
     /// `skip` is the shared expert's id, equal to the routed count; its output slot stays owned by the caller.
@@ -226,11 +228,18 @@ pub const Kernels = struct {
             const gu_fn = if (l.codebook == .mul1) (if (w.gu == 5) k.gateup_k5_mul1 else k.gateup_k4_mul1) else if (w.gu == 4) k.gateup_k4 else if (w.gu == 6) k.gateup_k6 else k.gateup;
             try goSmem(gu_fn, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id });
         }
-        const groups: usize = if (l.codebook == .mul1) 1 else if (rows > 2048) 4 else if (rows > 1024) 2 else 1;
-        const cb_per_g: usize = (l.dims / 128) / groups;
         if (zero_sy) try s.d.check(s.d.api.cuMemsetD32Async(sy, 0, rows * l.dims, s.handle), "cuMemsetD32Async");
-        const dn_atomic_fn = if (l.codebook == .mul1) (if (w.d == 5) k.down_k5_m1_atomic_mul1 else k.down_k4_m1_atomic_mul1) else k.down_k6_m1_atomic;
-        try go(dn_atomic_fn, s, .{ cb_per_g, items, groups }, 256, e.pdl, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, wts, sy, i(l.width), i(l.dims), i(sc.slots), i(cb_per_g), skip_id, contig_xd });
+        if (l.codebook == .mul1 and w.d == 5 and (l.dims % 256) == 0) {
+            const total_cb2 = l.dims / 256;
+            const groups: usize = if (total_cb2 >= 8 and (total_cb2 % 8) == 0) 8 else 1;
+            const cb2_per_g: usize = total_cb2 / groups;
+            try go(k.down_k5_m2_atomic_mul1, s, .{ cb2_per_g, items, groups }, 256, e.pdl, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, wts, sy, i(l.width), i(l.dims), i(sc.slots), i(cb2_per_g), skip_id, contig_xd });
+        } else {
+            const groups: usize = if (l.codebook == .mul1) 1 else if (rows > 2048) 4 else if (rows > 1024) 2 else 1;
+            const cb_per_g: usize = (l.dims / 128) / groups;
+            const dn_atomic_fn = if (l.codebook == .mul1) (if (w.d == 5) k.down_k5_m1_atomic_mul1 else k.down_k4_m1_atomic_mul1) else k.down_k6_m1_atomic;
+            try go(dn_atomic_fn, s, .{ cb_per_g, items, groups }, 256, e.pdl, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, wts, sy, i(l.width), i(l.dims), i(sc.slots), i(cb_per_g), skip_id, contig_xd });
+        }
     }
 };
 
