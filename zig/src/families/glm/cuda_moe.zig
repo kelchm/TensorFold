@@ -146,6 +146,16 @@ pub fn fillAtomic(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64,
     try glue.combineShared(k.set, stream, s.ey + lo * d * 4, true, s.sy + lo * d * 4, s.wts, out, n, d, 0);
 }
 
+/// Same as `fillAtomic`, writing BF16 partial directly (pieced BF16 split partials).
+pub fn fillAtomicBf16(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, lo: usize, hi: usize, out: u64) !void {
+    try fillShared(k, stream, l, s, x, x_stride, lo, hi);
+    const stamp = prof_mod.span(k.prof, stream, .shared_expert);
+    defer stamp.end();
+    const d = l.routed.dims;
+    const n = hi - lo;
+    try glue.combineSharedBf16(k.set, stream, s.ey + lo * d * 4, s.sy + lo * d * 4, s.wts, out, n, d);
+}
+
 /// moe_block's fill of rows lo..hi when fillSharedToEyI32 + bodyAtomicSy already accumulated both into s.ey[rows, D] Q16 int32.
 pub fn fillAtomicEyOnly(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, lo: usize, hi: usize, out: u64) !void {
     const stamp = prof_mod.span(k.prof, stream, .shared_expert);

@@ -481,6 +481,8 @@ pub const Pfdense = struct {
     fn_k12: Function,
     fn_fp8_k10: Function,
     fn_fp8_k12: Function,
+    fn_fp8_256_k10: Function,
+    fn_fp8_256_k12: Function,
 
     const ArgsC = extern struct {
         xh: u64,
@@ -508,9 +510,13 @@ pub const Pfdense = struct {
         const fn_k12 = try mod_k12.function("_ZN9dsv41_pfd10pfd_kernelILi12ELb0ENS_3CfgILi128ELi4ELi2ELi2ELi2EEEEEvNS_4ArgsE");
         const fn_fp8_k10 = try mod_k10.function("tf_exl3_pfd_fp8_k10");
         const fn_fp8_k12 = try mod_k12.function("tf_exl3_pfd_fp8_k12");
+        const fn_fp8_256_k10 = try mod_k10.function("tf_exl3_pfd_fp8_256_k10");
+        const fn_fp8_256_k12 = try mod_k12.function("tf_exl3_pfd_fp8_256_k12");
         try fn_fp8_k10.allowDynamicShared(43008);
         try fn_fp8_k12.allowDynamicShared(45056);
-        return .{ .mod_k10 = mod_k10, .mod_k12 = mod_k12, .fn_k10 = fn_k10, .fn_k12 = fn_k12, .fn_fp8_k10 = fn_fp8_k10, .fn_fp8_k12 = fn_fp8_k12 };
+        try fn_fp8_256_k10.allowDynamicShared(80896);
+        try fn_fp8_256_k12.allowDynamicShared(83968);
+        return .{ .mod_k10 = mod_k10, .mod_k12 = mod_k12, .fn_k10 = fn_k10, .fn_k12 = fn_k12, .fn_fp8_k10 = fn_fp8_k10, .fn_fp8_k12 = fn_fp8_k12, .fn_fp8_256_k10 = fn_fp8_256_k10, .fn_fp8_256_k12 = fn_fp8_256_k12 };
     }
 
     pub fn unload(p: *Pfdense) void {
@@ -583,10 +589,28 @@ pub const Pfdense = struct {
         return p.launchPreRot(s, w, m, y, out_type, o_stride, xh, lin.pdl);
     }
 
+    var pfd_fp8_256_mode: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=off, 2=on
+    fn pfdFp8_256On() bool {
+        const v = pfd_fp8_256_mode.load(.monotonic);
+        if (v != 0) return v == 2;
+        const mode: u8 = if (std.c.getenv("TF_GLM_PFD_FP8_256")) |s| (if (s[0] == '0') 1 else 2) else 2;
+        pfd_fp8_256_mode.store(mode, .monotonic);
+        return mode == 2;
+    }
+
     fn launchPreRotFp8(p: *const Pfdense, s: Stream, w: Weight, m: usize, y: u64, out_type: c_int, o_stride: usize, x8: u64, xsc: u64, pdl: bool) !void {
         if (!supports(w) or m == 0 or x8 == 0 or xsc == 0) return error.Exl3Shape;
-        const fn_k = if (w.halves == 10) p.fn_fp8_k10 else p.fn_fp8_k12;
-        const smem: u32 = if (w.halves == 10) 43008 else 45056;
+        const use_256 = pfdFp8_256On() and w.k >= 4096 and ((m >= 3072 and w.n >= 4096) or (m >= 2048 and w.n >= 6144));
+        const fn_k = if (use_256)
+            (if (w.halves == 10) p.fn_fp8_256_k10 else p.fn_fp8_256_k12)
+        else
+            (if (w.halves == 10) p.fn_fp8_k10 else p.fn_fp8_k12);
+        const smem: u32 = if (use_256)
+            (if (w.halves == 10) 80896 else 83968)
+        else
+            (if (w.halves == 10) 43008 else 45056);
+        const bm: usize = if (use_256) 256 else 128;
+        const threads: u32 = if (use_256) 512 else 256;
         const group: c_int = if (w.n >= 16384) 8 else if (w.n >= 4096) 4 else 1;
         var args: launch_.Args = .{};
         args.add(ArgsC{
@@ -606,8 +630,8 @@ pub const Pfdense = struct {
         });
         args.add(xsc);
         try launch_.launch(fn_k, .{
-            .grid = .{ .x = @intCast(((m + 127) / 128) * (w.n >> 7)), .y = 1, .z = 1 },
-            .block = .{ .x = 256, .y = 1, .z = 1 },
+            .grid = .{ .x = @intCast(((m + bm - 1) / bm) * (w.n >> 7)), .y = 1, .z = 1 },
+            .block = .{ .x = threads, .y = 1, .z = 1 },
             .shared = smem,
             .pdl = pdl,
         }, s, &args);

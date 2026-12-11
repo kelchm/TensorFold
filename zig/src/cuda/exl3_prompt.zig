@@ -113,6 +113,27 @@ fn expertsDownFp8On() bool {
     experts_down_fp8_mode.store(mode, .monotonic);
     return mode == 2;
 }
+var experts_down_fp8_g: std.atomic.Value(u32) = .init(0); // 0=unchecked, 1=default, >1=value+1
+fn expertsDownFp8Groups(total_cb: usize, width: usize) usize {
+    var v = experts_down_fp8_g.load(.monotonic);
+    if (v == 0) {
+        const parsed: u32 = if (std.c.getenv("TF_GLM_DOWN_FP8_G")) |s|
+            std.fmt.parseInt(u32, std.mem.span(s), 10) catch 0
+        else
+            0;
+        v = if (parsed == 0) 1 else parsed + 1;
+        experts_down_fp8_g.store(v, .monotonic);
+    }
+    if (v > 1) {
+        const g: usize = v - 1;
+        if (g >= 1 and (total_cb % g) == 0) return g;
+    }
+    // W >= 1024 (TP=2 GLM-5.3-Flash: 33.5 MiB Xd8 at 4K rows > 24 MiB L2): G=8 avoids 16x Xd8 re-reads (-15 ms/4K, -18 ms/2K).
+    if (width >= 1024 and (total_cb % 8) == 0) return 8;
+    if ((total_cb % 16) == 0) return 16;
+    if ((total_cb % 8) == 0) return 8;
+    return 1;
+}
 
 pub const Kernels = struct {
     rotate: Function,
@@ -290,7 +311,7 @@ pub const Kernels = struct {
         if (zero_sy) try s.d.check(s.d.api.cuMemsetD32Async(sy, 0, rows * l.dims, s.handle), "cuMemsetD32Async");
         if (use_fp8_down) {
             const total_cb = l.dims / 128;
-            const groups: usize = if ((total_cb % 16) == 0) 16 else if ((total_cb % 8) == 0) 8 else 1;
+            const groups: usize = expertsDownFp8Groups(total_cb, l.width);
             const cb_per_g: usize = total_cb / groups;
             try go(k.down_k5_m1_atomic_mul1_fp8, s, .{ cb_per_g, items, groups }, 256, e.pdl, .{ sc.xd, xd_sc_ptr, l.down, p.items, p.counts, p.members, l.svh_d, wts, sy, i(l.width), i(l.dims), i(sc.slots), i(cb_per_g), skip_id, contig_xd });
         } else if (l.codebook == .mul1 and w.d == 5 and (l.dims % 256) == 0) {

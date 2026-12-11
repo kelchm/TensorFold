@@ -1865,19 +1865,20 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k5_mul1_n
     }
 }
 
-// Native sm_121 FP8 Tensor Core (QMMA.16832) 2.5-bit mul1 down_k5_m1_atomic (128 cols/CTA, 128-K fused scale, ST=4, 0 spills, G=16).
+// Native sm_121 FP8 Tensor Core (QMMA.16832) 2.5-bit mul1 down_k5_m1_atomic (128 cols/CTA, 128-K fused scale, ST=4, 0 spills).
 template <int NB_>
 __device__ __forceinline__ void down_k5_m1_fp8_128k_loop(
         uint8_t* stage, const uint8_t* x_src, uint32_t x_dst, bool x_valid, bool x_live,
         const uint32_t* w_src, uint32_t w_dst, bool w_live,
         const float* xd_sc_row, bool sc_valid,
         size_t w_chunk_stride, int chunks, int warp, int lane, int lword, int w1_k5, int loff,
+        const uint32_t (&ld0)[4], const uint32_t (&ld1)[4],
         float (&acc)[TNB][4], bool full_x) {
     constexpr int TKT_ = 4, ST_ = 4, TW = tile_words<5>();
     constexpr int X_B = TPM * 64;             // 4,096 B
     constexpr int W_B = 8 * TKT_ * TW * 4;    // 2,560 B
-    constexpr int SC_B = TPM * 4;             // 256 B
-    constexpr int STAGE_B = X_B + W_B + SC_B; // 6,912 B -> 4 stages = 27,648 B
+    constexpr int STAGE_B = X_B + W_B;        // 6,656 B -> 4 stages = 26,624 B + 4*256 B sc_ring = 27,648 B
+    float* sc_ring = reinterpret_cast<float*>(stage + (size_t)ST_ * STAGE_B);
     const int t = lane & 3;
     auto dec_w32 = [&](const uint32_t* ws_base, int kq, uint32_t (&ai)[4]) {
         dec_k5_e4m3_half(ws_base + ((size_t)(2 * kq + 0) * 8 + warp) * TW, lword, w1_k5, loff, ai[0], ai[1]);
@@ -1903,8 +1904,7 @@ __device__ __forceinline__ void down_k5_m1_fp8_128k_loop(
             cp_async16_l2(wdst + w_dst, w_src + (size_t)chunk * w_chunk_stride);
         }
         if ((chunk & 1) == 0 && threadIdx.x < TPM) {
-            float* sc_dst = reinterpret_cast<float*>(dst + X_B + W_B);
-            sc_dst[threadIdx.x] = sc_valid ? xd_sc_row[chunk >> 1] : 0.0f;
+            sc_ring[((chunk >> 1) & 3) * TPM + threadIdx.x] = sc_valid ? xd_sc_row[chunk >> 1] : 0.0f;
         }
     };
 #pragma unroll
@@ -1920,7 +1920,6 @@ __device__ __forceinline__ void down_k5_m1_fp8_128k_loop(
         for (int j = 0; j < 2 * NB_; ++j) {
             sub[j][0] = 0.f; sub[j][1] = 0.f; sub[j][2] = 0.f; sub[j][3] = 0.f;
         }
-        float s0_arr[2 * NB_], s1_arr[2 * NB_];
 #pragma unroll
         for (int p2 = 0; p2 < 2; ++p2) {
             const int cc = c + p2;
@@ -1930,44 +1929,43 @@ __device__ __forceinline__ void down_k5_m1_fp8_128k_loop(
             cp_commit();
             const uint8_t* base = stage + (size_t)st * STAGE_B;
             const uint32_t* ws = reinterpret_cast<const uint32_t*>(base + X_B);
-            if (p2 == 0) {
-                const float* sc_sh = reinterpret_cast<const float*>(base + X_B + W_B);
+            uint32_t rx[NB_][4], ai0[4], ai1[4];
 #pragma unroll
-                for (int j = 0; j < 2 * NB_; ++j) {
-                    s0_arr[j] = sc_sh[j * 8 + 2 * t];
-                    s1_arr[j] = sc_sh[j * 8 + 2 * t + 1];
-                }
-            }
-            uint32_t ai0[4], ai1[4];
+            for (int jb = 0; jb < NB_; ++jb) ldmatrix4(rx[jb], base + ld0[jb]);
             dec_w32(ws, 0, ai0);
+            constexpr int MID = (NB_ >= 2) ? 2 : 1;
 #pragma unroll
-            for (int jb = 0; jb < NB_; ++jb) {
-                const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
-                const int ch = (lane >> 3) & 1;
-                uint32_t rx[4];
-                ldmatrix4(rx, base + (size_t)row * 64 + (ch ^ ((row >> 1) & 3)) * 16);
-                mma16832_e4m3(sub[2 * jb], ai0, rx[0], rx[1]);
-                mma16832_e4m3(sub[2 * jb + 1], ai0, rx[2], rx[3]);
+            for (int jb = 0; jb < MID; ++jb) {
+                mma16832_e4m3(sub[2 * jb], ai0, rx[jb][0], rx[jb][1]);
+                mma16832_e4m3(sub[2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
             }
             dec_w32(ws, 1, ai1);
 #pragma unroll
+            for (int jb = MID; jb < NB_; ++jb) {
+                mma16832_e4m3(sub[2 * jb], ai0, rx[jb][0], rx[jb][1]);
+                mma16832_e4m3(sub[2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
+            }
+#pragma unroll
+            for (int jb = 0; jb < NB_; ++jb) ldmatrix4(rx[jb], base + ld1[jb]);
+#pragma unroll
             for (int jb = 0; jb < NB_; ++jb) {
-                const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
-                const int ch = 2 + ((lane >> 3) & 1);
-                uint32_t rx[4];
-                ldmatrix4(rx, base + (size_t)row * 64 + (ch ^ ((row >> 1) & 3)) * 16);
-                mma16832_e4m3(sub[2 * jb], ai1, rx[0], rx[1]);
-                mma16832_e4m3(sub[2 * jb + 1], ai1, rx[2], rx[3]);
+                mma16832_e4m3(sub[2 * jb], ai1, rx[jb][0], rx[jb][1]);
+                mma16832_e4m3(sub[2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
+            }
+            if (p2 == 1) {
+                const float* sc_sh0 = sc_ring + ((c >> 1) & 3) * TPM;
+#pragma unroll
+                for (int j = 0; j < 2 * NB_; ++j) {
+                    const float s0 = sc_sh0[j * 8 + 2 * t];
+                    const float s1 = sc_sh0[j * 8 + 2 * t + 1];
+                    acc[j][0] = __fmaf_rn(sub[j][0], s0, acc[j][0]);
+                    acc[j][1] = __fmaf_rn(sub[j][1], s1, acc[j][1]);
+                    acc[j][2] = __fmaf_rn(sub[j][2], s0, acc[j][2]);
+                    acc[j][3] = __fmaf_rn(sub[j][3], s1, acc[j][3]);
+                }
             }
             if (++st == ST_) st = 0;
             if (++st_n == ST_) st_n = 0;
-        }
-#pragma unroll
-        for (int j = 0; j < 2 * NB_; ++j) {
-            acc[j][0] = __fmaf_rn(sub[j][0], s0_arr[j], acc[j][0]);
-            acc[j][1] = __fmaf_rn(sub[j][1], s1_arr[j], acc[j][1]);
-            acc[j][2] = __fmaf_rn(sub[j][2], s0_arr[j], acc[j][2]);
-            acc[j][3] = __fmaf_rn(sub[j][3], s1_arr[j], acc[j][3]);
         }
     }
 }
@@ -2031,22 +2029,30 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k5_m1_a
     int lword, loff;
     lane_start<5>(lane, lword, loff);
     const int w1_k5 = (lword + 1 >= TW) ? 0 : (lword + 1);
+    uint32_t ld0[4], ld1[4];
+#pragma unroll
+    for (int jb = 0; jb < 4; ++jb) {
+        const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
+        const int ch0 = (lane >> 3) & 1;
+        ld0[jb] = (uint32_t)((size_t)row * 64 + (ch0 ^ ((row >> 1) & 3)) * 16);
+        ld1[jb] = (uint32_t)((size_t)row * 64 + ((2 + ch0) ^ ((row >> 1) & 3)) * 16);
+    }
 
     if (cnt == TPM) {
         down_k5_m1_fp8_128k_loop<4>(smem_raw, x_src, x_dst, x_valid, x_live, w_src, w_dst, w_live,
-            xd_sc_row, sc_valid, w_chunk_stride, chunks, warp, lane, lword, w1_k5, loff, acc, true);
+            xd_sc_row, sc_valid, w_chunk_stride, chunks, warp, lane, lword, w1_k5, loff, ld0, ld1, acc, true);
     } else if (nblocks == 1) {
         down_k5_m1_fp8_128k_loop<1>(smem_raw, x_src, x_dst, x_valid, x_live, w_src, w_dst, w_live,
-            xd_sc_row, sc_valid, w_chunk_stride, chunks, warp, lane, lword, w1_k5, loff, acc, false);
+            xd_sc_row, sc_valid, w_chunk_stride, chunks, warp, lane, lword, w1_k5, loff, ld0, ld1, acc, false);
     } else if (nblocks == 2) {
         down_k5_m1_fp8_128k_loop<2>(smem_raw, x_src, x_dst, x_valid, x_live, w_src, w_dst, w_live,
-            xd_sc_row, sc_valid, w_chunk_stride, chunks, warp, lane, lword, w1_k5, loff, acc, false);
+            xd_sc_row, sc_valid, w_chunk_stride, chunks, warp, lane, lword, w1_k5, loff, ld0, ld1, acc, false);
     } else if (nblocks == 3) {
         down_k5_m1_fp8_128k_loop<3>(smem_raw, x_src, x_dst, x_valid, x_live, w_src, w_dst, w_live,
-            xd_sc_row, sc_valid, w_chunk_stride, chunks, warp, lane, lword, w1_k5, loff, acc, false);
+            xd_sc_row, sc_valid, w_chunk_stride, chunks, warp, lane, lword, w1_k5, loff, ld0, ld1, acc, false);
     } else {
         down_k5_m1_fp8_128k_loop<4>(smem_raw, x_src, x_dst, x_valid, x_live, w_src, w_dst, w_live,
-            xd_sc_row, sc_valid, w_chunk_stride, chunks, warp, lane, lword, w1_k5, loff, acc, false);
+            xd_sc_row, sc_valid, w_chunk_stride, chunks, warp, lane, lword, w1_k5, loff, ld0, ld1, acc, false);
     }
     cp_wait<0>();
     __syncthreads();

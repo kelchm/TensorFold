@@ -1,4 +1,5 @@
 //! The existing pieced prompt exchanges, isolated so their diagnostic spans stay beside each stream operation.
+const std = @import("std");
 const cuda = @import("cuda");
 const relay = @import("cuda_relay.zig");
 const taps = @import("cuda_taps.zig");
@@ -8,6 +9,25 @@ const Forward = fw.Forward;
 const Site = fw.Forward.Site;
 const room = fw.Forward.room;
 const share = fw.Forward.share;
+
+var pair_bf16_mode: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=off, 2=on
+pub fn pairBf16On() bool {
+    const v = pair_bf16_mode.load(.monotonic);
+    if (v != 0) return v == 2;
+    const mode: u8 = if (std.c.getenv("TF_GLM_PAIR_BF16")) |s| (if (s[0] == '0') 1 else 2) else 2;
+    pair_bf16_mode.store(mode, .monotonic);
+    return mode == 2;
+}
+
+pub fn useBf16Part(f: *const Forward, j: usize, site: Site, n: usize, total_rows: usize) bool {
+    if (!f.splits(n) or f.exchange != .nccl or f.ring) return false;
+    const r = f.ranks[0];
+    const world = r.w.share.world;
+    if (world != 2 or !pairBf16On()) return false;
+    const mine = share(n, world, r.w.share.rank);
+    if (!f.canGlueZeroCopy(j, site, mine[1] - mine[0])) return false;
+    return f.canFillBf16(r.w.layers[j], site, total_rows, r.b.prefill);
+}
 
 /// overlap.ROW_STEP and PIECES_MAX: piece boundaries on the BF16 prompt matmul's 128-row blocks, at most 16 pieces.
 pub const row_step = 128;
@@ -80,13 +100,22 @@ pub fn exchangePieces(f: *const Forward, p: *const Pieces, j: usize, site: Site,
         const lo = piece[0];
         const n = piece[1] - lo;
         const split = f.splits(n);
-        for (f.ranks) |r| try f.fillRows(r, r.w.layers[j], site, lo, piece[1], total_rows, if (split) r.b.part + lo * D * 4 else room(r, lo) + r.w.share.rank * n * D * 4);
+        const bf16_part = useBf16Part(f, j, site, n, total_rows);
+        if (bf16_part) {
+            for (f.ranks) |r| try f.fillRowsWide(r, r.w.layers[j], site, lo, piece[1], total_rows, r.b.part + lo * D * 2, false);
+        } else {
+            for (f.ranks) |r| try f.fillRows(r, r.w.layers[j], site, lo, piece[1], total_rows, if (split) r.b.part + lo * D * 4 else room(r, lo) + r.w.share.rank * n * D * 4);
+        }
         try p.filled[q].record(f.stream);
         var stamp = prof.span(f.prof, p.side, .wait_filled);
         try p.side.wait(p.filled[q]);
         stamp.end();
         stamp = prof.span(f.prof, p.side, .partials);
-        try partials(f, p, lo, n, split);
+        if (bf16_part) {
+            try partialsOptBf16(f, p, lo, n);
+        } else {
+            try partials(f, p, lo, n, split);
+        }
         stamp.end();
         try p.gathered[q].record(p.side);
     }
@@ -95,8 +124,10 @@ pub fn exchangePieces(f: *const Forward, p: *const Pieces, j: usize, site: Site,
 /// overlap.Overlap.glue: each piece's glue once its exchange is in, its rows then shared on the second stream.
 pub fn gluePieces(f: *const Forward, p: *const Pieces, j: usize, site: Site, cut: []const [2]usize) !void {
     defer prof.context(f.prof, j, null, if (site == .mixer) .mixer else .ffn);
+    const D = f.ranks[0].w.config.hidden;
     const world = f.ranks[0].w.share.world;
     const last = site == .ffn and j + 1 == f.ranks[0].w.layers.len;
+    const total_rows = if (cut.len > 0) cut[cut.len - 1][1] else 0;
     var sent: usize = 0;
     for (cut, 0..) |piece, q| {
         prof.context(f.prof, j, q, if (site == .mixer) .mixer else .ffn);
@@ -109,9 +140,14 @@ pub fn gluePieces(f: *const Forward, p: *const Pieces, j: usize, site: Site, cut
             for (f.ranks) |r| try f.glueRows(r, j, site, lo, piece[1], room(r, lo));
             continue;
         }
+        const bf16_part = useBf16Part(f, j, site, n, total_rows);
         for (f.ranks) |r| {
             const mine = share(n, world, r.w.share.rank);
-            try f.glueRows(r, j, site, lo + mine[0], lo + mine[1], room(r, lo));
+            if (bf16_part) {
+                try f.glueRowsOwnBf16(r, j, site, lo + mine[0], lo + mine[1], room(r, lo), r.b.part + (lo + mine[0]) * D * 2, @intCast(r.w.share.rank));
+            } else {
+                try f.glueRows(r, j, site, lo + mine[0], lo + mine[1], room(r, lo));
+            }
         }
         try p.glues[q].record(f.stream);
         stamp = prof.span(f.prof, p.side, .wait_glues);

@@ -432,7 +432,7 @@ pub fn exl3AtomicSyOn() bool {
             .mixer => true,
             .ffn => switch (l.ffn) {
                 .dense => true,
-                .moe => f.useSharedInFfn(l, total_rows, prefill),
+                .moe => f.useSharedInFfn(l, total_rows, prefill) or usePiecedAtomicSy(l, total_rows, prefill),
             },
         };
     }
@@ -452,7 +452,7 @@ pub fn exl3AtomicSyOn() bool {
                 .moe => |m| if (f.useSharedInFfn(l, total_rows, b.prefill))
                     (if (wide) try moe.fillAtomicEyOnly(f.moeKernels(), f.stream, m, b.moe, lo, hi, out) else try moe.fillAtomicEyOnlyBf16(f.moeKernels(), f.stream, m, b.moe, lo, hi, out))
                 else if (usePiecedAtomicSy(l, total_rows, b.prefill))
-                    try moe.fillAtomic(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, lo, hi, out)
+                    (if (wide) try moe.fillAtomic(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, lo, hi, out) else try moe.fillAtomicBf16(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, lo, hi, out))
                 else
                     try moe.fill(f.moeKernels(), f.stream, m, b.moe, b.normed, c.hidden, lo, hi, b.prefill, out),
             },

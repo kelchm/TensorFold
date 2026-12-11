@@ -64,15 +64,6 @@ pub fn pairBody(a: *const Forward, b: *const Forward, ra: usize, rb: usize) !voi
     }
 }
 
-var pair_bf16_mode: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=off, 2=on
-fn pairBf16On() bool {
-    const v = pair_bf16_mode.load(.monotonic);
-    if (v != 0) return v == 2;
-    const mode: u8 = if (std.c.getenv("TF_GLM_PAIR_BF16")) |s| (if (s[0] == '0') 1 else 2) else 2;
-    pair_bf16_mode.store(mode, .monotonic);
-    return mode == 2;
-}
-
 /// A paired site: each piece filled on the main stream, then on the side stream its exchange, glue and (split) sharing.
 fn exchangeGlue(f: *const Forward, p: *const Pieces, j: usize, site: Site, cut: []const [2]usize) !void {
     const D = f.ranks[0].w.config.hidden;
@@ -90,7 +81,7 @@ fn exchangeGlue(f: *const Forward, p: *const Pieces, j: usize, site: Site, cut: 
             const mine = share(n, world, r.w.share.rank);
             break :blk g.canGlueZeroCopy(j, site, mine[1] - mine[0]);
         };
-        const bf16_part = zc_own and !f.ring and world == 2 and pairBf16On() and f.canFillBf16(f.ranks[0].w.layers[j], site, total_rows, f.ranks[0].b.prefill);
+        const bf16_part = zc_own and !f.ring and world == 2 and pieces.pairBf16On() and f.canFillBf16(f.ranks[0].w.layers[j], site, total_rows, f.ranks[0].b.prefill);
         if (bf16_part) {
             for (f.ranks) |r| try f.fillRowsWide(r, r.w.layers[j], site, lo, piece[1], total_rows, r.b.part + lo * D * 2, false);
         } else {
