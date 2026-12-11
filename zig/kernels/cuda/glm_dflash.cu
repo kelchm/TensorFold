@@ -225,11 +225,11 @@ extern "C" __global__ void __launch_bounds__(256) df_attn(const __nv_bfloat16* q
     }
 }
 
-// df_attn split over CH key chunks (running max, sum, fp32 output), merged by df_attn_merge: not latency-bound.
+// df_attn split over nch (1..CH) key chunks (running max, sum, fp32 output), merged by df_attn_merge.
 extern "C" __global__ void __launch_bounds__(256) df_attn_part(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kb,
         const __nv_bfloat16* __restrict__ vb, const uint64_t* __restrict__ rings, const long long* __restrict__ starts,
         const long long* __restrict__ froms, int layer, float scale, float* __restrict__ pm, float* __restrict__ pl,
-        float* __restrict__ pacc) {
+        float* __restrict__ pacc, int nch) {
     glm_pdl::enter();
     const int s = blockIdx.x, kh = blockIdx.y, c = blockIdx.z;
     const int j = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -239,7 +239,7 @@ extern "C" __global__ void __launch_bounds__(256) df_attn_part(const __nv_bfloat
     if (lo < froms[s]) lo = froms[s];
     if (lo < 0) lo = 0;
     const long long n_ctx = start > lo ? start - lo : 0;
-    const long long T = n_ctx + BLOCK, L = (T + CH - 1) / CH;
+    const long long T = n_ctx + BLOCK, L = (T + nch - 1) / nch;
     const long long n0 = (long long)c * L, n1 = n0 + L < T ? n0 + L : T;
     float qv[4][4], m[4], l[4], acc[4][4];
     for (int h = 0; h < 4; ++h) {
@@ -299,14 +299,14 @@ extern "C" __global__ void __launch_bounds__(256) df_attn_part(const __nv_bfloat
 // The chunks' partials of row r, head h into o[r][h] (bf16). grid (R, QH), 128 threads (a thread a dim).
 // When gs != nullptr, also emits the two 64-channel group sums for head h (fusing df_gsum).
 extern "C" __global__ void df_attn_merge(const float* __restrict__ pm, const float* __restrict__ pl, const float* __restrict__ pacc,
-                                         __nv_bfloat16* __restrict__ o, float* __restrict__ gs) {
+                                         __nv_bfloat16* __restrict__ o, float* __restrict__ gs, int nch) {
     glm_pdl::enter();
     const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
     const long long base = ((long long)r * QH + h) * CH;
     float m = -INFINITY;
-    for (int c = 0; c < CH; ++c) m = fmaxf(m, pm[base + c]);
+    for (int c = 0; c < nch; ++c) m = fmaxf(m, pm[base + c]);
     float l = 0.f, a = 0.f;
-    for (int c = 0; c < CH; ++c) {
+    for (int c = 0; c < nch; ++c) {
         const float w = __expf(pm[base + c] - m);
         l += pl[base + c] * w;
         a += pacc[(base + c) * HD + d] * w;

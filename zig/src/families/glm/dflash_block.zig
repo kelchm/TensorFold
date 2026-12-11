@@ -104,7 +104,7 @@ fn conv(dr: *const Drafter, e: anytype, z: u64, which: i32, base: u64, out: u64,
 }
 
 /// The block pass for `S` streams (tables uploaded): embed, 5 layers, norm, each rank's 16 best a row, gathered.
-pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool) !void {
+pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool, nch: usize) !void {
     const M = S * BLOCK;
     try glue.embedB16(set(e), e.stream, dr.ids, e.w.embed, dr.x, M, D, 1);
     for (dr.layers, 0..) |l, li| {
@@ -133,10 +133,12 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool) !void {
             a.add(@as(i32, @intCast(li)));
             a.add(df.SCALE);
             for ([_]u64{ dr.pm, dr.pl, dr.pacc }) |p| a.add(p);
-            try go(dr.k.attn_part, .{ .x = @intCast(S), .y = 8, .z = df.CH }, 256, e, &a);
+            a.add(@as(i32, @intCast(nch)));
+            try go(dr.k.attn_part, .{ .x = @intCast(S), .y = 8, .z = @intCast(nch) }, 256, e, &a);
             var b: cuda.Args = .{};
             for ([_]u64{ dr.pm, dr.pl, dr.pacc, dr.att }) |p| b.add(p);
             b.add(if (l.o == .q4) dr.gs else @as(u64, 0));
+            b.add(@as(i32, @intCast(nch)));
             try go(dr.k.attn_merge, .{ .x = @intCast(M), .y = df.QH }, df.HD, e, &b);
         }
         try linGs(dr, e, dr.att, l.o, dr.a, M, false, l.o == .q4);

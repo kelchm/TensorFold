@@ -4,8 +4,9 @@ const std = @import("std");
 const cuda = @import("cuda");
 
 /// qmm_group.cu's row-bucket instantiations (BM=16, 32, 64, 128, bf16 out), as zig/kernels/cuda exports them.
-const group_symbol = "_ZN12tf_qmm_group12group_kernelILi64ELi16ELi64ELi1ELi4ELi8ELb0ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii";
-const verify32_symbol = "_ZN12tf_qmm_group12group_kernelILi64ELi32ELi64ELi1ELi4ELi5ELb0ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii";
+/// BM=16 (STAGES=8) and BM=32 (STAGES=5) use SPREAD=true parallel cluster reduction on GB10.
+const group_symbol = "_ZN12tf_qmm_group12group_kernelILi64ELi16ELi64ELi1ELi4ELi8ELb0ELb0ELb0ELb1EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii";
+const verify32_symbol = "_ZN12tf_qmm_group12group_kernelILi64ELi32ELi64ELi1ELi4ELi5ELb0ELb0ELb0ELb1EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii";
 const verify64_symbol = "_ZN12tf_qmm_group12group_kernelILi64ELi64ELi64ELi1ELi4ELi4ELb0ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii";
 const verify128_symbol = "_ZN12tf_qmm_group12group_kernelILi64ELi128ELi64ELi1ELi4ELi3ELb0ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii";
 const group_smem: u32 = 35328; // LaneTile<64, 16, 64, 1, 4, 8>::SMEM
@@ -62,12 +63,12 @@ pub fn bytes(n: usize, k: usize) [3]usize {
     return .{ p * k / 2, k / 64 * p * 2, k / 64 * p * 2 };
 }
 
-/// qmm.split_k: K slices fixed by the weight's shape, never by the row count.
+/// qmm.split_k: K slices fixed by the weight's shape (capped at 4 to avoid 8-CTA cluster stalls on GB10).
 pub fn splitK(n: usize, k: usize) usize {
     const tiles = (n + 63) / 64;
     const groups = k / 64;
     var sk: usize = 1;
-    while (sk < 8 and tiles * sk < 192 and groups % (sk * 2) == 0 and groups / (sk * 2) >= 8) sk *= 2;
+    while (sk < 4 and tiles * sk < 192 and groups % (sk * 2) == 0 and groups / (sk * 2) >= 8) sk *= 2;
     return sk;
 }
 

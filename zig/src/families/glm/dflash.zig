@@ -291,16 +291,21 @@ pub const Drafter = struct {
         const active = @import("dflash_proposals.zig").active(reqs, &chosen);
         if (active.len == 0) return;
         const S = active.len;
+        var max_t: usize = BLOCK;
         for (active, 0..) |q, i| {
             const s = &dr.slots.items[q.slot];
             dr.h_rings[i] = s.ring.?.ptr;
             dr.h_starts[i] = q.pos;
             dr.h_froms[i] = s.from;
+            const lo = @max(@as(i64, 0), @max(s.from, q.pos - @as(i64, WIN - 1)));
+            const n_ctx: usize = if (q.pos > lo) @intCast(q.pos - lo) else 0;
+            max_t = @max(max_t, n_ctx + BLOCK);
             for (0..BLOCK) |t| {
                 dr.h_ids[i * BLOCK + t] = @intCast(if (t == 0) q.anchor else MASK);
                 dr.h_bpos[i * BLOCK + t] = @intCast(q.pos + @as(i64, @intCast(t)));
             }
         }
+        const nch: usize = std.math.clamp((max_t + 127) / 128, 1, CH);
         const M = S * BLOCK;
         try block.upload(dr, e, dr.ids, std.mem.sliceAsBytes(dr.h_ids[0..M]));
         try block.upload(dr, e, dr.bpos, std.mem.sliceAsBytes(dr.h_bpos[0..M]));
@@ -309,7 +314,7 @@ pub const Drafter = struct {
         try block.upload(dr, e, dr.froms, std.mem.sliceAsBytes(dr.h_froms[0..S]));
         const rank0 = active[0].out != null;
         tm = try dr.mark(e, .{ tm, 1 });
-        try block.pass(dr, e, S, rank0);
+        try block.pass(dr, e, S, rank0, nch);
         tm = try dr.mark(e, .{ tm, 2 });
         if (rank0) {
             try e.stream.synchronize();
