@@ -151,7 +151,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, e: anytype, dir: []const u8, ran
     const small: u64 = 6 * 4096 * 2 + 2 * 128 * 2 + 2 * 2 * 2 * D * 2 + 16 * 256;
     const per: u64 = if (bits == 4) 1 else 4; // quarter-bytes a weight: 4 bits (plus scales and biases below) or bf16
     const lin_elems: u64 = df.QKV * D + 2 * KVW * D + D * D + 2 * ff * D + 2 * KVW * D + 5 * D * D / df.LAYERS;
-    const down_bytes: u64 = if (split) D * ff * 2 else D * ff * per / 2 + D * ff / 16;
+    const down_bytes: u64 = D * ff * per / 2 + D * ff / 16;
     const total: u64 = df.LAYERS * (lin_elems * per / 2 + lin_elems / 16 + down_bytes + small + 32 * 256) + df.RANK * D * 2 + 2 * D * 2 + 64 * 256;
     var wbuf = try cuda.DeviceBuffer.alloc(d, total);
     errdefer wbuf.free();
@@ -189,7 +189,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, e: anytype, dir: []const u8, ran
         const down = try layerName(&nb[3], i, "mlp.down_proj.weight");
         if (split) { // this rank's share of the MLP width: gate and up rows, down columns, at rank * ff
             lw.gu = try l.linear(&.{ gate, up }, &.{ FF, FF }, D, .{ rank * ff, ff, 0, D });
-            lw.down = .{ .bf16 = try l.linearB(&.{down}, &.{D}, FF, .{ 0, 0, rank * ff, ff }) };
+            lw.down = try l.linear(&.{down}, &.{D}, FF, .{ 0, 0, rank * ff, ff });
         } else {
             lw.gu = try l.linear(&.{ gate, up }, &.{ FF, FF }, D, null);
             lw.down = try l.linear(&.{down}, &.{D}, FF, null);
@@ -204,7 +204,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, e: anytype, dir: []const u8, ran
     if (l.at > total) return error.DrafterLayout;
     var tail: Tail = .{ .loader = &l, .head_n = head.n };
     const candidates = @import("dflash_candidates.zig").Layout.init(world, df.MAX_M, df.CW);
-    try @import("dflash_load_owner.zig").acquire(gpa, dr, &tail, Tail, .{ .book = df.VOCAB * df.RANK, .ctx = df.MAX_CTX, .cand = candidates.host, .cand128 = df.MAX_S * df.RERANK_POS * df.RERANK_CW, .hidden = df.MAX_M * df.RANK });
+    try @import("dflash_load_owner.zig").acquire(gpa, dr, &tail, Tail, .{ .book = df.VOCAB * df.RANK, .ctx = df.MAX_CTX, .cand = candidates.host, .cand128 = world * df.MAX_S * df.RERANK_POS * df.RERANK_CW, .hidden = df.MAX_M * df.RANK });
     dr.log = try @import("sys").environment.read(u64, "TF_GLM_DFLASH2_LOG", dr.log);
     if (std.c.getenv("TF_GLM_DFLASH2_PROF") != null) dr.prof = io;
     std.log.info("dflash2: drafter from {s} (Apache-2.0), linears at {d} bits, {d:.2} GiB on the device", .{ dir, if (bits == 0) 16 else bits, @as(f64, @floatFromInt(l.at)) / (1 << 30) });
@@ -251,7 +251,7 @@ fn carve(dr: *Drafter, d: *const cuda.Driver, head_n: usize) !void {
         .{ "c1", C * D * 2 },                                                                    .{ "ctx", C * D * 2 },                      .{ "ckv", C * 2 * KVW * 2 },                              .{ "taps_step", df.STEP_ROWS * df.TAP_ROW },
         .{ "taps_prefill", dr.tap_rows * df.TAP_ROW },                                           .{ "ids", M * 4 },                          .{ "bpos", M * 4 },                                       .{ "rings", df.MAX_S * 8 },
         .{ "starts", df.MAX_S * 8 },                                                             .{ "froms", df.MAX_S * 8 },                 .{ "cpos", C * 8 },                                       .{ "crings", C * 8 },
-        .{ "gtk", @import("dflash_candidates.zig").Layout.init(dr.world, M, df.CW).device * 4 }, .{ "gtk128", df.MAX_S * df.RERANK_POS * df.RERANK_CW * 4 }, .{ "pv", M * chunks * df.TOPK * 4 },        .{ "pi", M * chunks * df.TOPK * 4 },                      .{ "pm", M * df.QH * df.CH * 4 },
+        .{ "gtk", @import("dflash_candidates.zig").Layout.init(dr.world, M, df.CW).device * 4 }, .{ "gtk128", dr.world * df.MAX_S * df.RERANK_POS * df.RERANK_CW * 4 }, .{ "pv", M * chunks * df.TOPK * 4 },        .{ "pi", M * chunks * df.TOPK * 4 },                      .{ "pm", M * df.QH * df.CH * 4 },
         .{ "pl", M * df.QH * df.CH * 4 },                                                        .{ "pacc", M * df.QH * df.CH * df.HD * 4 },
     };
     var at: u64 = 0;
@@ -276,6 +276,8 @@ fn carve(dr: *Drafter, d: *const cuda.Driver, head_n: usize) !void {
             if (dr.world == 1) {
                 dr.gtk = dp + mo.gtk;
                 dr.gtk128 = dp + mo.gtk128;
+                dr.g = dp + mo.g;
+            } else {
                 dr.g = dp + mo.g;
             }
         } else |_| {

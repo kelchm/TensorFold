@@ -79,6 +79,7 @@ pub const Kernels = struct {
     attn_part: cuda.Function,
     attn_merge: cuda.Function,
     sumn: cuda.Function, // the split down's fp32 partials of every rank summed in rank order
+    sumn_bf16: cuda.Function, // the Q4 split down's bf16 partials of every rank summed in rank order
     top16_part: cuda.Function,
     top16_merge: cuda.Function,
     top128_merge: cuda.Function,
@@ -370,7 +371,7 @@ pub const Drafter = struct {
         if (rank0) {
             try e.stream.synchronize();
             if (e.group) |g| try g.check();
-            const m_sel = if (dr.world == 1) S * (BLOCK - 1) else M;
+            const m_sel = if (dr.world <= 2) S * (BLOCK - 1) else M;
             const cand_len = @import("dflash_candidates.zig").Layout.init(dr.world, m_sel, CW).read;
             if (dr.hbuf != null and dr.world == 1) {
                 const hb = dr.hbuf.?;
@@ -381,11 +382,16 @@ pub const Drafter = struct {
                 @memcpy(std.mem.sliceAsBytes(dr.gh[0 .. m_sel * RANK]), hb.bytes[mo.g..][0 .. m_sel * RANK * 4]);
             } else {
                 try cuda.memory.download(e.d, dr.gtk, std.mem.sliceAsBytes(dr.cand[0..cand_len]));
-                if (dr.world == 1) {
-                    const c128_len = S * RERANK_POS * RERANK_CW;
+                if (dr.world <= 2) {
+                    const c128_len = dr.world * S * RERANK_POS * RERANK_CW;
                     try cuda.memory.download(e.d, dr.gtk128, std.mem.sliceAsBytes(dr.cand128[0..c128_len]));
                 }
-                try cuda.memory.download(e.d, dr.g, std.mem.sliceAsBytes(dr.gh[0 .. m_sel * RANK]));
+                if (dr.hbuf) |hb| {
+                    const mo = mappedLayout(dr.world);
+                    @memcpy(std.mem.sliceAsBytes(dr.gh[0 .. m_sel * RANK]), hb.bytes[mo.g..][0 .. m_sel * RANK * 4]);
+                } else {
+                    try cuda.memory.download(e.d, dr.g, std.mem.sliceAsBytes(dr.gh[0 .. m_sel * RANK]));
+                }
             }
             for (active, 0..) |q, i| {
                 if (q.slot < dr.slots.items.len) {

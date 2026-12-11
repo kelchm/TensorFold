@@ -183,7 +183,7 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, S: usize, q: df.Req) vo
     var mc_post_surv: f64 = 1.0;
     var mc_prev_s: f64 = 1.0;
     for (1..df.BLOCK) |t| {
-        const r = if (dr.world == 1) i * (df.BLOCK - 1) + (t - 1) else i * df.BLOCK + t;
+        const r = if (dr.world <= 2) i * (df.BLOCK - 1) + (t - 1) else i * df.BLOCK + t;
         var c: [TOPK]Cand = undefined;
         var n: usize = 0;
         for (0..dr.world) |rk| {
@@ -221,61 +221,63 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, S: usize, q: df.Req) vo
                 sc[m] = c[m].v;
                 if (sc[m] > sc[best]) best = m;
             }
-        } else if (dr.world == 1 and t >= 2 and t <= 4 and rr_m > TOPK and dr.cand128.len >= (i * df.RERANK_POS + (t - 2) + 1) * df.RERANK_CW) {
-            // Rank #1: rerank top-M (up to 128) chunk-top candidates already materialized by df_top16_part with pretrained
+        } else if (dr.world <= 2 and t >= 2 and t <= 4 and rr_m > TOPK and dr.cand128.len >= dr.world * S * df.RERANK_POS * df.RERANK_CW) {
+            // Rank #1: rerank top-M (up to 128 per rank) chunk-top candidates already materialized by df_top16_part with pretrained
             // candidate_selector, keeping the top-16 by sc = v + wb * dot for Exact MC & survival (zero extra logit reads).
             const g = dr.gh[r * RANK ..][0..RANK];
             const P = dr.pred[prev * RANK ..][0..RANK];
             var pg: [RANK]f32 = undefined;
             for (&pg, P, g) |*o, p, x| o.* = bf(p) * x;
-            const blk128 = dr.cand128[(i * df.RERANK_POS + (t - 2)) * df.RERANK_CW ..][0..df.RERANK_CW];
             const lim = @min(rr_m, df.RERANK_M);
             n = 0;
             var lo_idx: usize = 0;
             var lo_sc: f32 = std.math.inf(f32);
-            for (0..lim) |j| {
-                const raw_id = blk128[j];
-                if (raw_id < 0 or raw_id >= df.VOCAB) continue;
-                const cid: u32 = @intCast(raw_id);
-                if (j + 1 < lim) {
-                    const nxt_id = blk128[j + 1];
-                    if (nxt_id >= 0 and nxt_id < df.VOCAB) {
-                        @prefetch(dr.succ.ptr + @as(usize, @intCast(nxt_id)) * RANK, .{ .rw = .read, .locality = 1 });
+            for (0..dr.world) |rk| {
+                const blk128 = dr.cand128[(rk * S * df.RERANK_POS + i * df.RERANK_POS + (t - 2)) * df.RERANK_CW ..][0..df.RERANK_CW];
+                for (0..lim) |j| {
+                    const raw_id = blk128[j];
+                    if (raw_id < 0 or raw_id >= df.VOCAB) continue;
+                    const cid: u32 = @intCast(raw_id);
+                    if (j + 1 < lim) {
+                        const nxt_id = blk128[j + 1];
+                        if (nxt_id >= 0 and nxt_id < df.VOCAB) {
+                            @prefetch(dr.succ.ptr + @as(usize, @intCast(nxt_id)) * RANK, .{ .rw = .read, .locality = 1 });
+                        }
                     }
-                }
-                const v_j: f32 = @bitCast(blk128[df.RERANK_M + j]);
-                const Sc = dr.succ[@as(usize, cid) * RANK ..][0..RANK];
-                var vsum: @Vector(8, f32) = @splat(0.0);
-                var k: usize = 0;
-                while (k < RANK) : (k += 8) {
-                    const a: @Vector(8, f32) = pg[k..][0..8].*;
-                    const b: @Vector(8, f32) = .{
-                        bf(Sc[k + 0]), bf(Sc[k + 1]), bf(Sc[k + 2]), bf(Sc[k + 3]),
-                        bf(Sc[k + 4]), bf(Sc[k + 5]), bf(Sc[k + 6]), bf(Sc[k + 7]),
-                    };
-                    vsum += a * b;
-                }
-                const dot = @reduce(.Add, vsum);
-                const s_j = v_j + wb * dot;
-                if (n < TOPK) {
-                    c[n] = .{ .v = v_j, .id = cid };
-                    sc[n] = s_j;
-                    cb_del[n] = dot;
-                    if (s_j < lo_sc) {
-                        lo_sc = s_j;
-                        lo_idx = n;
+                    const v_j: f32 = @bitCast(blk128[df.RERANK_M + j]);
+                    const Sc = dr.succ[@as(usize, cid) * RANK ..][0..RANK];
+                    var vsum: @Vector(8, f32) = @splat(0.0);
+                    var k: usize = 0;
+                    while (k < RANK) : (k += 8) {
+                        const a: @Vector(8, f32) = pg[k..][0..8].*;
+                        const b: @Vector(8, f32) = .{
+                            bf(Sc[k + 0]), bf(Sc[k + 1]), bf(Sc[k + 2]), bf(Sc[k + 3]),
+                            bf(Sc[k + 4]), bf(Sc[k + 5]), bf(Sc[k + 6]), bf(Sc[k + 7]),
+                        };
+                        vsum += a * b;
                     }
-                    n += 1;
-                } else if (s_j > lo_sc or (s_j == lo_sc and cid < c[lo_idx].id)) {
-                    c[lo_idx] = .{ .v = v_j, .id = cid };
-                    sc[lo_idx] = s_j;
-                    cb_del[lo_idx] = dot;
-                    lo_idx = 0;
-                    lo_sc = sc[0];
-                    for (1..TOPK) |m| {
-                        if (sc[m] < lo_sc or (sc[m] == lo_sc and c[m].id > c[lo_idx].id)) {
-                            lo_sc = sc[m];
-                            lo_idx = m;
+                    const dot = @reduce(.Add, vsum);
+                    const s_j = v_j + wb * dot;
+                    if (n < TOPK) {
+                        c[n] = .{ .v = v_j, .id = cid };
+                        sc[n] = s_j;
+                        cb_del[n] = dot;
+                        if (s_j < lo_sc) {
+                            lo_sc = s_j;
+                            lo_idx = n;
+                        }
+                        n += 1;
+                    } else if (s_j > lo_sc or (s_j == lo_sc and cid < c[lo_idx].id)) {
+                        c[lo_idx] = .{ .v = v_j, .id = cid };
+                        sc[lo_idx] = s_j;
+                        cb_del[lo_idx] = dot;
+                        lo_idx = 0;
+                        lo_sc = sc[0];
+                        for (1..TOPK) |m| {
+                            if (sc[m] < lo_sc or (sc[m] == lo_sc and c[m].id > c[lo_idx].id)) {
+                                lo_sc = sc[m];
+                                lo_idx = m;
+                            }
                         }
                     }
                 }

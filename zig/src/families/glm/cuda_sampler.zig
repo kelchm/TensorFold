@@ -307,6 +307,27 @@ pub const Sampler = struct {
         }
     }
 
+    /// Fast TP=2 RoCE all-gather into `stage`, with `place` into `full` only when `need_full` (rank 0); falls back to NCCL.
+    pub fn gatherRoce(s: *const Sampler, stream: cuda.Stream, group: ?*const cuda.tp_group.Group, exchange: Exchange, spans: []const Span, mine: []const Local, rows: usize, stage: u64, full: u64, need_full: bool) !void {
+        if (exchange == .nccl and group != null and spans.len == 2 and mine.len == 1 and spans[0].lo == 0 and spans[0].len() == spans[1].len() and spans[1].lo == spans[0].len()) {
+            const bytes = rows * spans[0].len() * 2;
+            try group.?.allGather(stream, mine[0].logits, stage, bytes);
+            if (need_full) {
+                for (spans) |span| try s.place(stream, full, stage + rows * span.lo * 2, span, rows);
+            }
+            return;
+        }
+        switch (exchange) {
+            .local => if (need_full) for (mine) |l| try s.place(stream, full, l.logits, spans[l.rank], rows),
+            .nccl => |x| {
+                try x.lib.group(Spread{ .lib = x.lib, .comm = x.comm, .stream = stream, .stage = stage, .spans = spans, .mine = mine, .rows = rows }, Spread.post);
+                if (need_full) {
+                    for (spans) |span| try s.place(stream, full, stage + rows * span.lo * 2, span, rows);
+                }
+            },
+        }
+    }
+
     /// One rank's columns (bf16 [rows][span], packed) into their columns of `full`.
     fn place(s: *const Sampler, stream: cuda.Stream, full: u64, src: u64, span: Span, rows: usize) !void {
         const p: cuda.abi.Memcpy2D = .{ .src = src, .src_pitch = span.len() * 2, .dst = full + span.lo * 2, .dst_pitch = s.vocab * 2, .width = span.len() * 2, .height = rows };

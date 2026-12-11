@@ -165,25 +165,37 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool, nch: usize) !void {
             a.add(dr.gu);
             a.add(dr.act);
             a.add(@as(i32, @intCast(dr.ff)));
-            a.add(if (!dr.split and l.down == .q4) dr.gs else @as(u64, 0));
+            a.add(if (l.down == .q4) dr.gs else @as(u64, 0));
             try go(dr.k.swiglu, .{ .x = @intCast(M), .y = @intCast((dr.ff + 1023) / 1024) }, 256, e, &a);
         }
-        if (dr.split) { // each rank's share of down's K as fp32 partials, gathered and summed in rank order
-            const bytes = M * D * 4;
-            try lin(dr, e, dr.act, l.down, dr.sums + e.share.rank * bytes, M, true);
-            try gather(e, dr.sums, bytes);
-            var a: cuda.Args = .{};
-            a.add(dr.sums);
-            a.add(dr.a);
-            a.add(@as(i32, @intCast(M)));
-            a.add(@as(i32, @intCast(dr.world)));
-            try go(dr.k.sumn, .{ .x = @intCast(M), .y = D / 1024 }, 256, e, &a);
+        if (dr.split) { // each rank's share of down's K as partials, gathered and summed in rank order
+            if (l.down == .q4) {
+                const bytes = M * D * 2;
+                try linGs(dr, e, dr.act, l.down, dr.sums + e.share.rank * bytes, M, false, true);
+                try gather(e, dr.sums, bytes);
+                var a: cuda.Args = .{};
+                a.add(dr.sums);
+                a.add(dr.a);
+                a.add(@as(i32, @intCast(M)));
+                a.add(@as(i32, @intCast(dr.world)));
+                try go(dr.k.sumn_bf16, .{ .x = @intCast(M), .y = D / 1024 }, 256, e, &a);
+            } else {
+                const bytes = M * D * 4;
+                try lin(dr, e, dr.act, l.down, dr.sums + e.share.rank * bytes, M, true);
+                try gather(e, dr.sums, bytes);
+                var a: cuda.Args = .{};
+                a.add(dr.sums);
+                a.add(dr.a);
+                a.add(@as(i32, @intCast(M)));
+                a.add(@as(i32, @intCast(dr.world)));
+                try go(dr.k.sumn, .{ .x = @intCast(M), .y = D / 1024 }, 256, e, &a);
+            }
         } else try linGs(dr, e, dr.act, l.down, dr.a, M, false, l.down == .q4);
         try conv(dr, e, dr.a, 1, l.m_base + 2 * D * 2, dr.x, true, M, false);
     }
     // Every row through the drafts' 4-bit head (this rank's vocabulary), its 16 best, gathered; rank 0's projections.
-    // On TP=1 (world==1), anchor rows (0, 8, 16, 24) are never read by dflash_select: compact non-anchor rows (7*S).
-    const compact = dr.world == 1;
+    // On TP=1 and TP=2 (world<=2), anchor rows (0, 8, 16, 24) are never read by dflash_select: compact non-anchor rows (7*S).
+    const compact = dr.world <= 2;
     const m_out: usize = if (compact) S * (df.BLOCK - 1) else M;
     const src_x: u64 = if (!compact) dr.x else if (S == 1) dr.x + D * 2 else blk: {
         const m2d: cuda.abi.Memcpy2D = .{
@@ -222,13 +234,15 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool, nch: usize) !void {
         b.add(@as(i32, @intCast(chunks)));
         b.add(dr.gtk + (e.share.rank * nw) * 4);
         try go(dr.k.top16_merge, .{ .x = @intCast(m_out) }, 256, e, &b);
-        if (compact and rank0) {
+        if (compact and (dr.world > 1 or rank0)) {
+            const nw128 = S * df.RERANK_POS * df.RERANK_CW;
             var c128: cuda.Args = .{};
             c128.add(dr.pv);
             c128.add(dr.pi);
             c128.add(@as(i32, @intCast(chunks)));
-            c128.add(dr.gtk128);
+            c128.add(dr.gtk128 + (e.share.rank * nw128) * 4);
             try go(dr.k.top128_merge, .{ .x = @intCast(S * df.RERANK_POS) }, 512, e, &c128);
+            if (dr.world > 1) try gather(e, dr.gtk128, nw128 * 4);
         }
     }
     try gather(e, dr.gtk, nw * 4);

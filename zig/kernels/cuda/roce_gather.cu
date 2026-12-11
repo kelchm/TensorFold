@@ -87,8 +87,9 @@ extern "C" __global__ void __launch_bounds__(512) roce_gather(
     __syncthreads();
     if (ld_relaxed_gpu(counters + K_POISON) == 0u) {  // 4. every shard in rank order: this one from in, each peer's from its slot
         uint4* own_out = out + (long long)rank * packs;
+        const bool copy_own = (own_out != in);
         for (int i = at; i < packs; i += stride) {
-            own_out[i] = in[i];
+            if (copy_own) own_out[i] = in[i];
             for (int p = 0; p < peers; ++p) {
                 const int r = p < rank ? p : p + 1;
                 const uint4* theirs = reinterpret_cast<const uint4*>(recv + ((long long)slot * peers + p) * slot_bytes);

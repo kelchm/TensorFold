@@ -391,6 +391,18 @@ extern "C" __global__ void df_sumn(const float* __restrict__ g, __nv_bfloat16* _
     }
 }
 
+// The Q4 split down's bf16 partials g[world][R][D] summed in fp32 in rank order into bf16 out[R][D] (grid (R, D / 1024)).
+extern "C" __global__ void df_sumn_bf16(const __nv_bfloat16* __restrict__ g, __nv_bfloat16* __restrict__ out, int R, int world) {
+    glm_pdl::enter();
+    const long long r = blockIdx.x;
+    for (int c = blockIdx.y * 1024 + threadIdx.x; c < (blockIdx.y + 1) * 1024; c += blockDim.x) {
+        const long long i = r * D + c;
+        float s = bf(g[i]);
+        for (int k = 1; k < world; ++k) s += bf(g[(long long)k * R * D + i]);
+        out[i] = tobf(s);
+    }
+}
+
 // A rank's 16 largest logits a head row as global ids and fp32 values: per-chunk part, then merge; ties keep low id.
 namespace {
 constexpr int CHUNK_COLS = 4096;

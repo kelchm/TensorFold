@@ -517,35 +517,43 @@ pub const Engine = struct {
         try f.run(@ptrCast(ids));
         if (e.drafter) |dr| try dr.noteVerify(e.slot, 0, ids.len, at, true);
         e.cur.rows_at = e.bd.fnormed;
-        if (@import("dflash_select.zig").maxCoupleOn() and !e.structured and e.spans.len == 1 and e.cur.sampling != null and e.drafter != null and bits == 0) {
-            const dr = e.drafter.?;
-            var dists: [fw.window_rows]sampler.DraftDist = @splat(.{});
-            var any_mc = false;
-            var all_matched = true;
-            for (0..ids.len - 1) |r| {
-                const d = dr.draftDistFor(e.slot, @intCast(at), ids[0], r);
-                if (d.n > 0 and d.draft_id == ids[r + 1]) {
-                    dists[r] = d;
-                    any_mc = true;
-                } else {
-                    all_matched = false;
-                    break;
-                }
-            }
-            // Exact bonus-row & W=1 coupling: couple row ids.len - 1 with pending draft d_{ids.len - 1}
-            // so Layer-0 u_acc width decisions execute the identical coupled test on stopped and continued branches.
-            if (all_matched and ids.len - 1 < dflash.BLOCK - 1) {
-                const d_bonus = dr.draftDistFor(e.slot, @intCast(at), ids[0], ids.len - 1);
-                if (d_bonus.n > 0) {
-                    dists[ids.len - 1] = d_bonus;
-                    any_mc = true;
-                }
-            }
-            if (any_mc) {
-                try e.smp.drawAtMc(e.stream, e.bd.logits, ids.len, at + 1, sampler.rule(e.cur.sampling.?), dists[0..ids.len], out);
-                try e.checkGathers();
+        if (@import("dflash_select.zig").maxCoupleOn() and !e.structured and e.cur.sampling != null and e.drafter != null and bits == 0) {
+            const logits_ptr: u64 = if (e.spans.len == 1) e.bd.logits else blk: {
+                try e.smp.gatherRoce(e.stream, e.group, e.exchange(), e.spans, &.{.{ .rank = e.share.rank, .logits = e.bd.logits }}, ids.len, e.smp.stage.ptr, e.smp.full.ptr, e.share.rank == 0);
+                break :blk e.smp.full.ptr;
+            };
+            if (e.spans.len > 1 and e.share.rank != 0) {
+                @memset(out[0..ids.len], 0);
             } else {
-                try e.draw(e.bd.logits, ids.len, at + 1, bits, out);
+                const dr = e.drafter.?;
+                var dists: [fw.window_rows]sampler.DraftDist = @splat(.{});
+                var any_mc = false;
+                var all_matched = true;
+                for (0..ids.len - 1) |r| {
+                    const d = dr.draftDistFor(e.slot, @intCast(at), ids[0], r);
+                    if (d.n > 0 and d.draft_id == ids[r + 1]) {
+                        dists[r] = d;
+                        any_mc = true;
+                    } else {
+                        all_matched = false;
+                        break;
+                    }
+                }
+                // Exact bonus-row & W=1 coupling: couple row ids.len - 1 with pending draft d_{ids.len - 1}
+                // so Layer-0 u_acc width decisions execute the identical coupled test on stopped and continued branches.
+                if (all_matched and ids.len - 1 < dflash.BLOCK - 1) {
+                    const d_bonus = dr.draftDistFor(e.slot, @intCast(at), ids[0], ids.len - 1);
+                    if (d_bonus.n > 0) {
+                        dists[ids.len - 1] = d_bonus;
+                        any_mc = true;
+                    }
+                }
+                if (any_mc) {
+                    try e.smp.drawAtMc(e.stream, logits_ptr, ids.len, at + 1, sampler.rule(e.cur.sampling.?), dists[0..ids.len], out);
+                } else {
+                    try e.smp.drawAt(e.stream, logits_ptr, ids.len, at + 1, sampler.rule(e.cur.sampling.?), out);
+                }
+                try e.checkGathers();
             }
         } else {
             try e.draw(e.bd.logits, ids.len, at + 1, bits, out);
@@ -576,10 +584,11 @@ pub const Engine = struct {
         try f.run(@ptrCast(ids[0..rows]));
         if (e.drafter) |dr| for (parts, segs[0..parts.len], 0..) |p, g, i| try dr.noteVerify(p.slot, g.row0, g.rows, g.st.pos, i == 0);
         var all_greedy = !e.structured;
-        var all_sampled = !e.structured and e.spans.len == 1 and parts.len <= 16;
+        var all_sampled = !e.structured and parts.len <= 16 and rows <= e.smp.rows;
         for (parts) |p| {
             const has_s = e.seqs.items[p.slot].?.sampling != null;
             if (has_s) all_greedy = false else all_sampled = false;
+            if (p.bits != 0) all_sampled = false;
         }
         if (all_greedy) {
             var all_out: [shared_rows]u32 = undefined;
@@ -590,48 +599,60 @@ pub const Engine = struct {
                 @memcpy(p.out, all_out[g.row0..][0..g.rows]);
             }
         } else if (all_sampled) {
-            var batch: [16]sampler.Sampler.BatchPart = undefined;
-            for (parts, segs[0..parts.len], 0..) |p, g, i| {
-                batch[i] = .{ .row0 = g.row0, .rows = g.rows, .first = g.st.pos + 1, .rule = sampler.rule(e.seqs.items[p.slot].?.sampling.?) };
-            }
-            var all_out: [shared_rows]u32 = undefined;
-            if (@import("dflash_select.zig").maxCoupleOn() and e.drafter != null) {
-                const dr = e.drafter.?;
-                var dists: [shared_rows]sampler.DraftDist = @splat(.{});
-                var any_mc = false;
+            const logits_ptr: u64 = if (e.spans.len == 1) b.logits else blk: {
+                try e.smp.gatherRoce(e.stream, e.group, e.exchange(), e.spans, &.{.{ .rank = e.share.rank, .logits = b.logits }}, rows, e.smp.stage.ptr, e.smp.full.ptr, e.share.rank == 0);
+                break :blk e.smp.full.ptr;
+            };
+            if (e.spans.len > 1 and e.share.rank != 0) {
                 for (parts, segs[0..parts.len]) |p, g| {
-                    var all_matched = true;
-                    for (0..p.ids.len - 1) |r| {
-                        const d = dr.draftDistFor(p.slot, @intCast(g.st.pos), p.ids[0], r);
-                        if (d.n > 0 and d.draft_id == p.ids[r + 1]) {
-                            dists[g.row0 + r] = d;
-                            any_mc = true;
-                        } else {
-                            all_matched = false;
-                            break;
-                        }
-                    }
-                    if (all_matched and p.ids.len - 1 < dflash.BLOCK - 1) {
-                        const d_bonus = dr.draftDistFor(p.slot, @intCast(g.st.pos), p.ids[0], p.ids.len - 1);
-                        if (d_bonus.n > 0) {
-                            dists[g.row0 + p.ids.len - 1] = d_bonus;
-                            any_mc = true;
-                        }
-                    }
-                }
-                if (any_mc) {
-                    try e.smp.drawBatchMc(e.stream, b.logits, rows, batch[0..parts.len], dists[0..rows], all_out[0..rows]);
-                } else {
-                    try e.smp.drawBatch(e.stream, b.logits, rows, batch[0..parts.len], all_out[0..rows]);
+                    try e.bind(p.slot);
+                    e.cur.rows_at = b.fnormed + g.row0 * e.c.hidden * 2;
+                    @memset(p.out, 0);
                 }
             } else {
-                try e.smp.drawBatch(e.stream, b.logits, rows, batch[0..parts.len], all_out[0..rows]);
-            }
-            try e.checkGathers();
-            for (parts, segs[0..parts.len]) |p, g| {
-                try e.bind(p.slot);
-                e.cur.rows_at = b.fnormed + g.row0 * e.c.hidden * 2;
-                @memcpy(p.out, all_out[g.row0..][0..g.rows]);
+                var batch: [16]sampler.Sampler.BatchPart = undefined;
+                for (parts, segs[0..parts.len], 0..) |p, g, i| {
+                    batch[i] = .{ .row0 = g.row0, .rows = g.rows, .first = g.st.pos + 1, .rule = sampler.rule(e.seqs.items[p.slot].?.sampling.?) };
+                }
+                var all_out: [shared_rows]u32 = undefined;
+                if (@import("dflash_select.zig").maxCoupleOn() and e.drafter != null) {
+                    const dr = e.drafter.?;
+                    var dists: [shared_rows]sampler.DraftDist = @splat(.{});
+                    var any_mc = false;
+                    for (parts, segs[0..parts.len]) |p, g| {
+                        var all_matched = true;
+                        for (0..p.ids.len - 1) |r| {
+                            const d = dr.draftDistFor(p.slot, @intCast(g.st.pos), p.ids[0], r);
+                            if (d.n > 0 and d.draft_id == p.ids[r + 1]) {
+                                dists[g.row0 + r] = d;
+                                any_mc = true;
+                            } else {
+                                all_matched = false;
+                                break;
+                            }
+                        }
+                        if (all_matched and p.ids.len - 1 < dflash.BLOCK - 1) {
+                            const d_bonus = dr.draftDistFor(p.slot, @intCast(g.st.pos), p.ids[0], p.ids.len - 1);
+                            if (d_bonus.n > 0) {
+                                dists[g.row0 + p.ids.len - 1] = d_bonus;
+                                any_mc = true;
+                            }
+                        }
+                    }
+                    if (any_mc) {
+                        try e.smp.drawBatchMc(e.stream, logits_ptr, rows, batch[0..parts.len], dists[0..rows], all_out[0..rows]);
+                    } else {
+                        try e.smp.drawBatch(e.stream, logits_ptr, rows, batch[0..parts.len], all_out[0..rows]);
+                    }
+                } else {
+                    try e.smp.drawBatch(e.stream, logits_ptr, rows, batch[0..parts.len], all_out[0..rows]);
+                }
+                try e.checkGathers();
+                for (parts, segs[0..parts.len]) |p, g| {
+                    try e.bind(p.slot);
+                    e.cur.rows_at = b.fnormed + g.row0 * e.c.hidden * 2;
+                    @memcpy(p.out, all_out[g.row0..][0..g.rows]);
+                }
             }
         } else {
             for (parts, segs[0..parts.len]) |p, g| {
