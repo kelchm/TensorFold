@@ -12,6 +12,7 @@ pub const Options = struct {
     mb: u32 = 12, // TF_GLM_L2PF_MB: a site's budget in MiB
     ctas: u32 = 2, // TF_GLM_L2PF_CTAS: the CTAs a site's prefetch spreads over
     pace_gbps: u32 = 150, // TF_GLM_L2PF_PACE_GBPS: the sites beside a gather read at this rate (0: unpaced)
+    sites: u8 = 0b111, // TF_GLM_L2PF_SITES: bitmask of enabled sites (bit 0=n, bit 1=f, bit 2=o)
 
     pub fn read(get: *const fn ([:0]const u8) ?[]const u8, problem: *[]const u8) !Options {
         var o: Options = .{};
@@ -36,6 +37,19 @@ pub const Options = struct {
             }
             @field(o, k[1]) = n.?;
         };
+        if (get("TF_GLM_L2PF_SITES")) |s| {
+            var mask: u8 = 0;
+            for (s) |ch| switch (ch) {
+                'n' => mask |= 1 << 0,
+                'f' => mask |= 1 << 1,
+                'o' => mask |= 1 << 2,
+                else => {
+                    problem.* = "TF_GLM_L2PF_SITES: subset of n, f, o";
+                    return error.BadSetting;
+                },
+            };
+            o.sites = mask;
+        }
         return o;
     }
 
@@ -216,6 +230,7 @@ pub const L2pf = struct {
 
     /// Site `site` of layer `j` read into L2 on the side stream from this point of `main` on.
     pub fn fork(p: *const L2pf, main: cuda.Stream, j: usize, site: Site) !void {
+        if ((p.o.sites & (@as(u8, 1) << @intFromEnum(site))) == 0) return;
         if (j * 3 >= p.spans.len) return;
         const sp = p.spans[j * 3 + @backingInt(site)];
         if (sp.rows == 0) return;

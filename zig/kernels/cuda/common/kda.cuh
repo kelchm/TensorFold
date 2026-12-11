@@ -306,22 +306,24 @@ __device__ __forceinline__ void step_kernel_body(
     __shared__ __align__(16) float qt[TR][DK];
     __shared__ __align__(16) float gt[TR][DK];
     __shared__ __align__(16) float vt[TR][VR];
+    __shared__ __align__(16) __nv_bfloat16 yt[TR][VR];
     __shared__ float bt[TR];
     float s[4][4];
     const size_t sbase = (size_t)h * DV * DK;
 #pragma unroll
-    for (int j = 0; j < 4; ++j)
-#pragma unroll
-        for (int i = 0; i < 4; ++i) s[j][i] = state_in[sbase + (size_t)(warp * 4 + j) * DK + lane * 4 + i];
+    for (int j = 0; j < 4; ++j) {
+        const float4 sv = *reinterpret_cast<const float4*>(state_in + sbase + (size_t)(warp * 4 + j) * DK + lane * 4);
+        s[j][0] = sv.x; s[j][1] = sv.y; s[j][2] = sv.z; s[j][3] = sv.w;
+    }
     for (int r0 = 0; r0 < rows; r0 += TR) {
         const int n = rows - r0 < TR ? rows - r0 : TR;
         __syncthreads();
-        for (int x = threadIdx.x; x < n * DK; x += NT) {
-            const int rr = x / DK, c = x % DK;
-            const size_t base = ((size_t)(r0 + rr) * H + h) * DK + c;
-            kt[rr][c] = k_save[base];
-            qt[rr][c] = q_in[base];
-            gt[rr][c] = g_save[base];
+        for (int x = threadIdx.x; x < n * (DK / 4); x += NT) {
+            const int rr = x / (DK / 4), c4 = x % (DK / 4);
+            const size_t base = ((size_t)(r0 + rr) * H + h) * DK + c4 * 4;
+            reinterpret_cast<float4*>(kt[rr])[c4] = *reinterpret_cast<const float4*>(k_save + base);
+            reinterpret_cast<float4*>(qt[rr])[c4] = *reinterpret_cast<const float4*>(q_in + base);
+            reinterpret_cast<float4*>(gt[rr])[c4] = *reinterpret_cast<const float4*>(g_save + base);
         }
         for (int x = threadIdx.x; x < n * VR; x += NT) {
             const int rr = x / VR, c = x % VR;
@@ -346,15 +348,21 @@ __device__ __forceinline__ void step_kernel_body(
                 part[j] = o;
             }
             const float o = warp_sum4(part, lane);                                // read-out lane >> 3
-            if ((lane & 7) == 0)
-                y_out[((size_t)(r0 + rr) * H + h) * DV + warp * 4 + (lane >> 3)] = __float2bfloat16_rn(o);
+            if ((lane & 7) == 0) yt[rr][lw * 4 + (lane >> 3)] = __float2bfloat16_rn(o);
+        }
+        __syncthreads();
+        // Coalesced 8-byte (4x bf16) stores of y_out instead of scattered 2-byte stores per row
+        for (int x = threadIdx.x; x < n * (VR / 4); x += NT) {
+            const int rr = x / (VR / 4), c4 = x % (VR / 4);
+            *reinterpret_cast<uint2*>(y_out + ((size_t)(r0 + rr) * H + h) * DV + v0 + c4 * 4) =
+                reinterpret_cast<const uint2*>(yt[rr])[c4];
         }
     }
     if (state_out != nullptr) {
 #pragma unroll
         for (int j = 0; j < 4; ++j)
-#pragma unroll
-            for (int i = 0; i < 4; ++i) state_out[sbase + (size_t)(warp * 4 + j) * DK + lane * 4 + i] = s[j][i];
+            *reinterpret_cast<float4*>(state_out + sbase + (size_t)(warp * 4 + j) * DK + lane * 4) =
+                make_float4(s[j][0], s[j][1], s[j][2], s[j][3]);
     }
 }
 

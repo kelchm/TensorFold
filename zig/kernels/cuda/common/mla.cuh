@@ -105,14 +105,22 @@ __device__ void chunks_wide(const __nv_bfloat16* qa, const __nv_bfloat16* lc, co
         } else {
           row_scale = ok ? scales8[src] : 1.0f;
         }
+        const uint2 raw = ok ? *reinterpret_cast<const uint2*>(code_base + code_row * LW + u * 8) : make_uint2(0u, 0u);
+        uint4 out_vec;
+        __nv_bfloat162* out2 = reinterpret_cast<__nv_bfloat162*>(&out_vec);
+        const uint16_t pairs[4] = {
+            static_cast<uint16_t>(raw.x & 0xffffu),
+            static_cast<uint16_t>(raw.x >> 16),
+            static_cast<uint16_t>(raw.y & 0xffffu),
+            static_cast<uint16_t>(raw.y >> 16),
+        };
 #pragma unroll
-        for (int j = 0; j < 8; j += 2) {
-          const uint16_t bits = ok ? (uint16_t)code_base[code_row * LW + u * 8 + j] |
-                                        ((uint16_t)code_base[code_row * LW + u * 8 + j + 1] << 8) : 0;
-          const float2 v = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(bits, __NV_E4M3)));
-          dst[wide(key, u) + j] = __float2bfloat16_rn(__fmul_rn(v.x, row_scale));
-          dst[wide(key, u) + j + 1] = __float2bfloat16_rn(__fmul_rn(v.y, row_scale));
+        for (int p = 0; p < 4; ++p) {
+          const float2 v = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(pairs[p], __NV_E4M3)));
+          out2[p] = __halves2bfloat162(__float2bfloat16_rn(__fmul_rn(v.x, row_scale)),
+                                       __float2bfloat16_rn(__fmul_rn(v.y, row_scale)));
         }
+        *reinterpret_cast<uint4*>(dst + wide(key, u)) = out_vec;
       } else {
         cp16(dst + wide<KW>(key, u), keys_at + src * KW + u * 8, ok);
       }

@@ -535,10 +535,29 @@ pub const Engine = struct {
         const f: fw.Forward = .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = &one, .exchange = e.exchange(), .pieces = null, .split = e.settings.split, .ring = e.settings.ring, .kda_wide = e.settings.kda_wide, .taps = if (e.drafter) |dr| dr.taps(false) else null, .l2pf = if (e.l2pf) |*p| p else null, .kv = e.kvCtx() };
         try f.run(@ptrCast(ids[0..rows]));
         if (e.drafter) |dr| for (parts, segs[0..parts.len], 0..) |p, g, i| try dr.noteVerify(p.slot, g.row0, g.rows, g.st.pos, i == 0);
-        for (parts, segs[0..parts.len]) |p, g| {
-            try e.bind(p.slot);
-            e.cur.rows_at = b.fnormed + g.row0 * e.c.hidden * 2;
-            try e.draw(b.logits + g.row0 * e.share.vocab.len() * 2, g.rows, g.st.pos + 1, p.bits, p.out);
+        var all_greedy = !e.structured;
+        if (all_greedy) {
+            for (parts) |p| {
+                if (e.seqs.items[p.slot].?.sampling != null) {
+                    all_greedy = false;
+                    break;
+                }
+            }
+        }
+        if (all_greedy) {
+            var all_out: [shared_rows]u32 = undefined;
+            try @import("cuda_engine_pick.zig").greedyRows(e, b.logits, rows, all_out[0..rows]);
+            for (parts, segs[0..parts.len]) |p, g| {
+                try e.bind(p.slot);
+                e.cur.rows_at = b.fnormed + g.row0 * e.c.hidden * 2;
+                @memcpy(p.out, all_out[g.row0..][0..g.rows]);
+            }
+        } else {
+            for (parts, segs[0..parts.len]) |p, g| {
+                try e.bind(p.slot);
+                e.cur.rows_at = b.fnormed + g.row0 * e.c.hidden * 2;
+                try e.draw(b.logits + g.row0 * e.share.vocab.len() * 2, g.rows, g.st.pos + 1, p.bits, p.out);
+            }
         }
     }
 
