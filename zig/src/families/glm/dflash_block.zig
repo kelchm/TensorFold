@@ -150,7 +150,11 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool, nch: usize) !void {
             a.add(df.SCALE);
             for ([_]u64{ dr.pm, dr.pl, dr.pacc }) |p| a.add(p);
             a.add(@as(i32, @intCast(nch)));
-            try go(dr.k.attn_part, .{ .x = @intCast(S), .y = 8, .z = @intCast(nch) }, 256, e, &a);
+            if (df.attnTcOn()) {
+                try go(dr.k.attn_part_tc, .{ .x = @intCast(S), .y = 8, .z = @intCast(nch) }, 64, e, &a);
+            } else {
+                try go(dr.k.attn_part, .{ .x = @intCast(S), .y = 8, .z = @intCast(nch) }, 256, e, &a);
+            }
             var b: cuda.Args = .{};
             for ([_]u64{ dr.pm, dr.pl, dr.pacc, dr.att }) |p| b.add(p);
             b.add(if (l.o == .q4) dr.gs else @as(u64, 0));

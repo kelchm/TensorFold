@@ -54,6 +54,15 @@ pub fn confidenceFor(world: usize) !f64 {
     return confidence();
 }
 
+var attn_tc_mode: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=off, 2=on
+pub fn attnTcOn() bool {
+    const v = attn_tc_mode.load(.monotonic);
+    if (v != 0) return v == 2;
+    const mode: u8 = if (std.c.getenv("TF_GLM_DF_ATTN_TC")) |s| (if (s[0] == '0') 1 else 2) else 2;
+    attn_tc_mode.store(mode, .monotonic);
+    return mode == 2;
+}
+
 /// The drafter MLP split: two ranks as before; three or more only with `wide` (TF_ROCE=1) and 256-aligned shares of FF.
 pub const MlpSplit = struct { split: bool, ff: usize };
 pub fn mlpSplit(world: usize, wide: bool) MlpSplit {
@@ -77,6 +86,7 @@ pub const Kernels = struct {
     swiglu: cuda.Function,
     attn: cuda.Function,
     attn_part: cuda.Function,
+    attn_part_tc: cuda.Function,
     attn_merge: cuda.Function,
     sumn: cuda.Function, // the split down's fp32 partials of every rank summed in rank order
     sumn_bf16: cuda.Function, // the Q4 split down's bf16 partials of every rank summed in rank order
@@ -397,9 +407,14 @@ pub const Drafter = struct {
                 dr.h_bpos[i * BLOCK + t] = @intCast(q.pos + @as(i64, @intCast(t)));
             }
         }
-        // SM-aware chunk cap for 8 KiB cp.async df_attn_part: preserve short-context max_ch (max_t<=768), scale up at long context.
+        // SM-aware chunk cap: BF16-TC df_attn_part_tc peaks at nch<=8 (S=1) and nch<=4 (S>=2) to keep df_attn_merge lean.
         const long_ctx = max_t > 768;
-        const max_ch: usize = if (S == 1) (if (long_ctx) 12 else 6) else @max(@as(usize, 1), @min(CH, ((if (long_ctx) @as(usize, 384) else 96) + S * 8 - 1) / (S * 8)));
+        const max_ch: usize = if (attnTcOn())
+            (if (S == 1) (if (long_ctx) @as(usize, 8) else 6) else 4)
+        else if (S == 1)
+            (if (long_ctx) 12 else 6)
+        else
+            @max(@as(usize, 1), @min(CH, ((if (long_ctx) @as(usize, 384) else 96) + S * 8 - 1) / (S * 8)));
         const nch: usize = std.math.clamp((max_t + 127) / 128, 1, max_ch);
         const M = S * BLOCK;
         if (dr.hbuf) |hb| {

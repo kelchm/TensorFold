@@ -147,12 +147,22 @@ pub fn planOf(w: Weight) struct { sk: u32, wk: u32 } {
         // GB10 (48 SMs): 128-block target keeps NB=32 (kda.o, mla.o, indexer.wq_b) at sk=4;
         // 4 warps on all NB>=64 (kda.qkv 192 CTAs = 4 CTAs/SM exact wave fill, mla.q_b, lm_head);
         // sk=4, wk=4 on NB=16 K=4096 (grouped shared.gu: 128 CTAs total) halves z traffic vs sk=8 while saturating all 48 SMs;
-        // TP=2 shapes: shared.down (K=768, N=4096, NB=32) uses sk=3 (96 CTAs vs 32 CTAs, -20%),
-        // and dsa.q_b (K=2048, N=8192, NB=64) uses sk=2 (128 CTAs vs 64 CTAs, -25%).
+        // TP=2 shapes: shared.down (K=1024, N=4096 -> sk=4 128 CTAs; K=768 -> sk=3),
+        // dsa.q_b (K=1536, N=8192 -> sk=3 192 CTAs = 4.0 waves; K=2048 -> sk=2),
+        // and indexer.wq_b (K=1536, N=4096 -> sk=4 128 CTAs).
         var p = plan(w.k, w.n, 128, 8);
         const nb = w.n / 128;
         if (w.k == 768 and w.n == 4096) {
             p.sk = 3;
+            p.wk = 4;
+        } else if (w.k == 1024 and w.n == 4096) {
+            p.sk = 4;
+            p.wk = 4;
+        } else if (w.k == 1536 and w.n == 8192) {
+            p.sk = 3;
+            p.wk = 4;
+        } else if (w.k == 1536 and w.n == 4096) {
+            p.sk = 4;
             p.wk = 4;
         } else if (w.k == 2048 and w.n == 8192) {
             p.sk = 2;
