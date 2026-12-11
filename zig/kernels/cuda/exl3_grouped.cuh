@@ -95,24 +95,21 @@ __device__ __forceinline__ void warp_tiles(const uint32_t* T, int ntiles, int kt
                 __syncwarp();
             }
         } else {
-            // K2 == 6: 8 tiles * 24 u32 = 192 u32 = 96 uint2 (three 8B coalesced loads per lane)
-            uint2 nx2[3] = {make_uint2(0u, 0u), make_uint2(0u, 0u), make_uint2(0u, 0u)};
+            // K2 == 6: 8 tiles * 24 u32 = 192 u32 = 48 uint4 (16B coalesced loads: lane 0..31 + lane 0..15)
+            uint4 nx0 = make_uint4(0u, 0u, 0u, 0u), nx1 = make_uint4(0u, 0u, 0u, 0u);
             if (nkt > 0) {
-                const uint2* p0 = reinterpret_cast<const uint2*>(tb);
-                nx2[0] = tf_common::ld_nc2(p0 + lane);
-                nx2[1] = tf_common::ld_nc2(p0 + 32 + lane);
-                nx2[2] = tf_common::ld_nc2(p0 + 64 + lane);
+                const uint4* p0 = reinterpret_cast<const uint4*>(tb);
+                nx0 = tf_common::ld_nc(p0 + lane);
+                if (lane < 16) nx1 = tf_common::ld_nc(p0 + 32 + lane);
             }
             for (int i = 0; i < nkt; ++i) {
-                uint2* dst = reinterpret_cast<uint2*>(wsh);
-                dst[lane] = nx2[0];
-                dst[32 + lane] = nx2[1];
-                dst[64 + lane] = nx2[2];
+                uint4* dst = reinterpret_cast<uint4*>(wsh);
+                dst[lane] = nx0;
+                if (lane < 16) dst[32 + lane] = nx1;
                 if (i + 1 < nkt) {
-                    const uint2* pn = reinterpret_cast<const uint2*>(tb + (size_t)(i + 1) * kstride);
-                    nx2[0] = tf_common::ld_nc2(pn + lane);
-                    nx2[1] = tf_common::ld_nc2(pn + 32 + lane);
-                    nx2[2] = tf_common::ld_nc2(pn + 64 + lane);
+                    const uint4* pn = reinterpret_cast<const uint4*>(tb + (size_t)(i + 1) * kstride);
+                    nx0 = tf_common::ld_nc(pn + lane);
+                    if (lane < 16) nx1 = tf_common::ld_nc(pn + 32 + lane);
                 }
                 __syncwarp();
                 const int k = (kt0 + i) * 16;
@@ -287,7 +284,8 @@ __device__ __forceinline__ void grouped_body(const ArgsT a, int u, int nblock, i
             const int rr = p / a.slots, s_idx = p % a.slots;
             const int col = nt0 * 16 + lane * 4;
             float* dst = a.y_out + ((size_t)rr * a.y_slot_stride + s_idx) * a.n + col;
-            const half* sv = a.svh_d + (size_t)e * a.n + col;
+            const uint2 sv2 = *reinterpret_cast<const uint2*>(a.svh_d + (size_t)e * a.n + col);
+            const half* sv = reinterpret_cast<const half*>(&sv2);
             *reinterpret_cast<float4*>(dst) = make_float4(
                 v[0] * HAD_SCALE * __half2float(sv[0]),
                 v[1] * HAD_SCALE * __half2float(sv[1]),

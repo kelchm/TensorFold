@@ -230,7 +230,8 @@ pub const Experts = struct {
         }.f;
         const ws = prompt.widths(l);
         const m8 = rows <= 8;
-        const gu_fixed = fixedFn(e, l.codebook, ws.gu, m8);
+        const gu_m8 = rows <= 4;
+        const gu_fixed = fixedFn(e, l.codebook, ws.gu, gu_m8);
         const dn_fixed = fixedFn(e, l.codebook, ws.d, m8);
         if (!l.shared_input or x_dtype != .bf16 or gu_fixed == null) return error.UnsupportedStrided;
 
@@ -277,7 +278,11 @@ pub const Experts = struct {
         g.add(@as(i32, 0));
         g.add(@as(i32, -1));
         g.add(i32d(slots));
-        try launch_.launch(gu_fixed.?, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(w / 128), .z = @intCast(2 * g_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = e.pdl }, s, &g);
+        const gu_grid: launch_.Dim3 = if (gu_m8)
+            .{ .x = @intCast(maxu), .y = @intCast(w / 128), .z = @intCast(2 * g_sk * mt) }
+        else
+            .{ .x = @intCast(w / 128), .y = @intCast(2 * g_sk * mt), .z = @intCast(maxu) };
+        try launch_.launch(gu_fixed.?, .{ .grid = gu_grid, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = e.pdl }, s, &g);
 
         var ep: launch_.Args = .{};
         ep.add(sc.z);
@@ -336,11 +341,15 @@ pub const Experts = struct {
             dn.add(y_out);
             dn.add(i32d(y_slot_stride));
             dn.add(@as(i32, 0));
-            return launch_.launch(f, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / 128), .z = @intCast(mt) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = e.pdl }, s, &dn);
+            return launch_.launch(f, .{ .grid = .{ .x = @intCast(d / 128), .y = @intCast(maxu), .z = @intCast(mt) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = e.pdl }, s, &dn);
         }
         if (dn_fixed) |f| {
             dn.add(@as(i32, 1));
-            try launch_.launch(f, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / 128), .z = @intCast(d_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = e.pdl }, s, &dn);
+            const dn_grid: launch_.Dim3 = if (m8)
+                .{ .x = @intCast(maxu), .y = @intCast(d / 128), .z = @intCast(d_sk * mt) }
+            else
+                .{ .x = @intCast(d / 128), .y = @intCast(d_sk * mt), .z = @intCast(maxu) };
+            try launch_.launch(f, .{ .grid = dn_grid, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = e.pdl }, s, &dn);
         } else {
             try launch_.launch(e.grouped[@backingInt(l.codebook)], .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / 128), .z = @intCast(d_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
         }
@@ -396,7 +405,8 @@ pub const Experts = struct {
         }.f;
         const ws = prompt.widths(l);
         const m8 = rows <= 8;
-        const gu_fixed = fixedFn(e, l.codebook, ws.gu, m8);
+        const gu_m8 = rows <= 4;
+        const gu_fixed = fixedFn(e, l.codebook, ws.gu, gu_m8);
         const dn_fixed = fixedFn(e, l.codebook, ws.d, m8);
         const shared_rot = l.shared_input and x_dtype == .bf16 and gu_fixed != null;
 
@@ -459,7 +469,11 @@ pub const Experts = struct {
         g.add(@as(i32, -1));
         if (gu_fixed) |f| {
             g.add(i32d(if (shared_rot) slots else 1));
-            try launch_.launch(f, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(w / 128), .z = @intCast(2 * g_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &g);
+            const gu_grid: launch_.Dim3 = if (gu_m8)
+                .{ .x = @intCast(maxu), .y = @intCast(w / 128), .z = @intCast(2 * g_sk * mt) }
+            else
+                .{ .x = @intCast(w / 128), .y = @intCast(2 * g_sk * mt), .z = @intCast(maxu) };
+            try launch_.launch(f, .{ .grid = gu_grid, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &g);
         } else {
             try launch_.launch(e.grouped[@backingInt(l.codebook)], .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(w / 128), .z = @intCast(2 * g_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &g);
         }
@@ -503,7 +517,11 @@ pub const Experts = struct {
         dn.add(@as(i32, -1));
         if (dn_fixed) |f| {
             dn.add(@as(i32, 1));
-            try launch_.launch(f, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / 128), .z = @intCast(d_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
+            const dn_grid: launch_.Dim3 = if (m8)
+                .{ .x = @intCast(maxu), .y = @intCast(d / 128), .z = @intCast(d_sk * mt) }
+            else
+                .{ .x = @intCast(d / 128), .y = @intCast(d_sk * mt), .z = @intCast(maxu) };
+            try launch_.launch(f, .{ .grid = dn_grid, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
         } else {
             try launch_.launch(e.grouped[@backingInt(l.codebook)], .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / 128), .z = @intCast(d_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
         }

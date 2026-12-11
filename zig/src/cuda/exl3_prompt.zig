@@ -53,10 +53,13 @@ pub fn scratch(base: u64, l: ex.Layer, rows: usize, slots: usize) !Scratch {
     _ = std.math.add(u64, base, total) catch return error.Exl3Shape;
     return .{ .xg = base, .xu = if (l.shared_input) base else base + ns[0], .xd = base + ns[0] + ns[1], .rows = rows, .slots = slots };
 }
-fn go(f: Function, s: Stream, grid: [3]usize, threads: u32, pdl: bool, values: anytype) !void {
+fn goSmem(f: Function, s: Stream, grid: [3]usize, threads: u32, shared: u32, pdl: bool, values: anytype) !void {
     var args: launch.Args = .{};
     inline for (values) |v| args.add(v);
-    try launch.launch(f, .{ .grid = .{ .x = @intCast(grid[0]), .y = @intCast(grid[1]), .z = @intCast(grid[2]) }, .block = .{ .x = threads }, .pdl = pdl }, s, &args);
+    try launch.launch(f, .{ .grid = .{ .x = @intCast(grid[0]), .y = @intCast(grid[1]), .z = @intCast(grid[2]) }, .block = .{ .x = threads }, .shared = shared, .pdl = pdl }, s, &args);
+}
+fn go(f: Function, s: Stream, grid: [3]usize, threads: u32, pdl: bool, values: anytype) !void {
+    return goSmem(f, s, grid, threads, 0, pdl, values);
 }
 fn i(n: usize) i32 {
     return @intCast(n);
@@ -67,16 +70,20 @@ pub const Kernels = struct {
     down: Function, // 4-bit down
     gateup_k6: Function, // 3-bit gate and up, gateup's arguments
     down_k6: Function, // 3-bit down, down's arguments
-    gateup_k4: Function, // 2-bit gate and up, gateup's arguments
+    down_k6_m1: Function, // 3-bit down (128 cols/CTA, MT_W=1, TBK=64)
+    gateup_k4: Function, // 2-bit gate and up, gateup's arguments (49.2 KiB dynamic SMEM)
     down_k4: Function, // 2-bit down, down's arguments
     pub fn resolve(mod: Module) !Kernels {
+        const gu_k4 = try mod.function("tf_exl3_prompt_gu_k4");
+        try gu_k4.allowDynamicShared(49152);
         return .{
             .rotate = try mod.function("tf_exl3_prompt_rotate"),
             .gateup = try mod.function("tf_exl3_prompt_gu"),
             .down = try mod.function("tf_exl3_prompt_down"),
             .gateup_k6 = try mod.function("tf_exl3_prompt_gu_k6"),
             .down_k6 = try mod.function("tf_exl3_prompt_down_k6"),
-            .gateup_k4 = try mod.function("tf_exl3_prompt_gu_k4"),
+            .down_k6_m1 = try mod.function("tf_exl3_prompt_down_k6_m1"),
+            .gateup_k4 = gu_k4,
             .down_k4 = try mod.function("tf_exl3_prompt_down_k4"),
         };
     }
@@ -98,8 +105,13 @@ pub const Kernels = struct {
             try launch.launch(e.rot_in, .{ .grid = .{ .x = @intCast(pairs), .y = @intCast(l.dims / 128), .z = 2 }, .block = .{ .x = 32 } }, s, &args);
         }
         const items = grouped.maxItems(pairs, count, tile);
-        try go(if (w.gu == 4) k.gateup_k4 else if (w.gu == 6) k.gateup_k6 else k.gateup, s, .{ l.width / 128, items, 1 }, 256, e.pdl, .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id });
-        try go(if (w.d == 4) k.down_k4 else if (w.d == 6) k.down_k6 else k.down, s, .{ l.dims / 256, items, 1 }, 256, e.pdl, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, y, i(l.width), i(l.dims), skip_id });
+        const gu_smem: u32 = if (w.gu == 4) 49152 else 0;
+        try goSmem(if (w.gu == 4) k.gateup_k4 else if (w.gu == 6) k.gateup_k6 else k.gateup, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id });
+        if (w.d == 6 and (l.width & 63) == 0) {
+            try go(k.down_k6_m1, s, .{ l.dims / 128, items, 1 }, 256, e.pdl, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, y, i(l.width), i(l.dims), skip_id });
+        } else {
+            try go(if (w.d == 4) k.down_k4 else if (w.d == 6) k.down_k6 else k.down, s, .{ l.dims / 256, items, 1 }, 256, e.pdl, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, y, i(l.width), i(l.dims), skip_id });
+        }
     }
 };
 

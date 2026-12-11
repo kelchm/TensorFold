@@ -101,12 +101,14 @@ __device__ __forceinline__ uint32_t decode2(uint32_t s0, uint32_t s1) {
         if constexpr (CB == CB_MCG) {
             x0 = s0 * 0xCBAC1FEDu;
             x1 = s1 * 0xCBAC1FEDu;
+            asm("lop3.b32 %0, %1, 0x8FFF8FFF, 0x3B603B60, 0x6A;\n" : "=r"(x0) : "r"(x0));
+            asm("lop3.b32 %0, %1, 0x8FFF8FFF, 0x3B603B60, 0x6A;\n" : "=r"(x1) : "r"(x1));
         } else {
             x0 = s0 * 89226354u + 64248484u;
             x1 = s1 * 89226354u + 64248484u;
+            x0 = (x0 & 0x8FFF8FFFu) ^ 0x3B603B60u;
+            x1 = (x1 & 0x8FFF8FFFu) ^ 0x3B603B60u;
         }
-        x0 = (x0 & 0x8FFF8FFFu) ^ 0x3B603B60u;
-        x1 = (x1 & 0x8FFF8FFFu) ^ 0x3B603B60u;
         const uint32_t lo = __byte_perm(x0, x1, 0x5410);
         const uint32_t hi = __byte_perm(x0, x1, 0x7632);
         const half2 r = __hadd2(*reinterpret_cast<const half2*>(&lo), *reinterpret_cast<const half2*>(&hi));
