@@ -25,8 +25,15 @@ pub fn pairBody(a: *const Forward, b: *const Forward, ra: usize, rb: usize) !voi
             try glue.embedB16(f.set(), f.stream, r.b.ids, r.w.embed, r.b.x, R, c.hidden, c.hc);
         }
         if (f.images) |im| for (f.ranks) |r| try im.v.splice(f.stream, im.slot, r.st.pos, r.st.pos + R, r.b.x, c.hc);
-        n[i] = fw.ranges(R, f.pieces.?.count, &cuts[i]);
-        if (n[i] == 1 and !f.splits(R)) return error.BadPair; // run would take this chunk whole
+        if (f.splits(R)) {
+            // Paired chunks already overlap each chunk's side exchange with the twin's mixer/ffn,
+            // so a single split piece avoids 3x fillRows weight re-reads and 3x NCCL/glue launches.
+            cuts[i][0] = .{ 0, R };
+            n[i] = 1;
+        } else {
+            n[i] = fw.ranges(R, f.pieces.?.count, &cuts[i]);
+            if (n[i] == 1) return error.BadPair; // run would take this chunk whole
+        }
         for (f.ranks) |r| try f.pre(r, r.w.layers[0].attn_hc, r.w.layers[0].in_norm, R);
     }
     const layers = a.ranks[0].w.layers;

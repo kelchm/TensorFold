@@ -28,6 +28,9 @@ pub const Kernels = struct {
     step_wide: ?cuda.Function = null,
     step_wy16_out: ?cuda.Function = null,
     prep_wy16_out: ?cuda.Function = null,
+    prep_wy16_phase1: ?cuda.Function = null,
+    step_wy16_dv32: ?cuda.Function = null,
+    out_tile16: ?cuda.Function = null,
     step_lazy: ?cuda.Function = null,
     step_lazy_batched: ?cuda.Function = null,
     prep_batched: ?cuda.Function = null,
@@ -44,6 +47,9 @@ pub const Kernels = struct {
         k.prep_tile_wy = loadOptional(m, "tf_glm_kda_prep_tile_wy");
         k.step_wy16_out = loadOptional(m, "tf_glm_kda_step_wy16_out");
         k.prep_wy16_out = loadOptional(m, "tf_glm_kda_prep_wy16_out");
+        k.prep_wy16_phase1 = loadOptional(m, "tf_glm_kda_prep_wy16_phase1");
+        k.step_wy16_dv32 = loadOptional(m, "tf_glm_kda_step_wy16_dv32");
+        k.out_tile16 = loadOptional(m, "tf_glm_kda_out_tile16");
         k.step_lazy = loadOptional(m, "tf_glm_kda_step_lazy");
         k.step_lazy_batched = loadOptional(m, "tf_glm_kda_step_lazy_batched");
         k.prep_batched = loadOptional(m, "tf_glm_kda_prep_batched");
@@ -67,6 +73,10 @@ pub const Kernels = struct {
 
     pub fn wyReady(ks: *const Kernels) bool {
         return ks.prep_tile_wy != null and ks.step_wy16_out != null and kdaWyOn();
+    }
+
+    pub fn wySplitReady(ks: *const Kernels) bool {
+        return ks.prep_wy16_phase1 != null and ks.step_wy16_dv32 != null and ks.out_tile16 != null and kdaWyOn();
     }
 };
 
@@ -329,6 +339,46 @@ pub fn chain(ks: *const Kernels, stream: cuda.Stream, c: Chain, rows: usize, s: 
     const h: c_int = @intCast(c.heads);
     if (wide) |w| {
         const pdl = ks.pdl and rows < wide_rows; // a prompt chunk's chain launches plain: dependent, its first token comes later
+        if (rows >= 256 and (rows % 16) == 0 and c.heads <= 32 and ks.wySplitReady()) {
+            const nchunks = rows / 16;
+            const half_bytes = rows * c.heads * dk * 2;
+            const q_out = w.q;
+            const k_out = w.q + half_bytes;
+            const w_out = s.k;
+            const u_out = s.k + half_bytes;
+            const m_bytes = nchunks * c.heads * 16 * 16 * 2;
+            const m_out = s.g;
+            const g_last_out = s.g + m_bytes;
+            var p1: cuda.Args = .{};
+            p1.add(h);
+            p1.add(c.p);
+            p1.add(@as(c_int, @intCast(c.p_stride)));
+            p1.add(@as(c_int, @intCast(c.b_off)));
+            p1.add(c.a);
+            p1.add(@as(c_int, @intCast(c.a_stride)));
+            for ([_]u64{ c.conv_state, c.conv_w, c.a_log, c.dt_bias }) |v| p1.add(v);
+            p1.add(c.lower);
+            p1.add(@as(c_int, @intCast(rows)));
+            for ([_]u64{ q_out, k_out, w_out, u_out, m_out, g_last_out }) |v| p1.add(v);
+            try cuda.launch.launch(ks.prep_wy16_phase1.?, .{ .grid = .{ .x = @intCast(nchunks), .y = @intCast(c.heads) }, .block = .{ .x = 256 }, .pdl = pdl }, stream, &p1);
+            var p2: cuda.Args = .{};
+            p2.add(h);
+            for ([_]u64{ c.state_in, q_out, k_out, w_out, u_out, m_out, g_last_out }) |v| p2.add(v);
+            p2.add(@as(c_int, @intCast(rows)));
+            p2.add(w.y);
+            p2.add(s.state_out);
+            try cuda.launch.launch(ks.step_wy16_dv32.?, .{ .grid = .{ .x = 4, .y = @intCast(c.heads) }, .block = .{ .x = 64 }, .pdl = pdl }, stream, &p2);
+            var p3: cuda.Args = .{};
+            p3.add(h);
+            p3.add(w.y);
+            p3.add(c.g);
+            p3.add(@as(c_int, @intCast(c.g_stride)));
+            p3.add(c.norm_w);
+            p3.add(c.eps);
+            p3.add(@as(c_int, @intCast(rows)));
+            p3.add(s.out);
+            return cuda.launch.launch(ks.out_tile16.?, .{ .grid = .{ .x = @intCast(nchunks), .y = @intCast(c.heads) }, .block = .{ .x = 256 }, .pdl = pdl }, stream, &p3);
+        }
         if (rows >= wide_rows and ks.prep_wy16_out != null and kdaWyOn()) {
             var f: cuda.Args = .{};
             f.add(h);

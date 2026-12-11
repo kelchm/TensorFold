@@ -270,8 +270,9 @@ pub const Kernels = struct {
         if (zero_sy) try s.d.check(s.d.api.cuMemsetD32Async(sy, 0, rows * l.dims, s.handle), "cuMemsetD32Async");
         if (l.codebook == .mul1 and w.d == 5 and (l.dims % 256) == 0) {
             const total_cb2 = l.dims / 256;
-            // G=1 eliminates 8x Xd DRAM re-reads at rows=4096 (and beats G=2/G=8 on cold 288 experts at rows=2048 too).
-            const groups: usize = 1;
+            // TP=1 (width=1536): G=1 avoids 8x Xd DRAM re-reads at rows=4096.
+            // TP>=2 (width<=1024): half-size Xd stays L2-hot, so G=8 cuts atomic contention & improves tile reuse (-35 ms/2K, bit-exact).
+            const groups: usize = if (l.width <= 1024 and rows >= 1024 and (total_cb2 % 8) == 0) 8 else 1;
             const cb2_per_g: usize = total_cb2 / groups;
             try go(k.down_k5_m2_atomic_mul1, s, .{ cb2_per_g, items, groups }, 256, e.pdl, .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, wts, sy, i(l.width), i(l.dims), i(sc.slots), i(cb2_per_g), skip_id, contig_xd });
         } else {

@@ -247,3 +247,35 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_glm_kda_prep_wy16_out(
         H, P, p_stride, b_off, A, a_stride, cs, cw, state_in, a_log, dt_bias,
         G, g_stride, norm_w, eps, lower, rows, out, state_out);
 }
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_glm_kda_prep_wy16_phase1(
+        int H, const __nv_bfloat16* __restrict__ P, int p_stride, int b_off,
+        const __nv_bfloat16* __restrict__ A, int a_stride, const __nv_bfloat16* __restrict__ cs,
+        const float* __restrict__ cw, const float* __restrict__ a_log, const float* __restrict__ dt_bias,
+        float lower, int rows,
+        __nv_bfloat16* __restrict__ Q_out, __nv_bfloat16* __restrict__ K_out,
+        __nv_bfloat16* __restrict__ W_out, __nv_bfloat16* __restrict__ U_out,
+        __nv_bfloat16* __restrict__ M_out, float* __restrict__ G_last_out) {
+    glm_pdl::enter();
+    prep_wy16_phase1_kernel_body(
+        H, P, p_stride, b_off, A, a_stride, cs, cw, a_log, dt_bias, lower, rows,
+        Q_out, K_out, W_out, U_out, M_out, G_last_out);
+}
+
+extern "C" __global__ void __launch_bounds__(64, 4) tf_glm_kda_step_wy16_dv32(
+        int H, const float* __restrict__ state_in,
+        const __nv_bfloat16* __restrict__ Q_in, const __nv_bfloat16* __restrict__ K_in,
+        const __nv_bfloat16* __restrict__ W_in, const __nv_bfloat16* __restrict__ U_in,
+        const __nv_bfloat16* __restrict__ M_in, const float* __restrict__ G_last_in,
+        int rows, __nv_bfloat16* __restrict__ y_out, float* __restrict__ state_out) {
+    glm_pdl::enter();
+    step_wy16_dv32_kernel_body(
+        H, state_in, Q_in, K_in, W_in, U_in, M_in, G_last_in, rows, y_out, state_out);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_glm_kda_out_tile16(
+        int H, const __nv_bfloat16* __restrict__ y_in, const __nv_bfloat16* __restrict__ G, int g_stride,
+        const __nv_bfloat16* __restrict__ norm_w, float eps, int rows, __nv_bfloat16* __restrict__ out) {
+    glm_pdl::enter();
+    out_tile16_kernel_body(H, y_in, G, g_stride, norm_w, eps, rows, out);
+}
