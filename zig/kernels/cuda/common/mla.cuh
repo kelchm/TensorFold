@@ -974,20 +974,21 @@ __device__ __forceinline__ int swzp_off(int row, int c) {
 // Uses per-head dynamic Q scale + per-tile KV scale S_tile with direct-accumulate QMMA PV (3 barriers/32-key tile)
 // and zero-conflict ldmatrix.m8n8.x4.trans + PRMT V transpose. Eliminates all FP8->BF16 KV dequantization.
 // Instantiated for (HB=64, WARPS=16, 512t) on TP=1 and (HB=32, WARPS=8, 256t) on TP=2.
-template <int HB, int WARPS>
+template <int HB, int WARPS, bool SINGLE_BUF = false>
 __device__ void chunks_fp8_tc_direct_body(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales,
                                           const int* pos, const int* tok, const int* cnt, __nv_bfloat16* ol,
                                           int64_t rows, int64_t heads, int64_t w, float scale, int sparse,
                                           const int* pt, int64_t pstep) {
   constexpr int KT32 = 32, MT = 2, KW = LW;
   constexpr int KEYS_PER_WARP = KT32 / WARPS;
+  constexpr int ST = SINGLE_BUF ? 1 : 2;
   extern __shared__ __align__(16) unsigned char smem[];
   unsigned char* qs8 = smem;                               // HB * 512 B
-  unsigned char* kv8_ring = qs8 + HB * KW;                 // 32,768 B (2 * 32 * 512)
-  unsigned char* ps8 = kv8_ring + 2 * KT32 * KW;           // HB * 32 B
+  unsigned char* kv8_ring = qs8 + HB * KW;                 // ST * 32 * 512 B
+  unsigned char* ps8 = kv8_ring + ST * KT32 * KW;          // HB * 32 B
   float* qsc = reinterpret_cast<float*>(ps8 + HB * KT32);  // HB * 4 B
-  float* ksc_ring = qsc + HB;                              // 256 B
-  float* red = ksc_ring + 2 * KT32;                        // HB * 16 B
+  float* ksc_ring = qsc + HB;                              // ST * 128 B
+  float* red = ksc_ring + ST * KT32;                       // HB * 16 B
   float* stat = red + HB * 4;                              // HB * 16 B
   float* m_sh = stat + HB * 4;                             // HB * 4 B
   float* m_next = m_sh + HB;                               // HB * 4 B
@@ -1080,7 +1081,7 @@ __device__ void chunks_fp8_tc_direct_body(const __nv_bfloat16* qa, const unsigne
   __syncthreads();
 
   for (int64_t tile = 0; tile < tiles; ++tile) {
-    const int st = (int)(tile & 1);
+    const int st = SINGLE_BUF ? 0 : (int)(tile & 1);
     const unsigned char* kv8 = kv8_ring + st * KT32 * KW;
     const float* ksc = ksc_ring + st * KT32;
     const int64_t first = tile * KT32;
@@ -1097,7 +1098,9 @@ __device__ void chunks_fp8_tc_direct_body(const __nv_bfloat16* qa, const unsigne
         s_sh[2] = (s_prev > 0.0f) ? (s_prev / s_new) : 1.0f;
       }
     }
-    if (tile + 1 < tiles) prefetch_kv8(tile + 1, st ^ 1);
+    if constexpr (!SINGLE_BUF) {
+      if (tile + 1 < tiles) prefetch_kv8(tile + 1, st ^ 1);
+    }
 
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const int a_row = qk_h16 + (lane & 15);
@@ -1192,6 +1195,10 @@ __device__ void chunks_fp8_tc_direct_body(const __nv_bfloat16* qa, const unsigne
       }
     }
     if (tile + 1 < tiles) {
+      if constexpr (SINGLE_BUF) {
+        __syncthreads();
+        prefetch_kv8(tile + 1, 0);
+      }
       wait<0>();
       __syncthreads();
     }
@@ -1233,7 +1240,7 @@ __device__ void chunks_32_fp8_tc_direct(const __nv_bfloat16* qa, const unsigned 
                                         const int* pos, const int* tok, const int* cnt, __nv_bfloat16* ol,
                                         int64_t rows, int64_t heads, int64_t w, float scale, int sparse,
                                         const int* pt, int64_t pstep) {
-  chunks_fp8_tc_direct_body<32, 8>(qa, lc, scales, pos, tok, cnt, ol, rows, heads, w, scale, sparse, pt, pstep);
+  chunks_fp8_tc_direct_body<32, 8, true>(qa, lc, scales, pos, tok, cnt, ol, rows, heads, w, scale, sparse, pt, pstep);
 }
 
 // Sparse / decode chunked attention: one warp per key tile...

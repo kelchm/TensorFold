@@ -49,12 +49,13 @@ pub fn set(gpa: std.mem.Allocator, list: *std.ArrayList(u32), cuts: []const u32)
     try list.appendSlice(gpa, cuts);
 }
 
-/// A prompt step's rows from `start` with `part_len` ids: to the next cut, or a solo pass's when `part_len` holds more.
+/// A prompt step's rows from `start` with `part_len` ids: to the next cut, a solo/pair2048 pass, or a pair4096 pass.
 pub fn stepRows(len: usize, cuts: []const u32, start: usize, part_len: usize) !usize {
     if (start >= len or !coldCut(len, cuts, start)) return error.BadChunk;
     if (part_len <= prefill_rows + 1) return nextCut(len, cuts, start) - start;
-    if (cuts.len > 0) return error.BadChunk; // a solo pass would step over a request start
-    return @min(len - start, state.solo_rows);
+    if (cuts.len > 0) return error.BadChunk; // a wide pass would step over a request start
+    if (part_len <= state.solo_rows + 1) return @min(len - start, state.solo_rows);
+    return @min(len - start, state.pair4096_rows);
 }
 
 test "glm request starts: with no cuts a pass cuts every prefill_rows rows from 0, as before" {

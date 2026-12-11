@@ -171,6 +171,11 @@ pub fn shareTaps(f: *const Forward, t: taps.Taps, cut: []const [2]usize) !void {
 
 /// A piece's partials on the side stream: gathered whole, or split (each rank's rows of every partial to their owner).
 pub fn partials(f: *const Forward, p: *const Pieces, lo: usize, n: usize, split: bool) !void {
+    return partialsOpt(f, p, lo, n, split, true);
+}
+
+/// Same as `partials`, optionally skipping rank `me`'s local D2D copy when `glueRowsOwn` reads `r.b.part` directly.
+pub fn partialsOpt(f: *const Forward, p: *const Pieces, lo: usize, n: usize, split: bool, copy_own: bool) !void {
     const D = f.ranks[0].w.config.hidden;
     const world = f.ranks[0].w.share.world;
     const bytes = n * D * 4;
@@ -197,7 +202,7 @@ pub fn partials(f: *const Forward, p: *const Pieces, lo: usize, n: usize, split:
             const own = mine[1] - mine[0];
             const plan: relay.Relay = .{ .world = world, .rank = me, .n = n };
             if (f.ring) try relay.partials(x.lib, x.comm, p.side, plan, room(r, lo), r.b.part, lo, D) else try relay.splitPartials(x.lib, x.comm, p.side, plan, room(r, lo), r.b.part, lo, D);
-            try f.copy(p.side, room(r, lo) + me * own * D * 4, r.b.part + (lo + mine[0]) * D * 4, own * D * 4);
+            if (copy_own) try f.copy(p.side, room(r, lo) + me * own * D * 4, r.b.part + (lo + mine[0]) * D * 4, own * D * 4);
         },
     }
 }

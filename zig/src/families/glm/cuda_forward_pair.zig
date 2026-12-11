@@ -78,11 +78,20 @@ fn exchangeGlue(f: *const Forward, p: *const Pieces, j: usize, site: Site, cut: 
         for (f.ranks) |r| try f.fillRows(r, r.w.layers[j], site, lo, piece[1], total_rows, if (split) r.b.part + lo * D * 4 else room(r, lo) + r.w.share.rank * n * D * 4);
         try p.filled[q].record(f.stream);
         try p.side.wait(p.filled[q]);
-        try pieces.partials(f, p, lo, n, split);
+        const zc_own = split and f.exchange == .nccl and blk: {
+            const r = f.ranks[0];
+            const mine = share(n, world, r.w.share.rank);
+            break :blk g.canGlueZeroCopy(j, site, mine[1] - mine[0]);
+        };
+        try pieces.partialsOpt(f, p, lo, n, split, !zc_own);
         if (split) {
             for (f.ranks) |r| {
                 const mine = share(n, world, r.w.share.rank);
-                try g.glueRows(r, j, site, lo + mine[0], lo + mine[1], room(r, lo));
+                if (zc_own) {
+                    try g.glueRowsOwn(r, j, site, lo + mine[0], lo + mine[1], room(r, lo), r.b.part + (lo + mine[0]) * D * 4, @intCast(r.w.share.rank));
+                } else {
+                    try g.glueRows(r, j, site, lo + mine[0], lo + mine[1], room(r, lo));
+                }
             }
             if (site == .ffn) if (f.taps) |t| if (taps_mod.slot(j) != null) {
                 const r = f.ranks[0];

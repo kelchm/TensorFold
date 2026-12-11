@@ -46,10 +46,19 @@ pub fn takesTwo(start: usize, len: usize, world: usize, marks: []const u32) bool
     return std.mem.indexOfScalar(u32, marks, @intCast(next)) == null;
 }
 
+/// Whether a pair with first chunk `ra` and second chunk `rb` at `start` fits in the index ring with matching rebase.
+pub fn ringsAgreeFor(base: usize, ring: usize, start: usize, ra: usize, rb: usize) bool {
+    return start + fw.prefill_rows > base + ring or start + ra + rb <= base + ring;
+}
+
 /// Whether a pair at `start` (b of `rb` rows) rebases the index rings where chunks one at a time do: at a, or not.
 pub fn ringsAgree(base: usize, ring: usize, start: usize, rb: usize) bool {
-    const ra = fw.prefill_rows;
-    return start + ra > base + ring or start + ra + rb <= base + ring;
+    return ringsAgreeFor(base, ring, start, fw.prefill_rows, rb);
+}
+
+fn hasMarkIn(marks: []const u32, lo_excl: usize, hi_incl: usize) bool {
+    for (marks) |mk| if (mk > lo_excl and mk <= hi_incl) return true;
+    return false;
 }
 
 /// The pieces a forward over `b` exchanges in: the engine's, or the pair's for its twin; none for other buffers.
@@ -59,28 +68,46 @@ pub fn piecesOf(e: *const Engine, b: *const fw.Buffers) ?*const fw.Pieces {
     return if (b == &p.bp) &p.pieces else null;
 }
 
+/// Rank 0's paired step width at `start` (0: not paired, `solo_rows`: 2x2048 pair, `pair4096_rows`: 2x4096 pair).
+pub fn pairedRows(e: *const Engine, start: usize, len: usize, from: ?engine.Resume, marks: ?engine.Marks) usize {
+    if (e.pair == null or !e.settings.pair or e.settings.kv_shard.on or e.prompt_logprobs != null or e.prompt_profs[3] != null) return 0;
+    if (e.cur.cuts.items.len > 0) return 0; // a paired step would step over a request start
+    if (e.pieces.count == 1 and !e.settings.split) return 0; // run takes such a chunk whole
+    const m_at = if (marks) |m| m.at else &.{};
+    const base = if (from) |r| (e.snaps.get(r.id) orelse return 0).bases[0] else e.cur.st.base;
+    const ring = e.cur.st.ring_rows;
+    const no_img = if (e.images) |v| v.rowCount() == 0 else true;
+    // Prefer 2x4096 paired passes on TP=2 when buffers + index ring support it (halves MoE/dense weight reads).
+    if (no_img and e.bp.rows >= fw.solo_rows and ring >= fw.pair4096_rows) {
+        const ra = fw.solo_rows;
+        const next = start + ra;
+        if (next < len and len - next >= @max(min_rows, e.share.world) and !hasMarkIn(m_at, start, next)) {
+            const rb = @min(len - next, ra);
+            const taps_ok = e.drafter == null or next <= len -| @as(usize, @intCast(dflash.WIN));
+            if (taps_ok and ringsAgreeFor(base, ring, start, ra, rb)) return fw.pair4096_rows;
+        }
+    }
+    if (!takesTwo(start, len, e.share.world, m_at)) return 0;
+    if (e.drafter != null and start + fw.prefill_rows > len -| @as(usize, @intCast(dflash.WIN))) return 0;
+    if (ringsAgree(base, ring, start, @min(len - start - fw.prefill_rows, fw.prefill_rows))) return fw.solo_rows;
+    return 0;
+}
+
 /// Rank 0's choice for the step at `start` (the others take the ids it sends); not with prompt rows, kv_shard or prof.
 /// With DFlash2, chunk `a` must finish at or before `len -| dflash.WIN` (no taps needed for `a`; `b` taps into `taps_prefill`).
 pub fn pairedAt(e: *const Engine, start: usize, len: usize, from: ?engine.Resume, marks: ?engine.Marks) bool {
-    if (e.pair == null or !e.settings.pair or e.settings.kv_shard.on or e.prompt_logprobs != null or e.prompt_profs[3] != null) return false;
-    if (e.cur.cuts.items.len > 0) return false; // a paired step would step over a request start
-    if (e.pieces.count == 1 and !e.settings.split) return false; // run takes such a chunk whole
-    if (!takesTwo(start, len, e.share.world, if (marks) |m| m.at else &.{})) return false;
-    if (e.drafter != null and start + fw.prefill_rows > len -| @as(usize, @intCast(dflash.WIN))) return false;
-    // a resumed step restores its kept state, and the rings' base, after this choice
-    const base = if (from) |r| (e.snaps.get(r.id) orelse return false).bases[0] else e.cur.st.base;
-    return ringsAgree(base, e.cur.st.ring_rows, start, @min(len - start - fw.prefill_rows, fw.prefill_rows));
+    return pairedRows(e, start, len, from, marks) > 0;
 }
 
 /// Engine.prefillChunk of two chunks (`part`: both, then the next id): one pass, then each chunk's MTP rows and commit.
-pub fn prefill(e: *Engine, part: []const u32, start: usize, len: usize, cancel: ?engine.Cancel, marks: ?engine.Marks, split: bool) !?u32 {
-    const ra: usize = fw.prefill_rows;
-    if (len <= start + ra) return error.BadChunk;
-    const rb: usize = @min(len - start - ra, fw.prefill_rows);
+pub fn prefill(e: *Engine, part: []const u32, start: usize, len: usize, step_rows: usize, cancel: ?engine.Cancel, marks: ?engine.Marks, split: bool) !?u32 {
+    const ra: usize = if (step_rows > fw.solo_rows) fw.solo_rows else fw.prefill_rows;
+    if (len <= start + ra or ra > e.bp.rows) return error.BadChunk;
+    const rb: usize = @min(len - start - ra, ra);
     const pair = if (e.pair) |*p| p else return error.BadChunk;
     const keep_from = len -| @as(usize, @intCast(dflash.WIN));
     if (rb < e.share.world or part.len != @min(len - start, ra + rb + 1) or (e.drafter != null and start + ra > keep_from) or e.prompt_logprobs != null) return error.BadChunk;
-    if (!ringsAgree(e.cur.st.base, e.cur.st.ring_rows, start, rb)) return error.BadChunk; // pairedAt's rule, every rank
+    if (!ringsAgreeFor(e.cur.st.base, e.cur.st.ring_rows, start, ra, rb)) return error.BadChunk; // pairedRows's rule, every rank
     if (marks) |m| if (start > 0 and std.mem.indexOfScalar(u32, m.at, @intCast(start)) != null) m.call(m.ctx, @intCast(start));
     e.gate(cancel) catch |err| {
         if (err == error.Cancelled) try snapshots.interrupted(e, marks, @intCast(start));
@@ -136,8 +163,13 @@ pub fn prefill(e: *Engine, part: []const u32, start: usize, len: usize, cancel: 
 /// decode._absorb_rows of a chunk: the MTP head over its next ids `nxt` on its final-norm rows `hidden`.
 fn mtpRows(e: *Engine, f: *fw.Forward, nxt: []const i32, hidden: u64) !void {
     if (!e.mtp or e.w.mtp == null or nxt.len == 0) return;
-    try f.mtp(nxt, &.{hidden});
-    try e.cur.st.setMtpLen(e.stream, e.cur.st.mtp_len + nxt.len);
+    var done: usize = 0;
+    while (done < nxt.len) {
+        const sub = nxt[done..@min(nxt.len, done + fw.prefill_rows)];
+        try f.mtp(sub, &.{hidden + done * e.c.hidden * 2});
+        try e.cur.st.setMtpLen(e.stream, e.cur.st.mtp_len + sub.len);
+        done += sub.len;
+    }
 }
 
 test "a prompt step takes the next chunk when it holds min_rows or more and no kept state starts there" {

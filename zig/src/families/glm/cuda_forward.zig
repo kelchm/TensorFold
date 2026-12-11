@@ -31,6 +31,7 @@ const kv_attn = @import("cuda_kv_shard_attn.zig");
 
 pub const prefill_rows = state.prefill_rows;
 pub const solo_rows = state.solo_rows;
+pub const pair4096_rows = state.pair4096_rows;
 pub const window_rows = state.window_rows;
 pub const State = state.State;
 pub const Buffers = state.Buffers;
@@ -484,25 +485,35 @@ pub fn exl3AtomicSyOn() bool {
         try glue.hcPre(f.set(), f.stream, b.x + lo * S * D * 2, hc.fn_w, hc.base, hc.scale, norm, b.normed + lo * D * 2, b.xs + lo * (D / 64) * 4, b.post + lo * S * 4, b.comb + lo * S * S * 4, b.hcpart, c.eps, c.hc_eps, c.sinkhorn, hi - lo, D, S);
     }
 
-    /// Fused hc_post + hc_pre of rows lo..hi from partials `g` [world][hi - lo][D].
-    fn postPreRows(f: *const Forward, r: Rank, g: u64, hc: weights.Hc, norm: glue.Norm, lo: usize, hi: usize) !void {
+    /// Fused hc_post + hc_pre of rows lo..hi from partials `g` [world][hi - lo][D] (optional zero-copy `own_part`).
+    fn postPreRows(f: *const Forward, r: Rank, g: u64, own_part: u64, own_rank: c_int, hc: weights.Hc, norm: glue.Norm, lo: usize, hi: usize) !void {
         const c = &r.w.config;
         const b = r.b;
         const S: usize = c.hc;
         const D: usize = c.hidden;
-        try glue.hcPostPreTp(f.set(), f.stream, b.x + lo * S * D * 2, g, b.post + lo * S * 4, b.comb + lo * S * S * 4, hc.fn_w, hc.base, hc.scale, norm, b.normed + lo * D * 2, b.xs + lo * (D / 64) * 4, b.post + lo * S * 4, b.comb + lo * S * S * 4, b.hcpart, c.eps, c.hc_eps, c.sinkhorn, hi - lo, D, S, r.w.share.world);
+        try glue.hcPostPreTpOwn(f.set(), f.stream, b.x + lo * S * D * 2, g, own_part, own_rank, b.post + lo * S * 4, b.comb + lo * S * S * 4, hc.fn_w, hc.base, hc.scale, norm, b.normed + lo * D * 2, b.xs + lo * (D / 64) * 4, b.post + lo * S * 4, b.comb + lo * S * S * 4, b.hcpart, c.eps, c.hc_eps, c.sinkhorn, hi - lo, D, S, r.w.share.world);
+    }
+
+    /// Whether `glueRows` takes the fused `postPreRows` path (safe to skip rank's own partial D2D copy).
+    pub fn canGlueZeroCopy(f: *const Forward, j: usize, site: Site, nr: usize) bool {
+        const c = &f.ranks[0].w.config;
+        return nr >= 64 and c.hidden == 4096 and c.hc == 4 and glue.hcMmaOn() and (site == .mixer or j + 1 < f.ranks[0].w.layers.len);
     }
 
     /// One piece's glue after a site: hc_post, then the next layer's hc_pre or (after the last layer) the stream mean.
     pub fn glueRows(f: *const Forward, r: Rank, j: usize, site: Site, lo: usize, hi: usize, g: u64) !void {
+        return f.glueRowsOwn(r, j, site, lo, hi, g, 0, -1);
+    }
+
+    pub fn glueRowsOwn(f: *const Forward, r: Rank, j: usize, site: Site, lo: usize, hi: usize, g: u64, own_part: u64, own_rank: c_int) !void {
         const stamp = prof_mod.span(f.prof, f.stream, .glue);
         defer stamp.end();
         const c = &r.w.config;
         const layers = r.w.layers;
         const nr = hi - lo;
-        if (nr >= 64 and c.hidden == 4096 and c.hc == 4 and glue.hcMmaOn() and (site == .mixer or j + 1 < layers.len)) {
-            if (site == .mixer) return f.postPreRows(r, g, layers[j].ffn_hc, layers[j].post_norm, lo, hi);
-            return f.postPreRows(r, g, layers[j + 1].attn_hc, layers[j + 1].in_norm, lo, hi);
+        if (f.canGlueZeroCopy(j, site, nr)) {
+            if (site == .mixer) return f.postPreRows(r, g, own_part, own_rank, layers[j].ffn_hc, layers[j].post_norm, lo, hi);
+            return f.postPreRows(r, g, own_part, own_rank, layers[j + 1].attn_hc, layers[j + 1].in_norm, lo, hi);
         }
         try f.postRows(r, lo, hi, g);
         if (site == .mixer) return f.preRows(r, layers[j].ffn_hc, layers[j].post_norm, lo, hi);

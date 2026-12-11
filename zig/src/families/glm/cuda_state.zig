@@ -27,6 +27,8 @@ pub const dense_reach = 2560;
 pub const index_ring = 2 * prefill_rows;
 /// A solo prompt pass's rows (TF_GLM_CHUNK_SOLO): a whole ring, which a rebase at a grid point leaves it.
 pub const solo_rows = index_ring;
+/// A TP=2 wide paired prompt pass's max rows: two 4096-row chunks overlapped across main and side streams.
+pub const pair4096_rows = 2 * solo_rows;
 
 /// Sub-allocations of one device allocation, 256-byte aligned like the driver's own.
 const Arena = struct {
@@ -125,7 +127,8 @@ fn stateSizes(gpa: std.mem.Allocator, w: *const weights.Weights, capacity: usize
     const n = s.kda.len() * c.kda_dim;
     const kw = @import("cuda_kda_block.zig").rowWidth(s.kda.len()); // TF_GLM_KDA_PAD
     const pk_rows = capacity / sparse.pool + 2;
-    const ring_rows = @min(capacity, index_ring);
+    const ring_cap: usize = if (s.world == 2) pair4096_rows else index_ring;
+    const ring_rows = @min(capacity, ring_cap);
     const rows: usize = @intFromBool(table == null); // on pages a cache's rows are the pool's
     var sizes: std.ArrayList(usize) = .empty;
     errdefer sizes.deinit(gpa);
@@ -312,7 +315,7 @@ pub const Buffers = struct {
         const pairs = rows * slots;
         const count: usize = c.experts;
         const lw: usize = c.kv_lora;
-        const direct64_cap = prefill and kv8_paged and s.world == 1 and HL == 64 and latent.mla64On();
+        const direct64_cap = prefill and kv8_paged and ((s.world == 1 and HL == 64) or (s.world == 2 and HL == 32 and latent.mlaFp8TcOn())) and latent.mla64On();
         const part_rows = if (direct64_cap) @min(rows, 63) else if (prefill) @min(rows, dsa_block.prompt_att_rows) else seg;
         const nch = latent.chunksFor(@min(capacity, dense_reach) + seg);
         const partial_seg = if (direct64_cap) @min(seg, 63) else seg;
@@ -342,7 +345,7 @@ pub const Buffers = struct {
             if (!moe.canAtomicSy(m.layer.ffn.moe)) all_atomic_sy = false;
         };
         const eact_bytes: usize = if (all_exl3) 4 else pairs * ew * 2;
-        const small_ey = prefill and s.world == 1 and D == 4096 and S == 4 and all_atomic_sy and @import("cuda_forward.zig").Forward.exl3AtomicSyOn();
+        const small_ey = prefill and (s.world == 1 or s.world == 2) and D == 4096 and S == 4 and all_atomic_sy and @import("cuda_forward.zig").Forward.exl3AtomicSyOn();
         const ey_bytes: usize = if (small_ey) @max(rows * D * 4, @min(rows, 127) * slots * D * 4) else pairs * D * 4;
         const small_gathered = prefill and s.world == 1 and D == 4096 and S == 4 and glue.hcMmaOn();
         const gathered_bytes: usize = if (small_gathered) @max(rows * D * 2, @min(rows, prefill_rows) * D * 4) else s.world * rows * D * 4;
@@ -659,7 +662,8 @@ pub const State = struct {
         for (caches, 0..) |*x, j| x.* = .{ .lc = p[8 + 4 * j], .ls = if (kv8) p[8 + 4 * j] + capacity * c.kv_lora else 0, .ik = p[9 + 4 * j], .ig = p[10 + 4 * j], .pk = p[11 + 4 * j], .pk_rows = pk_rows };
         const rings = try gpa.alloc(u64, 2 * (nd + 1));
         for (0..nd + 1) |j| rings[2 * j ..][0..2].* = .{ p[9 + 4 * j], p[10 + 4 * j] };
-        const ring_rows = @min(capacity, index_ring);
+        const ring_cap: usize = if (s.world == 2) pair4096_rows else index_ring;
+    const ring_rows = @min(capacity, ring_cap);
         var st: State = .{ .ring_rows = ring_rows, .ring_row = c.i_dim * 2, .rings = rings, .arena = a, .gpa = gpa, .capacity = capacity, .pos_dev = p[0], .conv = p[1], .rec = p[2], .proj = p[3], .save_k = p[4], .save_v = p[5], .save_g = p[6], .save_b = p[7], .cur = cur, .heads = s.kda.len(), .mtp_caches = .{ .lc = p[8 + 4 * nd], .ls = if (kv8) p[8 + 4 * nd] + @intFromBool(head) * capacity * c.kv_lora else 0, .ik = p[9 + 4 * nd], .ig = p[10 + 4 * nd], .pk = p[11 + 4 * nd], .pk_rows = pk_rows }, .mtp_pos_dev = p[12 + 4 * nd], .prompt_hidden = p[13 + 4 * nd], .kda_layers = nk, .caches = caches, .conv_c = 3 * n, .rec_layer = s.kda.len() * kda.dk * kda.dv * 4, .proj_layer = window_rows * kw, .proj_row = kw, .kv8 = kv8, .head = head };
         if (paged) |q| {
             st.table = p[14 + 4 * nd];

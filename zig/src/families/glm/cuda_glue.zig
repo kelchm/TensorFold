@@ -228,7 +228,8 @@ pub fn chunksSmemFp8Kt16(comptime hb: u32) u32 {
 pub const chunks64_fp8_smem: u32 = (64 * 512 + 16 * 512) * 2 + 16 * 512 + (64 * 16 + 64 * 2 + 2 * 64 + 16) * 4;
 /// 64-head FP8 Tensor Core MLA direct kernel (QMMA.16832, KT=32, ST=2, 512 threads): 71,680 B.
 pub const chunks64_fp8_tc_smem: u32 = 64 * 512 + 2 * 32 * 512 + 64 * 32 + 4096;
-pub const chunks32_fp8_tc_smem: u32 = 32 * 512 + 2 * 32 * 512 + 32 * 32 + 2048;
+/// 32-head FP8 Tensor Core MLA direct kernel (QMMA.16832, KT=32, ST=1, 256 threads): 35,840 B (2 CTAs/SM on sm_121).
+pub const chunks32_fp8_tc_smem: u32 = 32 * 512 + 32 * 512 + 32 * 32 + 2048;
 
 /// K slices of the router's dot (glue.ROUTER_KS): fixed by the shape, as the sliced and the single pass differ in bits.
 pub const router_ks = 8;
@@ -354,6 +355,11 @@ pub fn hcPostPre(set: Set, stream: cuda.Stream, x: u64, g: u64, prev_post: u64, 
 
 /// Fused hc_post + hc_pre for TP prefill (world>=1, S=4, D=4096): 256-row L2-hot strips; g layout is [world][rows][d] fp32.
 pub fn hcPostPreTp(set: Set, stream: cuda.Stream, x: u64, g: u64, prev_post: u64, prev_comb: u64, fn_w: u64, base: u64, scale: u64, norm: Norm, out: u64, xs: u64, post: u64, comb: u64, part: u64, eps: f32, hc_eps: f32, iters: usize, rows: usize, d: usize, s: usize, world: usize) !void {
+    return hcPostPreTpOwn(set, stream, x, g, 0, -1, prev_post, prev_comb, fn_w, base, scale, norm, out, xs, post, comb, part, eps, hc_eps, iters, rows, d, s, world);
+}
+
+/// Same as `hcPostPreTp`, optionally reading rank `own_rank`'s partial directly from `own_part` (zero-copy split prefill).
+pub fn hcPostPreTpOwn(set: Set, stream: cuda.Stream, x: u64, g: u64, own_part: u64, own_rank: c_int, prev_post: u64, prev_comb: u64, fn_w: u64, base: u64, scale: u64, norm: Norm, out: u64, xs: u64, post: u64, comb: u64, part: u64, eps: f32, hc_eps: f32, iters: usize, rows: usize, d: usize, s: usize, world: usize) !void {
     if (d != 4096 or s != 4) return error.HcShape;
     if (world <= 1) return hcPostPre(set, stream, x, g, prev_post, prev_comb, fn_w, base, scale, norm, out, xs, post, comb, part, eps, hc_eps, iters, rows, d, s);
     const f, const w = switch (norm) {
@@ -367,6 +373,7 @@ pub fn hcPostPreTp(set: Set, stream: cuda.Stream, x: u64, g: u64, prev_post: u64
         const nr = @min(strip, rows - r0);
         const xr = x + r0 * s * d * 2;
         const gr = g + r0 * d * 4;
+        const opr = if (own_part != 0) own_part + r0 * d * 4 else 0;
         const ppr = prev_post + r0 * s * 4;
         const pcr = prev_comb + r0 * s * s * 4;
         const or_ = out + r0 * d * 2;
@@ -374,7 +381,7 @@ pub fn hcPostPreTp(set: Set, stream: cuda.Stream, x: u64, g: u64, prev_post: u64
         const pr = post + r0 * s * 4;
         const cr = comb + r0 * s * s * 4;
         var a: cuda.Args = .{};
-        inline for (.{ xr, xr, gr, ppr, pcr, fn_w, part, i64of(d), i64of(nr), i64of(g_rs), cint(world) }) |v| a.add(v);
+        inline for (.{ xr, xr, gr, ppr, pcr, fn_w, part, i64of(d), i64of(nr), i64of(g_rs), cint(world), opr, own_rank }) |v| a.add(v);
         try cuda_pdl.launch(set.glue.hc_post_partial_mma_tp, .{ .grid = .{ .x = 4, .y = cdiv(nr, 16) }, .block = .{ .x = 256 } }, stream, &a);
         var b: cuda.Args = .{};
         inline for (.{ xr, part, base, scale, w, or_, xsr, pr, cr, eps, hc_eps, @as(c_int, hc_blocks), cint(iters) }) |v| b.add(v);

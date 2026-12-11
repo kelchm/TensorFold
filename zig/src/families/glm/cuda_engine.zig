@@ -206,9 +206,11 @@ pub const Engine = struct {
             e.seqs.deinit(gpa);
         }
         const solo_on = o.settings.solo or (world == 1 and std.c.getenv("TF_GLM_CHUNK_SOLO") == null);
-        e.bp = try fw.Buffers.initPrompt(d, &e.w, prompt_solo.bufferRows(solo_on), o.capacity, o.settings.pages and o.settings.kv8);
+        const pair4096 = pair and world == 2 and !o.settings.solo;
+        e.bp = try fw.Buffers.initPrompt(d, &e.w, prompt_solo.bufferRows(solo_on or pair4096), o.capacity, o.settings.pages and o.settings.kv8);
         errdefer e.bp.deinit();
         if (solo_on and rank == 0) std.log.info("glm: prompt passes of {d} rows, {d} while another stream decodes", .{ fw.solo_rows, fw.prefill_rows });
+        if (pair4096 and rank == 0) std.log.info("glm: TP=2 paired prompt passes of up to 2x{d} rows (2048 while another stream decodes)", .{fw.solo_rows});
         if (world > 1 and rank == 0) std.log.info("glm: a prompt chunk's exchanges in {d} row pieces", .{o.settings.pieces});
         if (pair) e.pair = try prompt_pair.Pair.init(d, &e.w, &e.bp, &e.pieces, o.capacity);
         errdefer if (e.pair) |*p| p.deinit();
@@ -301,7 +303,7 @@ pub const Engine = struct {
     pub fn view(e: *Engine, b: *fw.Buffers, out: *[1]fw.Rank) fw.Forward {
         out.* = .{.{ .w = &e.w, .st = &e.cur.st, .b = b }};
         const im: ?fw.ImageRows = if (e.images) |v| .{ .v = v, .slot = e.slot } else null;
-        return .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = out, .exchange = e.exchange(), .pieces = prompt_pair.piecesOf(e, b), .split = e.settings.split, .ring = e.settings.ring, .kda_wide = e.settings.kda_wide, .images = im, .taps = if (e.drafter) |dr| dr.taps(b == &e.bp) else null, .l2pf = if (e.l2pf) |*p| p else null, .kv = e.kvCtx() };
+        return .{ .d = e.d, .m = &e.m, .stream = e.stream, .ranks = out, .exchange = e.exchange(), .pieces = prompt_pair.piecesOf(e, b), .split = e.settings.split, .ring = e.settings.ring, .kda_wide = e.settings.kda_wide, .images = im, .taps = if (e.drafter) |dr| dr.taps(b.prefill) else null, .l2pf = if (e.l2pf) |*p| p else null, .kv = e.kvCtx() };
     }
 
     /// TF_GLM_KV_SHARD: the exchange room for owner-computed attention (a prompt chunk's rows of this rank's heads,
@@ -431,7 +433,7 @@ pub const Engine = struct {
         e.index_split = false;
         if ((from != null or start == 0) and try e.prefillStart(len, from) != start) return error.BadChunk;
         const rows = try prompt_cuts.stepRows(len, e.cur.cuts.items, start, part.len);
-        if (rows > fw.prefill_rows and e.pair != null) return prompt_pair.prefill(e, part, start, len, cancel, marks, split);
+        if (rows > fw.prefill_rows and e.pair != null) return prompt_pair.prefill(e, part, start, len, rows, cancel, marks, split);
         if (part.len != @min(len - start, rows + 1)) return error.BadChunk;
         if (rows > fw.prefill_rows and !prompt_solo.allowed(e, start, rows)) return error.BadChunk;
         var one: [1]fw.Rank = undefined;
