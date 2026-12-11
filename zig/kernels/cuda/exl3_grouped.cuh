@@ -156,6 +156,10 @@ __device__ __forceinline__ void warp_tiles(const uint32_t* T, int ntiles, int kt
 // FIXED_K2: 0 for runtime dispatch from k2_0/k2_1; >0 for compile-time specialized width (fewer regs, higher occupancy).
 template <int CB, int NT, int W, int LOAD, int FIXED_K2 = 0, int MR = 16, typename ArgsT = GroupedArgs>
 __device__ __forceinline__ void grouped_body(const ArgsT a, int u, int nblock, int zz, int xdiv_arg = 1) {
+    if constexpr (FIXED_K2 > 0) {
+        qmm_frag::grid_launch();
+        qmm_frag::grid_wait();
+    }
     if (u >= a.ucount[0]) return;
     const int MT = (a.maxm + 15) / 16;
     const int mtile = zz % MT;
@@ -180,11 +184,12 @@ __device__ __forceinline__ void grouped_body(const ArgsT a, int u, int nblock, i
     }
     __syncthreads();
     if (rows_sh[0] < 0) return; // members come first, so this tile is empty
+    const bool has_hi = (MR == 16) && (rows_sh[8] >= 0);
     const int xdiv = xdiv_arg > 1 ? xdiv_arg : 1;
     const int r0 = rows_sh[g];
-    const int r1 = MR == 16 ? rows_sh[g + 8] : -1;
+    const int r1 = has_hi ? rows_sh[g + 8] : -1;
     const half* x0 = X + (size_t)(r0 < 0 ? 0 : (r0 / xdiv)) * a.k + 2 * t;
-    const half* x1 = MR == 16 ? (X + (size_t)(r1 < 0 ? 0 : (r1 / xdiv)) * a.k + 2 * t) : x0;
+    const half* x1 = has_hi ? (X + (size_t)(r1 < 0 ? 0 : (r1 / xdiv)) * a.k + 2 * t) : x0;
     const int per_warp = (a.k >> 4) / a.sk / W;
     const int kt0 = split * (per_warp * W) + warp * per_warp;
     const int nt0 = nblock * NT;
@@ -197,12 +202,20 @@ __device__ __forceinline__ void grouped_body(const ArgsT a, int u, int nblock, i
 #pragma unroll
             for (int c = 0; c < 4; ++c) acc[i][h][c] = 0.f;
 
-    __shared__ __align__(16) float red[W][MR][NT * 16];
+    // Half-height reduction buffer (16 KiB instead of 32 KiB) so MR=16 fits 4 CTAs/SM; rows 8..15 reuse it when has_hi.
+    constexpr int RED_R = 8;
+    __shared__ __align__(16) float red[W][RED_R][NT * 16];
     constexpr bool USE_VEC = (LOAD == AHEAD && NT == 8 && (FIXED_K2 == 4 || FIXED_K2 == 6));
     constexpr int WSH_WORDS = USE_VEC ? (NT * tile_words<FIXED_K2>()) : 1;
     __shared__ __align__(16) uint32_t wsh[W][WSH_WORDS];
     if constexpr (FIXED_K2 > 0) {
-        warp_tiles<CB, FIXED_K2, NT, LOAD, (MR == 8), USE_VEC>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0 >= 0, r1 >= 0, lane, acc, wsh[warp]);
+        if constexpr (MR == 8) {
+            warp_tiles<CB, FIXED_K2, NT, LOAD, true, USE_VEC>(T, NTILES, kt0, per_warp, nt0, x0, x0, r0 >= 0, false, lane, acc, wsh[warp]);
+        } else if (!has_hi) {
+            warp_tiles<CB, FIXED_K2, NT, LOAD, true, USE_VEC>(T, NTILES, kt0, per_warp, nt0, x0, x0, r0 >= 0, false, lane, acc, wsh[warp]);
+        } else {
+            warp_tiles<CB, FIXED_K2, NT, LOAD, false, USE_VEC>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0 >= 0, r1 >= 0, lane, acc, wsh[warp]);
+        }
     } else {
         switch (k2) {
 #define TF_EXL3X_CASE(K2_)                                                                                   \
@@ -237,13 +250,9 @@ __device__ __forceinline__ void grouped_body(const ArgsT a, int u, int nblock, i
             const int col = i * 16 + h * 8 + 2 * t;
             red[warp][g][col] = acc[i][h][0];
             red[warp][g][col + 1] = acc[i][h][1];
-            if constexpr (MR == 16) {
-                red[warp][g + 8][col] = acc[i][h][2];
-                red[warp][g + 8][col + 1] = acc[i][h][3];
-            }
         }
     __syncthreads();
-    for (int idx = threadIdx.x; idx < MR * NT * 16; idx += W * 32) {
+    for (int idx = threadIdx.x; idx < RED_R * NT * 16; idx += W * 32) {
         const int row = idx / (NT * 16), col = idx % (NT * 16);
         const int r = rows_sh[row];
         if (r < 0) continue;
@@ -251,6 +260,29 @@ __device__ __forceinline__ void grouped_body(const ArgsT a, int u, int nblock, i
 #pragma unroll
         for (int w = 1; w < W; ++w) s += red[w][row][col];
         a.z[(((size_t)mat * a.sk + split) * a.p + r) * a.n + nt0 * 16 + col] = s;
+    }
+    if constexpr (MR == 16) {
+        if (has_hi) {
+            __syncthreads();
+#pragma unroll
+            for (int i = 0; i < NT; ++i)
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int col = i * 16 + h * 8 + 2 * t;
+                    red[warp][g][col] = acc[i][h][2];
+                    red[warp][g][col + 1] = acc[i][h][3];
+                }
+            __syncthreads();
+            for (int idx = threadIdx.x; idx < RED_R * NT * 16; idx += W * 32) {
+                const int row = idx / (NT * 16), col = idx % (NT * 16);
+                const int r = rows_sh[row + 8];
+                if (r < 0) continue;
+                float s = red[0][row][col];
+#pragma unroll
+                for (int w = 1; w < W; ++w) s += red[w][row][col];
+                a.z[(((size_t)mat * a.sk + split) * a.p + r) * a.n + nt0 * 16 + col] = s;
+            }
+        }
     }
 }
 

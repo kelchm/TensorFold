@@ -119,6 +119,10 @@ pub const Experts = struct {
     grouped_mcg_k6_m8: Function = undefined, // specialized mcg 3-bit with xdiv (MR=8, rows<=8)
     grouped_mcg_k8_m8: Function = undefined, // specialized mcg 4-bit with xdiv (MR=8, rows<=8)
     gateup_sk_env: u32 = 0, // TF_EXL3_GATEUP_SK override (0: auto)
+    pdl: bool = false, // dependent launches for specialized/strided EXL3 kernels
+    group_strided: Function = undefined,
+    gateup_strided: Function = undefined,
+    down_slots_strided: Function = undefined,
     gateup: Function,
     down_combine: Function,
     prompt: prompt.Kernels = undefined,
@@ -161,6 +165,11 @@ pub const Experts = struct {
         }
         e.gateup = try e.mod.function("tf_exl3_gateup_epilogue");
         e.down_combine = try e.mod.function("tf_exl3_down_combine");
+        e.group_strided = try e.mod.function("tf_exl3_group_strided");
+        try e.group_strided.allowDynamicShared(64 * 1024);
+        e.gateup_strided = try e.mod.function("tf_exl3_gateup_epilogue_strided");
+        e.down_slots_strided = try e.mod.function("tf_exl3_down_slots_strided");
+        e.pdl = if (std.c.getenv("TF_GLM_PDL")) |raw| !std.mem.eql(u8, std.mem.span(raw), "0") else true;
         return e;
     }
 
@@ -171,6 +180,152 @@ pub const Experts = struct {
     /// Per-slot FP32 outputs after the same BF16-up contract; the caller owns its routing-weight reduction.
     pub fn runSlots(e: *const Experts, s: Stream, l: Layer, x: u64, stride: usize, dtype: DType, pick: u64, rows: usize, sc: Scratch) !void {
         try e.run(s, l, x, stride, dtype, pick, 0, rows, 0, sc);
+    }
+
+    /// Per-slot FP32 outputs reading picks with row stride `pick_stride` and writing directly into `y_out` with slot stride `y_slot_stride`.
+    /// Eliminates 2D compact/scatter copies when the caller's pick and ey buffers include an extra shared-expert slot.
+    pub fn runSlotsStrided(e: *const Experts, s: Stream, l: Layer, x: u64, x_stride: usize, x_dtype: DType, pick: u64, pick_stride: usize, rows: usize, y_out: u64, y_slot_stride: usize, sc: Scratch) !void {
+        const d = l.dims;
+        const w = l.width;
+        const slots = sc.slots;
+        std.debug.assert(rows >= 1 and rows <= sc.rows);
+        std.debug.assert(slots >= 1 and slots <= 32 and pick_stride >= slots and y_slot_stride >= slots);
+        if (l.act_mode != 0 and l.act_mode != 1) return error.BadExperts;
+        const plan_g_sk = try plan(d, w, true);
+        const g_sk: u32 = if (e.gateup_sk_env != 0 and e.gateup_sk_env <= plan_g_sk and d % (16 * e.gateup_sk_env * 4) == 0)
+            e.gateup_sk_env
+        else
+            plan_g_sk;
+        const d_sk = try plan(w, d, false);
+        const p = rows * slots;
+        const maxu = @min(p, l.experts);
+        const mt = (rows + 15) / 16;
+        const i32d = struct {
+            fn f(v: usize) i32 {
+                return @intCast(v);
+            }
+        }.f;
+        const fixedFn = struct {
+            fn f(ex: *const Experts, cb: Codebook, k2: u32, m8: bool) ?Function {
+                if (cb != .mcg) return null;
+                return switch (k2) {
+                    4 => if (m8) ex.grouped_mcg_k4_m8 else ex.grouped_mcg_k4,
+                    6 => if (m8) ex.grouped_mcg_k6_m8 else ex.grouped_mcg_k6,
+                    8 => if (m8) ex.grouped_mcg_k8_m8 else ex.grouped_mcg_k8,
+                    else => null,
+                };
+            }
+        }.f;
+        const ws = prompt.widths(l);
+        const m8 = rows <= 8;
+        const gu_fixed = fixedFn(e, l.codebook, ws.gu, m8);
+        const dn_fixed = fixedFn(e, l.codebook, ws.d, m8);
+        if (!l.shared_input or x_dtype != .bf16 or gu_fixed == null) return error.UnsupportedStrided;
+
+        var a: launch_.Args = .{};
+        a.add(pick);
+        a.add(sc.ids);
+        a.add(sc.count);
+        a.add(sc.members);
+        a.add(i32d(rows));
+        a.add(i32d(slots));
+        a.add(i32d(pick_stride));
+        a.add(i32d(l.experts));
+        a.add(i32d(rows));
+        try launch_.launch(e.group_strided, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 1024, .y = 1, .z = 1 }, .shared = @intCast(rows * slots * 4), .pdl = e.pdl }, s, &a);
+
+        var r: launch_.Args = .{};
+        r.add(x);
+        r.add(i32d(x_stride));
+        r.add(l.suh_g);
+        r.add(sc.xg);
+        r.add(i32d(d));
+        try launch_.launch(e.prompt.rotate, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(d / 128), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 }, .pdl = e.pdl }, s, &r);
+
+        var g: launch_.Args = .{};
+        g.add(sc.xg);
+        g.add(sc.xg);
+        g.add(l.gate);
+        g.add(l.up);
+        g.add(l.gate_k2);
+        g.add(l.up_k2);
+        g.add(sc.ids);
+        g.add(sc.count);
+        g.add(sc.members);
+        g.add(sc.z);
+        g.add(i32d(d));
+        g.add(i32d(w));
+        g.add(i32d(p));
+        g.add(i32d(g_sk));
+        g.add(i32d(rows));
+        g.add(i32d(slots));
+        g.add(i32d(maxu));
+        g.add(@as(i32, 2));
+        g.add(i32d(l.gu_stride));
+        g.add(@as(i32, 0));
+        g.add(@as(i32, -1));
+        g.add(i32d(slots));
+        try launch_.launch(gu_fixed.?, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(w / 128), .z = @intCast(2 * g_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = e.pdl }, s, &g);
+
+        var ep: launch_.Args = .{};
+        ep.add(sc.z);
+        ep.add(pick);
+        ep.add(l.svh_g);
+        ep.add(l.svh_u);
+        ep.add(l.suh_d);
+        ep.add(sc.xd);
+        ep.add(i32d(p));
+        ep.add(i32d(w));
+        ep.add(i32d(g_sk));
+        ep.add(i32d(l.experts));
+        ep.add(i32d(slots));
+        ep.add(i32d(pick_stride));
+        ep.add(l.limit);
+        ep.add(l.act_mode);
+        try launch_.launch(e.gateup_strided, .{ .grid = .{ .x = @intCast(p), .y = @intCast(w / 128), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 }, .pdl = e.pdl }, s, &ep);
+
+        var dn: launch_.Args = .{};
+        dn.add(sc.xd);
+        dn.add(sc.xd);
+        dn.add(l.down);
+        dn.add(l.down);
+        dn.add(l.down_k2);
+        dn.add(l.down_k2);
+        dn.add(sc.ids);
+        dn.add(sc.count);
+        dn.add(sc.members);
+        dn.add(sc.z);
+        dn.add(i32d(w));
+        dn.add(i32d(d));
+        dn.add(i32d(p));
+        dn.add(i32d(d_sk));
+        dn.add(i32d(rows));
+        dn.add(i32d(slots));
+        dn.add(i32d(maxu));
+        dn.add(@as(i32, 1));
+        dn.add(@as(i32, 0));
+        dn.add(@as(i32, 0));
+        dn.add(@as(i32, -1));
+        if (dn_fixed) |f| {
+            dn.add(@as(i32, 1));
+            try launch_.launch(f, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / 128), .z = @intCast(d_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = e.pdl }, s, &dn);
+        } else {
+            try launch_.launch(e.grouped[@backingInt(l.codebook)], .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / 128), .z = @intCast(d_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
+        }
+
+        var cb: launch_.Args = .{};
+        cb.add(sc.z);
+        cb.add(pick);
+        cb.add(l.svh_d);
+        cb.add(y_out);
+        cb.add(i32d(p));
+        cb.add(i32d(d));
+        cb.add(i32d(d_sk));
+        cb.add(i32d(l.experts));
+        cb.add(i32d(slots));
+        cb.add(i32d(pick_stride));
+        cb.add(i32d(y_slot_stride));
+        try launch_.launch(e.down_slots_strided, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(d / 128), .z = 1 }, .block = .{ .x = @intCast(32 * slots), .y = 1, .z = 1 }, .pdl = e.pdl }, s, &cb);
     }
 
     /// The routed experts of `rows` rows: group, rotate in, grouped gate/up, SwiGLU, grouped down, wts-weighted sum.

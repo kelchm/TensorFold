@@ -31,15 +31,15 @@ extern "C" __global__ void tf_exl3_grouped_2(tf_exl3::GroupedArgs a) {  // mul1,
 
 // Specialized mcg decode kernels for uniform 2-bit (K2=4), 3-bit (K2=6), 4-bit (K2=8): no 15-way switch, shared rotated x.
 // _m8 variants use MR=8 (half reduction SMEM -> 4+ CTAs/SM) when decode rows <= 8.
-extern "C" __global__ void __launch_bounds__(128) tf_exl3_grouped_1_k4(tf_exl3::GroupedKArgs a) {
+extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k4(tf_exl3::GroupedKArgs a) {
     tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 4, 16>(a, blockIdx.x, blockIdx.y, blockIdx.z, a.xdiv);
 }
 
-extern "C" __global__ void __launch_bounds__(128) tf_exl3_grouped_1_k6(tf_exl3::GroupedKArgs a) {
+extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k6(tf_exl3::GroupedKArgs a) {
     tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 6, 16>(a, blockIdx.x, blockIdx.y, blockIdx.z, a.xdiv);
 }
 
-extern "C" __global__ void __launch_bounds__(128) tf_exl3_grouped_1_k8(tf_exl3::GroupedKArgs a) {
+extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_1_k8(tf_exl3::GroupedKArgs a) {
     tf_exl3::grouped_body<1, 8, 4, GROUPED_LOAD, 8, 16>(a, blockIdx.x, blockIdx.y, blockIdx.z, a.xdiv);
 }
 
@@ -104,6 +104,71 @@ extern "C" __global__ void __launch_bounds__(GROUP_THREADS) tf_exl3_group(const 
             if (lane >= o) s += x;
         }
         warp_tot[lane] = s - v; // exclusive per warp
+        if (lane == 31) a.ucount[0] = s;
+    }
+    __syncthreads();
+    int place = warp_tot[warp] + inc - used;
+#pragma unroll
+    for (int q = 0; q < GROUP_PER_THREAD; ++q) {
+        if (cnt[q] == 0) continue;
+        const int e = threadIdx.x * GROUP_PER_THREAD + q;
+        a.uids[place] = e;
+        int j = 0;
+        for (int i = 0; i < n && j < a.maxm; ++i)
+            if (sh_pick[i] == e) a.members[place * a.maxm + j++] = (i / a.slots) * 32 + (i % a.slots);
+        for (; j < a.maxm; ++j) a.members[place * a.maxm + j] = -1;
+        ++place;
+    }
+}
+
+// Strided grouping/epilogue/down_combine: avoids 2D compact/scatter copies when pick/y have extra shared-expert slot(s).
+struct GroupStridedArgs {
+    const int* pick; // int32 [rows, pick_stride]
+    int* uids;
+    int* ucount;
+    int* members;
+    int rows, slots, pick_stride, experts, maxm;
+};
+
+extern "C" __global__ void __launch_bounds__(GROUP_THREADS) tf_exl3_group_strided(const GroupStridedArgs a) {
+    qmm_frag::grid_launch();
+    qmm_frag::grid_wait();
+    extern __shared__ int sh_pick[];
+    __shared__ int warp_tot[GROUP_THREADS / 32];
+    const int n = a.rows * a.slots;
+    for (int i = threadIdx.x; i < n; i += GROUP_THREADS) {
+        const int r = i / a.slots, s = i % a.slots;
+        sh_pick[i] = a.pick[r * a.pick_stride + s];
+    }
+    __syncthreads();
+    int cnt[GROUP_PER_THREAD];
+    int used = 0;
+#pragma unroll
+    for (int q = 0; q < GROUP_PER_THREAD; ++q) {
+        const int e = threadIdx.x * GROUP_PER_THREAD + q;
+        int c = 0;
+        if (e < a.experts)
+            for (int i = 0; i < n; ++i) c += sh_pick[i] == e;
+        cnt[q] = c;
+        used += c > 0;
+    }
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int inc = used;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        int v = __shfl_up_sync(0xffffffffu, inc, o);
+        if (lane >= o) inc += v;
+    }
+    if (lane == 31) warp_tot[warp] = inc;
+    __syncthreads();
+    if (warp == 0) {
+        int v = warp_tot[lane];
+        int s = v;
+        for (int o = 1; o < 32; o <<= 1) {
+            int x = __shfl_up_sync(0xffffffffu, s, o);
+            if (lane >= o) s += x;
+        }
+        warp_tot[lane] = s - v;
         if (lane == 31) a.ucount[0] = s;
     }
     __syncthreads();
@@ -213,6 +278,63 @@ extern "C" __global__ void tf_exl3_gateup_epilogue(const GateUpArgs a) {
     for (int j = 0; j < 4; ++j) o[j] = __float2half_rn(v[j] * HAD_SCALE);
 }
 
+struct GateUpStridedArgs {
+    const float* z;
+    const int* pick; // int32 [rows, pick_stride]
+    const half* svh_g;
+    const half* svh_u;
+    const half* suh_d;
+    half* xd;
+    int p, n, sk, experts, slots, pick_stride;
+    float limit;
+    int act_mode;
+};
+
+extern "C" __global__ void tf_exl3_gateup_epilogue_strided(const GateUpStridedArgs a) {
+    qmm_frag::grid_launch();
+    qmm_frag::grid_wait();
+    const int p = blockIdx.x, blk = blockIdx.y;
+    const int r = p / a.slots, s_idx = p % a.slots;
+    const int e = a.pick[r * a.pick_stride + s_idx];
+    if (e < 0 || e >= a.experts) return;
+    const int lane = threadIdx.x;
+    const int n = blk * 128 + 4 * lane;
+    float gv[4], uv[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float sg = 0.f, su = 0.f;
+        for (int s = 0; s < a.sk; ++s) {
+            sg += a.z[((size_t)(0 * a.sk + s) * a.p + p) * a.n + n + j];
+            su += a.z[((size_t)(1 * a.sk + s) * a.p + p) * a.n + n + j];
+        }
+        gv[j] = sg;
+        uv[j] = su;
+    }
+    fwht128(gv, lane);
+    fwht128(uv, lane);
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float act;
+        if (a.act_mode == 0) {
+            float gg = bf16r(gv[j] * HAD_SCALE * __half2float(a.svh_g[(size_t)e * a.n + n + j]));
+            float uu = bf16r(uv[j] * HAD_SCALE * __half2float(a.svh_u[(size_t)e * a.n + n + j]));
+            if (a.limit > 0) { gg = upTo(gg, a.limit); uu = within(uu, a.limit); }
+            act = bf16r(bf16r(gg / (1.f + expf(-gg))) * uu);
+        } else {
+            float gg = gv[j] * HAD_SCALE * __half2float(a.svh_g[(size_t)e * a.n + n + j]);
+            float uu = uv[j] * HAD_SCALE * __half2float(a.svh_u[(size_t)e * a.n + n + j]);
+            if (a.limit > 0) { gg = upTo(gg, a.limit); uu = within(uu, a.limit); }
+            act = gg / (1.f + expf(-gg)) * uu;
+        }
+        v[j] = act * __half2float(a.suh_d[(size_t)e * a.n + n + j]);
+    }
+    fwht128(v, lane);
+    half* o = a.xd + (size_t)p * a.n + n;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) o[j] = __float2half_rn(v[j] * HAD_SCALE);
+}
+
 // Program (member row, 128-block of the width): down epilogue and combine in one launch, the same bits as the two.
 struct DownArgs {
     const float* z; // [split * P + p] * D + col
@@ -267,6 +389,36 @@ extern "C" __global__ void tf_exl3_down_combine(const DownArgs a) {
     for (int j = 0; j < 4; ++j) a.out[(size_t)r * a.d + n + j] = acc[j];
 }
 
+struct DownStridedArgs {
+    const float* z; // [split * P + p] * D + col
+    const int* pick; // int32 [rows, pick_stride]
+    const half* svh_d; // fp16 [E, D]
+    float* y; // fp32 [rows, y_slot_stride, D]
+    int p, d, sk, experts, slots, pick_stride, y_slot_stride;
+};
+
+extern "C" __global__ void tf_exl3_down_slots_strided(const DownStridedArgs a) {
+    qmm_frag::grid_launch();
+    qmm_frag::grid_wait();
+    const int r = blockIdx.x, blk = blockIdx.y;
+    const int k = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int n = blk * 128 + 4 * lane;
+    const int p = r * a.slots + k;
+    const int e = a.pick[r * a.pick_stride + k];
+    if (e < 0 || e >= a.experts) return;
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float s = 0.f;
+        for (int q = 0; q < a.sk; ++q) s += a.z[((size_t)q * a.p + p) * a.d + n + j];
+        v[j] = s;
+    }
+    fwht128(v, lane);
+    float* dst = a.y + ((size_t)r * a.y_slot_stride + k) * a.d + n;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) dst[j] = v[j] * HAD_SCALE * __half2float(a.svh_d[(size_t)e * a.d + n + j]);
+}
+
 }  // namespace tf_exl3
 
 extern "C" __global__ void tf_exl3_plan_rotate(const PlanStage a) {
@@ -295,6 +447,8 @@ extern "C" __global__ void tf_exl3_plan_finish_after(const PlanStage a) { tf_exl
 using namespace tf_exl3_prompt;
 extern "C" __global__ void tf_exl3_prompt_rotate(const __nv_bfloat16* __restrict__ x, int x_stride, const half* __restrict__ suh,
         half* __restrict__ out, int K) {
+    qmm_frag::grid_launch();
+    qmm_frag::grid_wait();
     const int row = blockIdx.x, blk = blockIdx.y;
     const int lane = threadIdx.x;
     const half* sh = suh + blk * 128 + 4 * lane;
@@ -308,21 +462,30 @@ extern "C" __global__ void tf_exl3_prompt_rotate(const __nv_bfloat16* __restrict
     for (int j = 0; j < 4; ++j) o[j] = __float2half_rn(v[j] * HAD_SCALE);
 }
 
-// Gate and up of one width K2 (8: 4 bits, 6: 3 bits); smem_raw holds tsmem_bytes<K2>() bytes.
-template <int K2>
+// Gate and up of one width K2 (8: 4 bits, 6: 3 bits, 4: 2 bits); smem_raw holds tsmem_bytes<K2, TBK_>() bytes.
+template <int K2, int TBK_ = TBK>
 __device__ __forceinline__ void prompt_gu(const half* __restrict__ Xg, const half* __restrict__ Xu, const uint64_t* __restrict__ Tg,
         const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
         const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d, half* __restrict__ xd, int K, int N,
         int xdiv, float limit, int act_mode, unsigned char* smem_raw, int* rows_sh) {
-    if (xdiv > 1) tgateup<TPM, K2>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh);
-    else tgateup<2 * TPM, K2>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, 1, limit, act_mode, smem_raw, rows_sh);
+    if (xdiv > 1) {
+        if constexpr (TBK_ == 64) {
+            if ((K & 63) == 0) tgateup<TPM, K2, 64>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh);
+            else tgateup<TPM, K2, 32>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh);
+        } else {
+            tgateup<TPM, K2, 32>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh);
+        }
+    } else {
+        tgateup<2 * TPM, K2, 32>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, 1, limit, act_mode, smem_raw, rows_sh);
+    }
 }
 
 extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu(const half* __restrict__ Xg, const half* __restrict__ Xu,
         const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
         const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
         half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip) {
-
+    qmm_frag::grid_launch();
+    qmm_frag::grid_wait();
     const int item = blockIdx.y;
     if (item >= counts[0]) return;
     const int e = items[3 * item];
@@ -333,20 +496,21 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu(const hal
     prompt_gu<8>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh);
 }
 
-// The same at 2 bits: gate and up both 2-bit mcg (tile_words<4>: 64-byte tiles), the arguments tf_exl3_prompt_gu's.
+// The same at 2 bits: gate and up both 2-bit mcg (tile_words<4>: 64-byte tiles), TBK=64 on shared rotation (36.9 KiB SMEM, 2 CTAs/SM).
 extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k4(const half* __restrict__ Xg, const half* __restrict__ Xu,
         const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
         const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
         half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip) {
-
+    qmm_frag::grid_launch();
+    qmm_frag::grid_wait();
     const int item = blockIdx.y;
     if (item >= counts[0]) return;
     const int e = items[3 * item];
     if (e == skip) return;
 
-    __shared__ __align__(16) unsigned char smem_raw[tsmem_bytes<4>()];
+    __shared__ __align__(16) unsigned char smem_raw[tsmem_bytes<4, 64>()];
     __shared__ int rows_sh[TPM];
-    prompt_gu<4>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh);
+    prompt_gu<4, 64>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh);
 }
 
 // The same at 3 bits: gate and up both 3-bit mcg (tile_words<6>: 96-byte tiles), the arguments tf_exl3_prompt_gu's.
@@ -354,7 +518,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k6(const 
         const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
         const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
         half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip) {
-
+    qmm_frag::grid_launch();
+    qmm_frag::grid_wait();
     const int item = blockIdx.y;
     if (item >= counts[0]) return;
     const int e = items[3 * item];
@@ -367,6 +532,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k6(const 
 
 // The kernel reads its item and fills rows_sh itself, so that its launch bound still limits the thread arithmetic.
 #define TF_EXL3_PROMPT_DOWN_HEAD()                                                                                       \
+    qmm_frag::grid_launch();                                                                                             \
+    qmm_frag::grid_wait();                                                                                               \
     const int cb = blockIdx.x, item = blockIdx.y;                                                                        \
     if (item >= counts[0]) return;                                                                                       \
     const int e = items[3 * item];                                                                                       \
@@ -376,11 +543,16 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k6(const 
     __syncthreads();                                                                                                     \
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
 // Block (256 model-width columns, item): y[row][slot][:] = the down epilogue of the item's pairs (this rank's share).
-template <int K2>
+template <int K2, int TBK_ = TBK>
 __device__ __forceinline__ void prompt_down(const half* __restrict__ Xd, const uint64_t* __restrict__ Td, const half* __restrict__ svh_d,
         float* __restrict__ y, int K, int D, unsigned char* smem_raw, const int* rows_sh, int cb, int e, int cnt, int warp, int lane) {
     float acc[TMT][TNB][4];
-    tmain<1, TPM, K2>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc);
+    if constexpr (TBK_ == 64) {
+        if ((K & 63) == 0) tmain<1, TPM, K2, 64>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc);
+        else tmain<1, TPM, K2, 32>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc);
+    } else {
+        tmain<1, TPM, K2, 32>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc);
+    }
     float* Ed = reinterpret_cast<float*>(smem_raw);
     for (int hf = 0; hf < 2 && hf * TPH < cnt; ++hf) {
         if (hf) __syncthreads();
@@ -424,14 +596,14 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k4(cons
     prompt_down<4>(Xd, Td, svh_d, y, K, D, smem_raw, rows_sh, cb, e, cnt, warp, lane);
 }
 
-// The same at 3 bits (3-bit mcg down), the arguments tf_exl3_prompt_down's.
+// The same at 3 bits (3-bit mcg down), TBK=64 (43.0 KiB SMEM, 2 CTAs/SM), the arguments tf_exl3_prompt_down's.
 extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k6(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
         const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
         float* __restrict__ y, int K, int D, int skip) {
 
-    __shared__ __align__(16) unsigned char smem_raw[tsmem_bytes<6>()];
+    __shared__ __align__(16) unsigned char smem_raw[tsmem_bytes<6, 64>()];
     __shared__ int rows_sh[TPM];
     TF_EXL3_PROMPT_DOWN_HEAD()
-    prompt_down<6>(Xd, Td, svh_d, y, K, D, smem_raw, rows_sh, cb, e, cnt, warp, lane);
+    prompt_down<6, 64>(Xd, Td, svh_d, y, K, D, smem_raw, rows_sh, cb, e, cnt, warp, lane);
 }
 #undef TF_EXL3_PROMPT_DOWN_HEAD

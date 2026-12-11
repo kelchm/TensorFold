@@ -299,14 +299,20 @@ fn compact(k: *const Kernels, stream: cuda.Stream, w: Experts, sc: Scratch, x: u
     const l = layer(w, count, dims, width, limit);
     const cap: usize = @min(rows, chunk_rows);
     const arena = sc.picks + picksBytes(rows);
+    const ws = common.prompt.widths(l);
+    const can_strided = l.shared_input and l.codebook == .mcg and (ws.gu == 4 or ws.gu == 6 or ws.gu == 8);
     var at: usize = 0;
     while (at < rows) : (at += chunk_rows) {
         const n: usize = @min(chunk_rows, rows - at);
-        try copyRows(stream, sc.picks, top_k * 4, picks + at * slots * 4, slots * 4, top_k * 4, n, "EXL3 compact route rows");
         const scratch = try common.scratch(arena, l, cap, top_k);
-        try k.runSlots(stream, l, x + at * x_stride * 2, x_stride, .bf16, sc.picks, n, scratch);
-        const output = scratch.y;
-        try copyRows(stream, ey + at * slots * dims * 4, slots * dims * 4, output, top_k * dims * 4, top_k * dims * 4, n, "EXL3 routed output slots");
+        if (can_strided) {
+            try k.runSlotsStrided(stream, l, x + at * x_stride * 2, x_stride, .bf16, picks + at * slots * 4, slots, n, ey + at * slots * dims * 4, slots, scratch);
+        } else {
+            try copyRows(stream, sc.picks, top_k * 4, picks + at * slots * 4, slots * 4, top_k * 4, n, "EXL3 compact route rows");
+            try k.runSlots(stream, l, x + at * x_stride * 2, x_stride, .bf16, sc.picks, n, scratch);
+            const output = scratch.y;
+            try copyRows(stream, ey + at * slots * dims * 4, slots * dims * 4, output, top_k * dims * 4, top_k * dims * 4, n, "EXL3 routed output slots");
+        }
     }
 }
 
