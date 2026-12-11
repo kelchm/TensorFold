@@ -654,6 +654,15 @@ pub fn exl3AtomicSyOn() bool {
                     const m = l.ffn.moe;
                     try moe.body(f.moeKernels(), f.stream, m, r.b.moe, r.b.normed, c.hidden, R, r.b.prefill);
                     try moe.fillShared(f.moeKernels(), f.stream, m, r.b.moe, r.b.normed, c.hidden, 0, R);
+                } else if (!fuse_hc and !r.b.prefill and r.w.share.world > 1 and l.ffn == .moe) {
+                    // TP>=2 decode: run shared expert before routed experts so L2-prefetched shared_gu/shared_down + router
+                    // (~9.3 MiB total) hit GB10's 24 MiB L2 before routed expert weights (47-150 MiB) evict them. Bit-identical.
+                    const stamp = prof_mod.span(f.prof, f.stream, .ffn);
+                    defer stamp.end();
+                    const m = l.ffn.moe;
+                    try moe.fillShared(f.moeKernels(), f.stream, m, r.b.moe, r.b.normed, c.hidden, 0, R);
+                    try moe.body(f.moeKernels(), f.stream, m, r.b.moe, r.b.normed, c.hidden, R, false);
+                    try moe.combineOnly(f.moeKernels(), f.stream, m, r.b.moe, 0, R, false, slot(r, R));
                 } else {
                     try f.ffnOut(r, l, R, slot(r, R), !dense_bf16_g);
                 }

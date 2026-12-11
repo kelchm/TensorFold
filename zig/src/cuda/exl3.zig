@@ -144,12 +144,20 @@ pub const Weight = struct {
 pub fn planOf(w: Weight) struct { sk: u32, wk: u32 } {
     if (w.sk != 0) return .{ .sk = w.sk, .wk = w.wk };
     if (w.codebook == .mul1 and (w.halves == 10 or w.halves == 12)) {
-        // GB10 (48 SMs): 128-block target keeps NB=32 (shared.down, kda.o, mla.o, indexer.wq_b) at sk=4;
+        // GB10 (48 SMs): 128-block target keeps NB=32 (kda.o, mla.o, indexer.wq_b) at sk=4;
         // 4 warps on all NB>=64 (kda.qkv 192 CTAs = 4 CTAs/SM exact wave fill, mla.q_b, lm_head);
-        // sk=4, wk=4 on NB=16 K=4096 (grouped shared.gu: 128 CTAs total) halves z traffic vs sk=8 while saturating all 48 SMs.
+        // sk=4, wk=4 on NB=16 K=4096 (grouped shared.gu: 128 CTAs total) halves z traffic vs sk=8 while saturating all 48 SMs;
+        // TP=2 shapes: shared.down (K=768, N=4096, NB=32) uses sk=3 (96 CTAs vs 32 CTAs, -20%),
+        // and dsa.q_b (K=2048, N=8192, NB=64) uses sk=2 (128 CTAs vs 64 CTAs, -25%).
         var p = plan(w.k, w.n, 128, 8);
         const nb = w.n / 128;
-        if (nb >= wide_blocks) {
+        if (w.k == 768 and w.n == 4096) {
+            p.sk = 3;
+            p.wk = 4;
+        } else if (w.k == 2048 and w.n == 8192) {
+            p.sk = 2;
+            p.wk = 4;
+        } else if (nb >= wide_blocks) {
             p.wk = 4;
         } else if (nb == 16 and w.k == 4096) {
             p.sk = 4;
@@ -342,18 +350,22 @@ pub const Linear = struct {
             rot.suh[0] = ws[0].suh;
             rot.xh[0] = xh;
         }
+        // TP=2 KDA qkv group (3x 4096x4096 5/6-bit mul1): sk=1 launches 96 CTAs (exact 2 waves on 48 SMs)
+        // with zero split-K z-partial writes/reductions (-0.24 ms/35L cold DRAM).
+        const group_sk1 = ws.len == 3 and ws[0].codebook == .mul1 and (ws[0].halves == 10 or ws[0].halves == 12) and k == 4096 and ws[0].n == 4096 and ws[1].n == 4096 and ws[2].n == 4096 and ws[0].sk == 0 and ws[1].sk == 0 and ws[2].sk == 0;
         for (ws, ys, 0..) |w, y, i| {
-            const p = planOf(w);
-            if (p.sk > 1 and z == 0) return error.Exl3Scratch;
+            const p0 = planOf(w);
+            const sk: u32 = if (group_sk1) 1 else p0.sk;
+            if (sk > 1 and z == 0) return error.Exl3Scratch;
             const slot_xh = if (shared_suh) xh else xh + i * m * k * 2;
             if (!shared_suh) {
                 rot.suh[i] = w.suh;
                 rot.xh[i] = slot_xh;
             }
-            g.l[i] = .{ .xh = slot_xh, .t = w.trellis, .stride_k = @intCast(w.stride_k), .stride_nb = @intCast(w.stride_nb), .svh = w.svh, .bias = w.bias, .y = y, .z = if (p.sk > 1) zat else 0, .counters = cat, .y_dtype = @backingInt(y_dtype), .n = @intCast(w.n), .sk = @intCast(p.sk), .m = @intCast(m), .k = @intCast(k), .o_stride = @intCast(if (o_stride > 0) o_stride else w.n) };
-            zat += zBytes(w, m);
+            g.l[i] = .{ .xh = slot_xh, .t = w.trellis, .stride_k = @intCast(w.stride_k), .stride_nb = @intCast(w.stride_nb), .svh = w.svh, .bias = w.bias, .y = y, .z = if (sk > 1) zat else 0, .counters = cat, .y_dtype = @backingInt(y_dtype), .n = @intCast(w.n), .sk = @intCast(sk), .m = @intCast(m), .k = @intCast(k), .o_stride = @intCast(if (o_stride > 0) o_stride else w.n) };
+            zat += if (sk > 1) @as(usize, sk) * m * w.n * 4 else 0;
             cat += counterBytes(w);
-            end += @intCast(w.n / 128 * p.sk);
+            end += @intCast(w.n / 128 * sk);
             g.ends[i] = end;
         }
         for (ws.len..3) |i| g.ends[i] = end;

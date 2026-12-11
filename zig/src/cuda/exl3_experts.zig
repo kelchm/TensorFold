@@ -313,7 +313,7 @@ pub const Experts = struct {
         }.f;
         const ws = prompt.widths(l);
         const m8 = rows <= 8;
-        const gu_m8 = if (is_mul1) rows <= 2 else rows <= 4;
+        const gu_m8 = if (is_mul1) (rows <= 2 or (w <= 768 and rows >= 6 and rows <= 8)) else rows <= 4;
         const gu_fixed = fixedFn(e, l.codebook, ws.gu, gu_m8);
         const dn_fixed = fixedFn(e, l.codebook, ws.d, m8);
         if (x_dtype != .bf16 or gu_fixed == null) return error.UnsupportedStrided;
@@ -523,7 +523,7 @@ pub const Experts = struct {
         }.f;
         const ws = prompt.widths(l);
         const m8 = rows <= 8;
-        const gu_m8 = if (is_mul1) rows <= 2 else rows <= 4;
+        const gu_m8 = if (is_mul1) (rows <= 2 or (w <= 768 and rows >= 6 and rows <= 8)) else rows <= 4;
         const gu_fixed = fixedFn(e, l.codebook, ws.gu, gu_m8);
         const dn_fixed = fixedFn(e, l.codebook, ws.d, m8);
         const shared_rot = l.shared_input and x_dtype == .bf16 and gu_fixed != null;

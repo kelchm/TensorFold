@@ -117,7 +117,8 @@ fn sources(l: weights.Layer, site: Site) Sources {
         .f => switch (l.ffn) {
             .moe => |m| {
                 s.add(m.router);
-                s.proj(m.shared_gu); // read after the routed experts, which no table holds (the router picks them)
+                s.proj(m.shared_gu);
+                s.proj(m.shared_down);
             },
             .dense => |m| switch (m.w) {
                 .nvfp4 => |x| {
@@ -148,12 +149,31 @@ pub fn take(sizes: []const u64, budget: u64, out: []u64) void {
 
 /// Every site's rows of (address, bytes) from `bufs`, the weights' allocations; false when a source starts none.
 pub fn table(gpa: std.mem.Allocator, bufs: []const cuda.DeviceBuffer, layers: []const weights.Layer, budget: u64, rows: *std.ArrayList([2]i64), spans: []Span) !bool {
+    return tableWithHead(gpa, bufs, layers, null, budget, rows, spans);
+}
+
+/// Same as `table`, optionally prefetching the final `head` projection on the last layer's `Site.n`.
+pub fn tableWithHead(gpa: std.mem.Allocator, bufs: []const cuda.DeviceBuffer, layers: []const weights.Layer, head: ?projection.Proj, budget: u64, rows: *std.ArrayList([2]i64), spans: []Span) !bool {
     std.debug.assert(spans.len == layers.len * 3);
     for (layers, 0..) |_, j| for ([_]Site{ .n, .f, .o }) |site| {
         const sp = &spans[j * 3 + @backingInt(site)];
         sp.* = .{ .at = @intCast(rows.items.len) };
-        if (site == .n and j + 1 == layers.len) continue; // the last layer's next is the head
-        const src = sources(layers[if (site == .n) j + 1 else j], site);
+        var src: Sources = .{};
+        var site_budget = budget;
+        if (site == .n and j + 1 == layers.len) {
+            if (head) |h| {
+                src.proj(h);
+                if (h == .exl3) site_budget = @min(budget, 6 << 20);
+            } else continue;
+        } else {
+            const next_l = layers[if (site == .n) j + 1 else j];
+            src = sources(next_l, site);
+            // Native EXL3 KDA qkv reads 3 split matrices concurrently: 6 MiB fits inside the ~25 us gather_b bubble
+            // without colliding with kda.qkv (-0.17 ms kda, -0.17 ms gather_b), while MLA/MoE keep the full budget.
+            if (site == .n and next_l.mixer == .kda and next_l.mixer.kda.proj == .split and next_l.mixer.kda.proj.split.qkv == .exl3) {
+                site_budget = @min(budget, 6 << 20);
+            }
+        }
         var sizes: [max_sources]u64 = undefined;
         for (src.ptrs[0..src.len], sizes[0..src.len]) |p, *n| n.* = for (bufs) |b| {
             if (b.ptr == p) break b.len;
@@ -162,7 +182,7 @@ pub fn table(gpa: std.mem.Allocator, bufs: []const cuda.DeviceBuffer, layers: []
             return false;
         };
         var got: [max_sources]u64 = undefined;
-        take(sizes[0..src.len], budget, got[0..src.len]);
+        take(sizes[0..src.len], site_budget, got[0..src.len]);
         for (src.ptrs[0..src.len], got[0..src.len]) |p, b| if (b > 0) {
             try rows.append(gpa, .{ @intCast(p), @intCast(b) });
             sp.rows += 1;
@@ -194,7 +214,7 @@ pub const L2pf = struct {
         errdefer gpa.free(spans);
         var host: std.ArrayList([2]i64) = .empty;
         defer host.deinit(gpa);
-        if (!try table(gpa, w.buffers.items, w.layers, @as(u64, o.mb) << 20, &host, spans)) {
+        if (!try tableWithHead(gpa, w.buffers.items, w.layers, w.head, @as(u64, o.mb) << 20, &host, spans)) {
             gpa.free(spans);
             return null;
         }
@@ -335,6 +355,7 @@ test "the table: each site's sources in its matmuls' order, site n from the next
     e.ffn = .{ .moe = undefined };
     e.ffn.moe.router = 0x5000_0000;
     e.ffn.moe.shared_gu = .{ .fp8g = .{ .mode = .fp8g, .codes = 0xb000_0000, .scales = 0x8000_0000, .n = 64, .k = 64, .npad = 64 } };
+    e.ffn.moe.shared_down = .{ .bf16 = 0 };
     const MiB = 1 << 20;
     var bufs = [_]cuda.DeviceBuffer{
         .{ .d = undefined, .ptr = 0x1000_0000, .len = 1 * MiB },

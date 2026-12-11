@@ -6,6 +6,8 @@ namespace {
 
 constexpr int C_SEQ = 0, C_NBYTES = 1, C_ERROR = 3, C_HCA = 4, C_PEER = 5;  // ctrl words (C_NBYTES + slot)
 constexpr int FLAG_STRIDE = 128;
+// Adaptive striping threshold matching roce.zig's single_hca_bytes (32 KiB = 2048 x 16B packs).
+constexpr int SINGLE_HCA_PACKS = 2048;
 // counters (device memory, u32): epoch, poison, then stage and tail arrivals for each grid size class
 constexpr int K_EPOCH = 0, K_POISON = 1, K_CLASSES = 4;
 
@@ -33,16 +35,19 @@ __device__ __forceinline__ uint4 ld_relaxed_sys4(const uint4* p) {
 __device__ __forceinline__ void st_relaxed_sys(uint32_t* p, uint32_t v) {
     asm volatile("st.relaxed.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
 }
+__device__ __forceinline__ void st_release_sys(uint32_t* p, uint32_t v) {
+    asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+}
 __device__ __forceinline__ void st_release_gpu(uint32_t* p, uint32_t v) {
     asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
 }
-__device__ __forceinline__ uint32_t arrive(uint32_t* p) {
+__device__ __forceinline__ uint32_t arrive_acq_rel(uint32_t* p) {
     uint32_t old;
-    asm volatile("atom.relaxed.gpu.global.add.u32 %0, [%1], 1;" : "=r"(old) : "l"(p) : "memory");
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(old) : "l"(p) : "memory");
     return old;
 }
-__device__ __forceinline__ void fence_sys() { asm volatile("fence.sc.sys;" ::: "memory"); }
-__device__ __forceinline__ void fence_gpu() { asm volatile("fence.sc.gpu;" ::: "memory"); }
+__device__ __forceinline__ void fence_acq_rel_sys() { asm volatile("fence.acq_rel.sys;" ::: "memory"); }
+__device__ __forceinline__ void fence_acq_rel_gpu() { asm volatile("fence.acq_rel.gpu;" ::: "memory"); }
 
 }  // namespace
 
@@ -63,15 +68,20 @@ extern "C" __global__ void __launch_bounds__(512) roce_gather(
     for (int i = at; i < packs; i += stride) mine[i] = in[i];
     __syncthreads();
     if (tid == 0) {  // 2. the doorbell, by the last block to stage
-        fence_sys();
-        if ((arrive(stage) + 1u) % gridDim.x == 0u) {
+        if (gridDim.x == 1) {
             st_relaxed_sys(ctrl + C_NBYTES + slot, (uint32_t)packs * 16u);
-            fence_sys();
-            st_relaxed_sys(ctrl + C_SEQ, seq);
+            st_release_sys(ctrl + C_SEQ, seq);
+        } else {
+            fence_acq_rel_sys();
+            if ((arrive_acq_rel(stage) + 1u) % gridDim.x == 0u) {
+                st_relaxed_sys(ctrl + C_NBYTES + slot, (uint32_t)packs * 16u);
+                st_release_sys(ctrl + C_SEQ, seq);
+            }
         }
     }
-    if (tid < peers * n_hca) {  // 3. every peer's stripes: one thread a (peer, HCA) flag
-        const int p = tid / n_hca, h = tid - p * n_hca;
+    const int active_hca = (packs <= SINGLE_HCA_PACKS) ? 1 : n_hca;
+    if (tid < peers * active_hca) {  // 3. every peer's stripes: one thread a (peer, HCA) flag
+        const int p = tid / active_hca, h = tid - p * active_hca;
         const uint32_t* flag = reinterpret_cast<const uint32_t*>(flags + (((long long)slot * peers + p) * n_hca + h) * FLAG_STRIDE);
         uint32_t polls = 0;
         while (ld_acquire_sys(flag) != seq) {
@@ -97,10 +107,14 @@ extern "C" __global__ void __launch_bounds__(512) roce_gather(
             }
         }
     }
-    fence_gpu();  // 5. the epoch, by the last block to finish
-    __syncthreads();
-    if (tid == 0 && (arrive(tail) + 1u) % gridDim.x == 0u) {
-        fence_gpu();
-        if (ld_relaxed_sys(ctrl + C_ERROR) == 0u) st_release_gpu(counters + K_EPOCH, seq);
+    if (gridDim.x == 1) {  // 5. the epoch: single-block fast path avoids cross-SM atomics and fences
+        __syncthreads();
+        if (tid == 0 && ld_relaxed_sys(ctrl + C_ERROR) == 0u) st_release_gpu(counters + K_EPOCH, seq);
+    } else {
+        fence_acq_rel_gpu();
+        __syncthreads();
+        if (tid == 0 && (arrive_acq_rel(tail) + 1u) % gridDim.x == 0u) {
+            if (ld_relaxed_sys(ctrl + C_ERROR) == 0u) st_release_gpu(counters + K_EPOCH, seq);
+        }
     }
 }

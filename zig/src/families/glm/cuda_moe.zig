@@ -121,6 +121,11 @@ pub fn fillShared(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64,
 /// moe_block's fill of rows lo..hi: shared expert into the last slot, slot sum into out fp32 (any range, same bits).
 pub fn fill(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, lo: usize, hi: usize, prompt: bool, out: u64) !void {
     try fillShared(k, stream, l, s, x, x_stride, lo, hi);
+    return combineOnly(k, stream, l, s, lo, hi, prompt, out);
+}
+
+/// Slot sum of routed `s.ey` and precomputed shared `s.sy` into `out` fp32 (same bits as `fill`).
+pub fn combineOnly(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, lo: usize, hi: usize, prompt: bool, out: u64) !void {
     const stamp = prof_mod.span(k.prof, stream, .shared_expert);
     defer stamp.end();
     const d = l.routed.dims;

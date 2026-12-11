@@ -24,6 +24,8 @@ pub const firstUnreachable = layout.firstUnreachable;
 
 const max_peers = max_world - 1;
 const send_depth = 256;
+const signal_every: u32 = 16; // signal one flag WR per 16 gathers (32 WRs/QP); keeps SQ <= 128/256 with minimal CQE traffic
+const single_hca_bytes: u32 = 32 << 10; // <= 32 KiB uses HCA 0 only (avoids 2-HCA doorbell/tail latency; matches SINGLE_HCA_PACKS)
 const port_num: u8 = 1;
 const threads = 512;
 const max_blocks = 8; // the largest grid; smaller shards launch fewer (a power of two)
@@ -77,6 +79,7 @@ const Hca = struct {
     lid: u16 = 0,
     mtu: u32 = 0,
     outstanding: u32 = 0, // signalled writes posted on this HCA's queue pairs and not yet drained
+    since_signal: u32 = 0, // unsignalled gathers posted on this HCA since the last signalled write
 };
 
 pub const Gather = struct {
@@ -390,22 +393,26 @@ pub const Gather = struct {
         const peers: u32 = @as(u32, g.world) - 1;
         const base = @intFromPtr(g.region.bytes.ptr);
         const packs = nbytes / 16;
+        const active_hca: u32 = if (nbytes <= single_hca_bytes) 1 else g.n_hca;
+        const max_out: u32 = @max(peers, (send_depth / (4 * signal_every)) * peers);
         var seq_copy: u32 = seq;
         var offset: u64 = 0;
-        for (0..g.n_hca) |h| {
+        for (0..active_hca) |h| {
             const x = &g.hcas[h];
-            while (x.outstanding + peers > send_depth / 4) {
+            while (x.outstanding + peers > max_out) {
                 try g.drain(h);
                 if (!g.running.load(.monotonic)) return error.ProxyFailed;
             }
-            var n = packs / g.n_hca;
-            if (h < packs % g.n_hca) n += 1;
+            const sig = x.since_signal + 1 >= signal_every;
+            const flag_flags: u32 = if (sig) (verbs.send_signaled | verbs.send_inline) else verbs.send_inline;
+            var n = packs / active_hca;
+            if (h < packs % active_hca) n += 1;
             const bytes: u32 = n * 16;
             for (0..g.world) |r| if (r != g.rank) {
                 const p = peerIndex(g.rank, r);
                 const me = peerIndex(r, g.rank);
                 var flag_sge: verbs.Sge = .{ .addr = @intFromPtr(&seq_copy), .length = 4, .lkey = 0 };
-                var flag: verbs.SendWr = .{ .wr_id = r, .sg_list = &flag_sge, .num_sge = 1, .opcode = verbs.wr_rdma_write, .send_flags = verbs.send_signaled | verbs.send_inline, .remote_addr = g.peer_addr[p] + g.layout.flagAt(slot, me, h, g.n_hca), .rkey = g.peer_rkey[p][h] };
+                var flag: verbs.SendWr = .{ .wr_id = r, .sg_list = &flag_sge, .num_sge = 1, .opcode = verbs.wr_rdma_write, .send_flags = flag_flags, .remote_addr = g.peer_addr[p] + g.layout.flagAt(slot, me, h, g.n_hca), .rkey = g.peer_rkey[p][h] };
                 var data_sge: verbs.Sge = .{ .addr = base + g.layout.send + slot * g.layout.slot_bytes + offset, .length = bytes, .lkey = x.mr.?.lkey };
                 var data: verbs.SendWr = .{ .wr_id = r, .next = &flag, .sg_list = &data_sge, .num_sge = 1, .opcode = verbs.wr_rdma_write, .remote_addr = g.peer_addr[p] + g.layout.recvAt(slot, me) + offset, .rkey = g.peer_rkey[p][h] };
                 var bad: ?*verbs.SendWr = null;
@@ -415,11 +422,11 @@ pub const Gather = struct {
                     g.fail("ibv_post_send (to rank {d}): {d}", .{ r, rc });
                     return error.ProxyFailed;
                 }
-                x.outstanding += 1;
+                if (sig) x.outstanding += 1;
             };
+            x.since_signal = if (sig) 0 else x.since_signal + 1;
             offset += bytes;
         }
-        for (0..g.n_hca) |h| try g.drain(h);
     }
 
     /// The proxy: spins on the doorbell and posts each sequence in order (a missed one from its slot's size).
@@ -430,11 +437,13 @@ pub const Gather = struct {
             const seq = @atomicLoad(u32, &c[layout.c_seq], .acquire);
             if (seq == g.last_seq) {
                 idle += 1;
-                if (idle % 64 == 0) for (0..g.n_hca) |h| g.drain(h) catch {
-                    g.failed.store(true, .release);
-                    return;
+                if (idle == 16 or idle % 256 == 0) for (0..g.n_hca) |h| {
+                    if (g.hcas[h].outstanding > 0) g.drain(h) catch {
+                        g.failed.store(true, .release);
+                        return;
+                    };
                 };
-                if (idle >= idle_spins) nap.pause();
+                if (idle >= idle_spins) nap.pause() else if (idle >= 10_000) std.atomic.spinLoopHint();
                 continue;
             }
             idle = 0;
@@ -476,7 +485,8 @@ pub const Gather = struct {
     pub fn gather(g: *Gather, stream: abi.Stream, send: abi.DevicePtr, recv: abi.DevicePtr, bytes: usize) !void {
         if (send % 16 != 0 or recv % 16 != 0) return error.Misaligned;
         const packs = bytes / 16;
-        const need = @max(1, std.math.divCeil(usize, packs, 2 * threads) catch unreachable);
+        // Single-block fast path up to 64 KiB (4096 packs = 8 packs/thread @ 512 threads): zero cross-SM atomics/fences.
+        const need = @max(1, std.math.divCeil(usize, packs, 8 * threads) catch unreachable);
         const grid: u32 = @intCast(@min(std.math.ceilPowerOfTwo(usize, need) catch max_blocks, max_blocks));
         const klass: i32 = @intCast(std.math.log2_int(u32, grid));
         const base = g.region_dev;

@@ -228,22 +228,39 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool, nch: usize) !void {
         a.add(dr.pv);
         a.add(dr.pi);
         try go(dr.k.top16_part, .{ .x = @intCast(m_out), .y = @intCast(chunks) }, 256, e, &a);
-        var b: cuda.Args = .{};
-        b.add(dr.pv);
-        b.add(dr.pi);
-        b.add(@as(i32, @intCast(chunks)));
-        b.add(dr.gtk + (e.share.rank * nw) * 4);
-        try go(dr.k.top16_merge, .{ .x = @intCast(m_out) }, 256, e, &b);
-        if (compact and (dr.world > 1 or rank0)) {
-            const nw128 = S * df.RERANK_POS * df.RERANK_CW;
+        const nw128 = S * df.RERANK_POS * df.RERANK_CW;
+        if (compact and dr.world == 2) {
+            const pack_n = nw + nw128;
+            var b: cuda.Args = .{};
+            b.add(dr.pv);
+            b.add(dr.pi);
+            b.add(@as(i32, @intCast(chunks)));
+            b.add(dr.gpack + (e.share.rank * pack_n) * 4);
+            try go(dr.k.top16_merge, .{ .x = @intCast(m_out) }, 256, e, &b);
             var c128: cuda.Args = .{};
             c128.add(dr.pv);
             c128.add(dr.pi);
             c128.add(@as(i32, @intCast(chunks)));
-            c128.add(dr.gtk128 + (e.share.rank * nw128) * 4);
+            c128.add(dr.gpack + (e.share.rank * pack_n + nw) * 4);
             try go(dr.k.top128_merge, .{ .x = @intCast(S * df.RERANK_POS) }, 512, e, &c128);
-            if (dr.world > 1) try gather(e, dr.gtk128, nw128 * 4);
+            try gather(e, dr.gpack, pack_n * 4);
+        } else {
+            var b: cuda.Args = .{};
+            b.add(dr.pv);
+            b.add(dr.pi);
+            b.add(@as(i32, @intCast(chunks)));
+            b.add(dr.gtk + (e.share.rank * nw) * 4);
+            try go(dr.k.top16_merge, .{ .x = @intCast(m_out) }, 256, e, &b);
+            if (compact and (dr.world > 1 or rank0)) {
+                var c128: cuda.Args = .{};
+                c128.add(dr.pv);
+                c128.add(dr.pi);
+                c128.add(@as(i32, @intCast(chunks)));
+                c128.add(dr.gtk128 + (e.share.rank * nw128) * 4);
+                try go(dr.k.top128_merge, .{ .x = @intCast(S * df.RERANK_POS) }, 512, e, &c128);
+                if (dr.world > 1) try gather(e, dr.gtk128, nw128 * 4);
+            }
+            try gather(e, dr.gtk, nw * 4);
         }
     }
-    try gather(e, dr.gtk, nw * 4);
 }

@@ -183,6 +183,7 @@ pub const Drafter = struct {
     tk: u64 = 0,
     gtk: u64 = 0,
     gtk128: u64 = 0,
+    gpack: u64 = 0, // TP=2 combined [gtk | gtk128] gather buffer (saves 1 RoCE round-trip + 1 D2H transfer)
     pv: u64 = 0,
     pi: u64 = 0,
     pm: u64 = 0,
@@ -380,6 +381,22 @@ pub const Drafter = struct {
                 const c128_len = S * RERANK_POS * RERANK_CW;
                 @memcpy(std.mem.sliceAsBytes(dr.cand128[0..c128_len]), hb.bytes[mo.gtk128..][0 .. c128_len * 4]);
                 @memcpy(std.mem.sliceAsBytes(dr.gh[0 .. m_sel * RANK]), hb.bytes[mo.g..][0 .. m_sel * RANK * 4]);
+            } else if (dr.world == 2) {
+                const nw = m_sel * CW;
+                const nw128 = S * RERANK_POS * RERANK_CW;
+                const pack_n = nw + nw128;
+                var gpack_buf: [2 * (MAX_M * CW + MAX_S * RERANK_POS * RERANK_CW)]i32 = undefined;
+                try cuda.memory.download(e.d, dr.gpack, std.mem.sliceAsBytes(gpack_buf[0 .. 2 * pack_n]));
+                @memcpy(dr.cand[0..nw], gpack_buf[0..nw]);
+                @memcpy(dr.cand[nw .. 2 * nw], gpack_buf[pack_n .. pack_n + nw]);
+                @memcpy(dr.cand128[0..nw128], gpack_buf[nw .. nw + nw128]);
+                @memcpy(dr.cand128[nw128 .. 2 * nw128], gpack_buf[pack_n + nw .. 2 * pack_n]);
+                if (dr.hbuf) |hb| {
+                    const mo = mappedLayout(dr.world);
+                    @memcpy(std.mem.sliceAsBytes(dr.gh[0 .. m_sel * RANK]), hb.bytes[mo.g..][0 .. m_sel * RANK * 4]);
+                } else {
+                    try cuda.memory.download(e.d, dr.g, std.mem.sliceAsBytes(dr.gh[0 .. m_sel * RANK]));
+                }
             } else {
                 try cuda.memory.download(e.d, dr.gtk, std.mem.sliceAsBytes(dr.cand[0..cand_len]));
                 if (dr.world <= 2) {
