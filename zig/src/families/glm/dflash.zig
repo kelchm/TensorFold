@@ -192,6 +192,7 @@ pub const Drafter = struct {
     hbuf: ?cuda.HostBuffer = null, // zero-copy mapped host buffer for decode block tables + TP=1/TP=2 outputs
     hdev: u64 = 0,
     graphs: [MAX_S][CH]?cuda.graph.Exec = @splat(@splat(null)), // per-(S, nch) CUDA graph cache for block.pass
+    ingest_graphs: [BLOCK]?cuda.graph.Exec = @splat(null), // per-N (1..BLOCK) CUDA graph cache for C=1 decode ingest
     graphs_on: bool = true,
     // host tables
     h_ids: [MAX_M]i32 = undefined,
@@ -209,6 +210,10 @@ pub const Drafter = struct {
         for (&dr.graphs) |*row| for (row) |*slot_g| if (slot_g.*) |*ex| {
             ex.deinit();
             slot_g.* = null;
+        };
+        for (&dr.ingest_graphs) |*ig| if (ig.*) |*ex| {
+            ex.deinit();
+            ig.* = null;
         };
         if (dr.hbuf) |*hb| hb.free();
         for (dr.slots.items) |*s| if (s.ring) |*r| r.free();
@@ -294,9 +299,49 @@ pub const Drafter = struct {
             }
             row += r.n;
         }
-        try block.upload(dr, e, dr.cpos, std.mem.sliceAsBytes(dr.h_cpos[0..N]));
-        try block.upload(dr, e, dr.crings, std.mem.sliceAsBytes(dr.h_crings[0..N]));
-        try block.ingestPassAt(dr, e, cin_ptr, N);
+        const is_decode_taps = (cin_ptr == dr.cin) or (cin_ptr >= dr.taps_step and cin_ptr < dr.taps_step + STEP_ROWS * TAP_ROW);
+        var cpos_ptr = dr.cpos;
+        var crings_ptr = dr.crings;
+        if (is_decode_taps and N <= STEP_ROWS and dr.hbuf != null) {
+            const hb = dr.hbuf.?;
+            const mo = mappedLayout(dr.world);
+            @memcpy(hb.bytes[mo.cpos_dec..][0 .. N * 8], std.mem.sliceAsBytes(dr.h_cpos[0..N]));
+            @memcpy(hb.bytes[mo.crings_dec..][0 .. N * 8], std.mem.sliceAsBytes(dr.h_crings[0..N]));
+            cpos_ptr = dr.hdev + mo.cpos_dec;
+            crings_ptr = dr.hdev + mo.crings_dec;
+        } else {
+            try block.upload(dr, e, dr.cpos, std.mem.sliceAsBytes(dr.h_cpos[0..N]));
+            try block.upload(dr, e, dr.crings, std.mem.sliceAsBytes(dr.h_crings[0..N]));
+        }
+        const can_igraph = dr.graphs_on and dr.hbuf != null and runs.len == 1 and cin_ptr == dr.taps_step and N >= 1 and N <= BLOCK;
+        if (can_igraph) {
+            if (dr.ingest_graphs[N - 1]) |exec| {
+                try exec.launchOn(e.stream);
+                return;
+            }
+            try e.stream.synchronize();
+            try cuda.graph.beginCapture(e.stream, .thread_local);
+            block.ingestPassAtPtrs(dr, e, cin_ptr, cpos_ptr, crings_ptr, N) catch |err| {
+                if (cuda.graph.endCapture(e.stream)) |g| {
+                    var gg = g;
+                    gg.deinit();
+                } else |_| {}
+                return err;
+            };
+            var g = try cuda.graph.endCapture(e.stream);
+            defer g.deinit();
+            if (g.instantiate()) |exec| {
+                try exec.upload(e.stream);
+                dr.ingest_graphs[N - 1] = exec;
+                try exec.launchOn(e.stream);
+                return;
+            } else |err| {
+                if (err == error.GraphNotPermitted) {
+                    dr.graphs_on = false;
+                } else return err;
+            }
+        }
+        try block.ingestPassAtPtrs(dr, e, cin_ptr, cpos_ptr, crings_ptr, N);
     }
 
     /// Maximal-coupling proposal distribution for `slot_idx`'s `idx`-th drafted token (0..BLOCK-2) validated against (pos, anchor).
@@ -473,13 +518,15 @@ pub const Drafter = struct {
         }
     }
 
-    pub fn mappedLayout(world: usize) struct { ids: usize, bpos: usize, rings: usize, starts: usize, froms: usize, gtk: usize, gtk128: usize, g: usize, gpack: usize, total: usize } {
+    pub fn mappedLayout(world: usize) struct { ids: usize, bpos: usize, rings: usize, starts: usize, froms: usize, cpos_dec: usize, crings_dec: usize, gtk: usize, gtk128: usize, g: usize, gpack: usize, total: usize } {
         const ids: usize = 0;
         const bpos = std.mem.alignForward(usize, ids + MAX_M * 4, 64);
         const rings = std.mem.alignForward(usize, bpos + MAX_M * 4, 64);
         const starts = std.mem.alignForward(usize, rings + MAX_S * 8, 64);
         const froms = std.mem.alignForward(usize, starts + MAX_S * 8, 64);
-        const gtk = std.mem.alignForward(usize, froms + MAX_S * 8, 256);
+        const cpos_dec = std.mem.alignForward(usize, froms + MAX_S * 8, 64);
+        const crings_dec = std.mem.alignForward(usize, cpos_dec + STEP_ROWS * 8, 64);
+        const gtk = std.mem.alignForward(usize, crings_dec + STEP_ROWS * 8, 256);
         const gtk_b = @import("dflash_candidates.zig").Layout.init(world, MAX_M, CW).device * 4;
         const gtk128 = std.mem.alignForward(usize, gtk + gtk_b, 256);
         const gtk128_b = MAX_S * RERANK_POS * RERANK_CW * 4;
@@ -487,7 +534,7 @@ pub const Drafter = struct {
         const gpack = std.mem.alignForward(usize, g + MAX_M * RANK * 4, 256);
         const gpack_b: usize = if (world == 2) 2 * (MAX_M * CW + MAX_S * RERANK_POS * RERANK_CW) * 4 else 0;
         const total = std.mem.alignForward(usize, gpack + gpack_b, 256);
-        return .{ .ids = ids, .bpos = bpos, .rings = rings, .starts = starts, .froms = froms, .gtk = gtk, .gtk128 = gtk128, .g = g, .gpack = gpack, .total = total };
+        return .{ .ids = ids, .bpos = bpos, .rings = rings, .starts = starts, .froms = froms, .cpos_dec = cpos_dec, .crings_dec = crings_dec, .gtk = gtk, .gtk128 = gtk128, .g = g, .gpack = gpack, .total = total };
     }
 };
 

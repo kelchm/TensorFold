@@ -41,6 +41,34 @@ pub const Lanes = struct {
     next: u64 = 0,
     bits: ?cuda.HostBuffer = null, // structured output's grammar words (shared_rows rows), device-read, at first use
     bits_dev: u64 = 0,
+    pending_keeps: [engine.max_shared][2]u32 = undefined, // deferred (slot, kept) to fuse into keep_and_block
+    pending_keeps_n: usize = 0,
+
+    var link_batch_mode: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=off, 2=on
+    fn linkBatchOn() bool {
+        const v = link_batch_mode.load(.monotonic);
+        if (v != 0) return v == 2;
+        const mode: u8 = if (std.c.getenv("TF_GLM_LINK_BATCH")) |s| (if (s[0] == '0') 1 else 2) else 2;
+        link_batch_mode.store(mode, .monotonic);
+        return mode == 2;
+    }
+
+    fn flushKeeps(self: *Lanes) !void {
+        if (self.pending_keeps_n == 0) return;
+        const n = self.pending_keeps_n;
+        var tmp: [engine.max_shared][2]u32 = undefined;
+        @memcpy(tmp[0..n], self.pending_keeps[0..n]);
+        self.pending_keeps_n = 0;
+        try self.x.keepMany(tmp[0..n]);
+    }
+
+    fn pendingKeepFor(self: *const Lanes, slot: u32) usize {
+        var total: usize = 0;
+        for (self.pending_keeps[0..self.pending_keeps_n]) |kv| {
+            if (kv[0] == slot) total += kv[1];
+        }
+        return total;
+    }
 
     pub fn deinit(self: *Lanes) void {
         if (self.bits) |*b| b.free();
@@ -200,6 +228,7 @@ fn allocLambdaOn() bool {
 
     /// The stream's sequence bound, its last verify committed (`kept` rows, else all of them).
     fn bind(self: *Lanes, s: *const lanes.Stream, kept: ?usize) !*Lane {
+        try self.flushKeeps();
         const l = self.lanes.getPtr(s) orelse return error.UnknownStream;
         try self.x.bind(l.slot);
         if (l.pending_rows) |rows| try self.x.keep(kept orelse rows);
@@ -215,6 +244,7 @@ fn allocLambdaOn() bool {
 
     fn prefillFn(ptr: *anyopaque, s: *lanes.Stream) anyerror!void {
         const self = of(ptr);
+        try self.flushKeeps();
         const from = try self.opening(s);
         try self.images(s, from);
         var sink: Sink = .{ .gpa = self.x.e.gpa, .s = s };
@@ -228,6 +258,7 @@ fn allocLambdaOn() bool {
 
     fn prefillManyFn(ptr: *anyopaque, ss: []const *lanes.Stream) anyerror!bool {
         const self = of(ptr);
+        try self.flushKeeps();
         if (!self.x.e.m.tiled or ss.len > engine.max_together or share_mod.of(self.x.e) != null) return false; // the store keeps a pass alone
         for (ss) |s| if (!canBatch(s)) return false;
         var opened: usize = 0;
@@ -262,6 +293,7 @@ fn allocLambdaOn() bool {
         return prefillStep(of(ptr), s);
     }
     pub fn prefillStep(self: anytype, s: *lanes.Stream) !bool {
+        if (@hasField(@TypeOf(self.*), "pending_keeps_n")) try self.flushKeeps();
         const going: ?usize = if (self.lanes.getPtr(s)) |l| l.fill else null;
         const from = if (going == null) try self.opening(s) else null;
         if (going == null) try self.images(s, from);
@@ -291,6 +323,7 @@ fn allocLambdaOn() bool {
 
     fn cancelPrefillFn(ptr: *anyopaque, s: *lanes.Stream) !void {
         const self = of(ptr);
+        try self.flushKeeps();
         const l = self.lanes.getPtr(s) orelse return;
         const at = l.fill orelse return;
         if (at <= s.cached or s.reuse.hook == null) return;
@@ -470,6 +503,7 @@ fn allocLambdaOn() bool {
     /// The first token drawn again among `mask`'s allowed tokens (prefill drew it unmasked); a fresh handle to it.
     fn firstMaskedFn(ptr: *anyopaque, s: *lanes.Stream, position: u64, mask: []const u32) anyerror!u64 {
         const self = of(ptr);
+        try self.flushKeeps();
         if (position != s.prompt_len) return error.PositionMismatch;
         const l = self.lanes.getPtr(s) orelse return error.UnknownStream;
         const bits = try self.putBits(0, 1, mask);
@@ -566,6 +600,23 @@ fn allocLambdaOn() bool {
 
     fn keepFn(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
         const self = of(ptr);
+        if (linkBatchOn() and self.x.e.share.world > 1 and self.x.e.drafter != null and windows.len > 0 and windows.len <= engine.max_shared) {
+            try self.flushKeeps();
+            var nk: usize = 0;
+            for (windows, paths) |w, path| {
+                if (path.len == 0) return error.EmptyPath;
+                for (path, 0..) |r, i| if (r != i) return error.TreesNotBuilt;
+                const l = self.lanes.getPtr(w.stream) orelse return error.UnknownStream;
+                if (l.pending_rows != null) {
+                    self.pending_keeps[nk] = .{ l.slot, @intCast(path.len) };
+                    nk += 1;
+                    l.pending_rows = null;
+                }
+            }
+            self.pending_keeps_n = nk;
+            return;
+        }
+        try self.flushKeeps();
         for (windows, paths) |w, path| {
             if (path.len == 0) return error.EmptyPath;
             for (path, 0..) |r, i| if (r != i) return error.TreesNotBuilt;
@@ -599,20 +650,54 @@ fn allocLambdaOn() bool {
         if (requests.len > dflash.MAX_S) return error.TooManyStreams;
         var reqs: [dflash.MAX_S]dflash.Req = undefined;
         var held: [dflash.MAX_S]*Lane = undefined;
-        for (requests, 0..) |r, i| {
-            const l = try self.bind(r.stream, if (r.rows) |rows| rows.len else null);
-            if (r.position != self.x.e.pos() + 1) return error.PositionMismatch;
-            if (r.lanes != null) return error.TreesNotBuilt;
-            var n: usize = 0;
-            const anchor = if (r.rows) |rows| a: {
-                for (rows, 0..) |row, j| if (row != j) return error.TreesNotBuilt;
-                n = rows.len;
-                break :a r.follow[rows.len - 1];
-            } else self.value(r.first orelse return error.NoFirstToken);
-            reqs[i] = .{ .slot = l.slot, .pos = 0, .n = n, .anchor = anchor, .propose = r.depth > 0, .out = &l.held, .probs = &l.chances };
-            held[i] = l;
+        var can_fuse = self.pending_keeps_n > 0;
+        if (can_fuse) {
+            for (requests) |r| {
+                const l = self.lanes.getPtr(r.stream) orelse return error.UnknownStream;
+                if (l.pending_rows != null) {
+                    can_fuse = false;
+                    break;
+                }
+            }
         }
-        try self.x.block(reqs[0..requests.len]);
+        if (can_fuse) {
+            for (requests, 0..) |r, i| {
+                const l = self.lanes.getPtr(r.stream) orelse return error.UnknownStream;
+                try self.x.bind(l.slot);
+                const eff_pos = self.x.e.pos() + self.pendingKeepFor(l.slot);
+                if (r.position != eff_pos + 1) return error.PositionMismatch;
+                if (r.lanes != null) return error.TreesNotBuilt;
+                var n: usize = 0;
+                const anchor = if (r.rows) |rows| a: {
+                    for (rows, 0..) |row, j| if (row != j) return error.TreesNotBuilt;
+                    n = rows.len;
+                    break :a r.follow[rows.len - 1];
+                } else self.value(r.first orelse return error.NoFirstToken);
+                reqs[i] = .{ .slot = l.slot, .pos = 0, .n = n, .anchor = anchor, .propose = r.depth > 0, .out = &l.held, .probs = &l.chances };
+                held[i] = l;
+            }
+            const nk = self.pending_keeps_n;
+            var tmp: [engine.max_shared][2]u32 = undefined;
+            @memcpy(tmp[0..nk], self.pending_keeps[0..nk]);
+            self.pending_keeps_n = 0;
+            try self.x.keepAndBlock(tmp[0..nk], reqs[0..requests.len]);
+        } else {
+            try self.flushKeeps();
+            for (requests, 0..) |r, i| {
+                const l = try self.bind(r.stream, if (r.rows) |rows| rows.len else null);
+                if (r.position != self.x.e.pos() + 1) return error.PositionMismatch;
+                if (r.lanes != null) return error.TreesNotBuilt;
+                var n: usize = 0;
+                const anchor = if (r.rows) |rows| a: {
+                    for (rows, 0..) |row, j| if (row != j) return error.TreesNotBuilt;
+                    n = rows.len;
+                    break :a r.follow[rows.len - 1];
+                } else self.value(r.first orelse return error.NoFirstToken);
+                reqs[i] = .{ .slot = l.slot, .pos = 0, .n = n, .anchor = anchor, .propose = r.depth > 0, .out = &l.held, .probs = &l.chances };
+                held[i] = l;
+            }
+            try self.x.block(reqs[0..requests.len]);
+        }
         const tp2_mul1 = self.x.e.share.world == 2 and self.x.e.w.quantPath() == .mul1 and self.x.e.w.hasExl3Dense();
         const use_lambda = (self.x.e.share.world == 1 or tp2_mul1) and allocLambdaOn() and std.c.getenv("TF_GLM_DRAFT_CONFIDENCE") == null;
         const cut = if (use_lambda) 0.0 else try dflash.confidenceFor(self.x.e.share.world);
@@ -649,6 +734,7 @@ fn allocLambdaOn() bool {
     /// The stream left the rounds: its sequence is freed, or its pages given back, on every rank (slot 0 stays).
     fn releaseFn(ptr: *anyopaque, s: *lanes.Stream) void {
         const self = of(ptr);
+        self.flushKeeps() catch |err| std.log.err("flushing keeps before release: {s}", .{@errorName(err)});
         const kv = self.lanes.fetchRemove(s) orelse return;
         self.x.e.gpa.free(kv.value.marks);
         self.x.release(kv.value.slot) catch |err| std.log.err("releasing slot {d}: {s}", .{ kv.value.slot, @errorName(err) });

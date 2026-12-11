@@ -16,7 +16,7 @@ const sparse = @import("cuda_sparse.zig");
 const prompt_pair = @import("cuda_prompt_pair.zig");
 const Engine = engine.Engine;
 
-pub const Kind = enum(u32) { begin = 1, prefill, verify, keep, draft, end, drop, release, chunk, shared, image, block, many, redraw, idle, snapshots, pool, form, cuts, layout };
+pub const Kind = enum(u32) { begin = 1, prefill, verify, keep, draft, end, drop, release, chunk, shared, image, block, many, redraw, idle, snapshots, pool, form, cuts, layout, keep_many, keep_and_block };
 
 /// One step as it crosses: 64 bytes, then `n` u32 ids.
 pub const Header = extern struct {
@@ -44,6 +44,19 @@ const inline_ids = 48;
 const first_bytes = 64 + inline_ids * 4;
 pub const put_ids = 96 - 16;
 
+var link_roce_mode: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=off, 2=post-verify only (default), 3=verify+block
+fn linkRoceMode() u8 {
+    const v = link_roce_mode.load(.monotonic);
+    if (v != 0) return v;
+    const mode: u8 = if (std.c.getenv("TF_GLM_LINK_ROCE")) |s| switch (s[0]) {
+        '0' => 1,
+        '2' => 3,
+        else => 2,
+    } else 2;
+    link_roce_mode.store(mode, .monotonic);
+    return mode;
+}
+
 /// The most ids one step carries (a prompt at the engine's capacity).
 pub const Link = struct {
     d: *const cuda.Driver,
@@ -55,6 +68,12 @@ pub const Link = struct {
     gpa: std.mem.Allocator,
     wait: bool, // TF_GLM_LINK_WAIT=1: every step uploaded and waited for, as before the put
     asleep: bool = false, // rank 0: the other ranks sleep on their lines (cuda.tp_watch) until its next step
+    fast: ?*cuda.roce.Gather = null, // TP=2 steady-state RoCE control fast-path (zero idle-spin risk)
+    hbuf: ?cuda.HostBuffer = null, // 2 ping-pong slots of 2 * first_bytes mapped host buffer for RoCE control gather
+    hdev: u64 = 0,
+    rank: usize = 0,
+    next_roce: bool = false, // set after verify/shared/(block/keep_and_block) on both ranks: next inline message crosses RoCE
+    roce_slot: u1 = 0, // ping-pong slot toggled in lockstep on both ranks for every RoCE control message
 
     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, lib: *const cuda.nccl.Library, comm: cuda.nccl.Comm, stream: cuda.Stream, asked_ids: usize) !Link {
         const max_ids = @max(asked_ids, prompt_wire.words);
@@ -67,7 +86,23 @@ pub const Link = struct {
         return .{ .d = d, .lib = lib, .comm = comm, .stream = stream, .buf = buf, .ids = try gpa.alloc(u32, max_ids), .gpa = gpa, .wait = wait };
     }
 
+    pub fn attachRoce(l: *Link, fast: ?*cuda.roce.Gather, rank: usize, world: usize) void {
+        if (world != 2 or linkRoceMode() <= 1) return;
+        const g = fast orelse return;
+        if (!g.fits(first_bytes)) return;
+        var hb = cuda.HostBuffer.allocMapped(l.d, 4 * first_bytes) catch return;
+        const dp = hb.device() catch {
+            hb.free();
+            return;
+        };
+        l.fast = g;
+        l.hbuf = hb;
+        l.hdev = dp;
+        l.rank = rank;
+    }
+
     pub fn deinit(l: *Link) void {
+        if (l.hbuf) |*hb| hb.free();
         l.gpa.free(l.ids);
         l.buf.free();
     }
@@ -81,11 +116,33 @@ pub const Link = struct {
         try l.lib.check(l.lib.api.ncclBroadcast(l.buf.ptr, l.buf.ptr, bytes, .u8, 0, l.comm, l.stream.handle), "ncclBroadcast");
     }
 
+    fn isRoceFollowKind(kind_raw: u32) bool {
+        if (kind_raw == @backingInt(Kind.verify) or kind_raw == @backingInt(Kind.shared)) return true;
+        if (linkRoceMode() >= 3 and (kind_raw == @backingInt(Kind.block) or kind_raw == @backingInt(Kind.keep_and_block))) return true;
+        return false;
+    }
+
     /// Rank 0: the step and ids to every rank; up to `put_ids` ids go by `put` unwaited, longer ones upload and wait.
     pub fn send(l: *Link, put: cuda.Function, h: Header, ids: []const u32) !void {
         if (ids.len > l.ids.len) return error.TooManyIds;
         var hh = h;
         hh.n = @intCast(ids.len);
+        const use_roce = l.next_roce and l.fast != null and l.hbuf != null;
+        l.next_roce = false;
+        if (use_roce) {
+            const hb = l.hbuf.?;
+            const slot_off: usize = @as(usize, l.roce_slot) * 2 * first_bytes;
+            l.roce_slot ^= 1;
+            @memcpy(hb.bytes[slot_off..][0..@sizeOf(Header)], std.mem.asBytes(&hh));
+            if (ids.len > 0 and ids.len <= inline_ids) @memcpy(hb.bytes[slot_off + 64 ..][0 .. ids.len * 4], std.mem.sliceAsBytes(ids));
+            try l.fast.?.gather(l.stream.handle, l.hdev + slot_off, l.hdev + slot_off, first_bytes);
+            if (ids.len > inline_ids) {
+                try l.buf.uploadAsync(64, std.mem.sliceAsBytes(ids), l.stream.handle);
+                try l.bcast(64 + ids.len * 4);
+            }
+            if (isRoceFollowKind(hh.kind)) l.next_roce = true;
+            return;
+        }
         if (!l.wait and ids.len <= put_ids) {
             var w: Words = undefined;
             @memcpy(w.w[0..16], std.mem.bytesAsSlice(u32, std.mem.asBytes(&hh)));
@@ -97,6 +154,7 @@ pub const Link = struct {
             try cuda_pdl.launch(put, .{ .grid = .{ .x = 1 }, .block = .{ .x = 128 } }, l.stream, &a);
             try l.post(first_bytes);
             if (ids.len > inline_ids) try l.post(64 + ids.len * 4);
+            if (isRoceFollowKind(hh.kind)) l.next_roce = true;
             return;
         }
         try l.buf.uploadAsync(0, std.mem.asBytes(&hh), l.stream.handle);
@@ -106,6 +164,7 @@ pub const Link = struct {
             try l.buf.uploadAsync(64, std.mem.sliceAsBytes(ids), l.stream.handle);
             try l.bcast(64 + ids.len * 4);
         }
+        if (isRoceFollowKind(hh.kind)) l.next_roce = true;
     }
 
     /// `bytes` at `ptr` from rank 0 into every rank's `ptr` (image rows: the follower's buffer is the same size).
@@ -116,6 +175,26 @@ pub const Link = struct {
 
     /// Other ranks: the next step and its ids (valid until the next receive).
     pub fn receive(l: *Link) !struct { h: Header, ids: []const u32 } {
+        const use_roce = l.next_roce and l.fast != null and l.hbuf != null;
+        l.next_roce = false;
+        if (use_roce) {
+            const slot_off: usize = @as(usize, l.roce_slot) * 2 * first_bytes;
+            l.roce_slot ^= 1;
+            try l.fast.?.gather(l.stream.handle, l.hdev + slot_off + l.rank * first_bytes, l.hdev + slot_off, first_bytes);
+            try l.stream.synchronize();
+            try l.fast.?.check();
+            const hb = l.hbuf.?;
+            const h = std.mem.bytesAsValue(Header, hb.bytes[slot_off..][0..@sizeOf(Header)]).*;
+            if (h.n > l.ids.len) return error.TooManyIds;
+            if (h.n > inline_ids) {
+                try l.bcast(64 + h.n * 4);
+                try l.buf.download(64, std.mem.sliceAsBytes(l.ids[0..h.n]));
+            } else if (h.n > 0) {
+                @memcpy(l.ids[0..h.n], std.mem.bytesAsSlice(u32, hb.bytes[slot_off + 64 ..][0 .. h.n * 4]));
+            }
+            if (isRoceFollowKind(h.kind)) l.next_roce = true;
+            return .{ .h = h, .ids = l.ids[0..h.n] };
+        }
         try l.bcast(first_bytes);
         var first: [first_bytes]u8 align(8) = undefined;
         try l.buf.download(0, &first);
@@ -127,6 +206,7 @@ pub const Link = struct {
         } else if (h.n > 0) {
             @memcpy(l.ids[0..h.n], std.mem.bytesAsSlice(u32, first[64..][0 .. h.n * 4]));
         }
+        if (isRoceFollowKind(h.kind)) l.next_roce = true;
         return .{ .h = h, .ids = l.ids[0..h.n] };
     }
 };
@@ -180,7 +260,8 @@ pub const Leader = struct {
     fn flush(x: Leader) !void {
         const d = &x.e.dropped;
         while (d.items.len > 0) {
-            const n = @min(d.items.len, x.link.ids.len);
+            const cap = if (x.link.next_roce) inline_ids else x.link.ids.len;
+            const n = @min(d.items.len, cap);
             try x.send(.{ .kind = @backingInt(Kind.drop) }, d.items[0..n]);
             d.replaceRangeAssumeCapacity(0, n, &.{});
         }
@@ -318,6 +399,42 @@ pub const Leader = struct {
         try x.e.keep(n);
     }
 
+    /// Batched keep for `keeps` (each `{slot, kept_rows}`) in one control message.
+    pub fn keepMany(x: Leader, keeps: []const [2]u32) !void {
+        if (keeps.len == 0) return;
+        if (keeps.len > engine.max_shared) return error.WindowTooWide;
+        try x.flush();
+        var buf: [2 * engine.max_shared]u32 = undefined;
+        for (keeps, 0..) |kv, i| {
+            buf[2 * i] = kv[0];
+            buf[2 * i + 1] = kv[1];
+        }
+        try x.send(.{ .kind = @backingInt(Kind.keep_many), .depth = @intCast(keeps.len) }, buf[0 .. 2 * keeps.len]);
+        for (keeps) |kv| {
+            try x.e.bind(kv[0]);
+            try x.e.keep(kv[1]);
+        }
+    }
+
+    /// Fused batched keep + DFlash2 block round in one control message (eliminates 1..4 IPC round-trips/round).
+    pub fn keepAndBlock(x: Leader, keeps: []const [2]u32, reqs: []dflash.Req) !void {
+        if (keeps.len > engine.max_shared or reqs.len == 0 or reqs.len > dflash.MAX_S) return error.TooManyStreams;
+        try x.flush();
+        var buf: [2 * engine.max_shared + 3 * dflash.MAX_S]u32 = undefined;
+        for (keeps, 0..) |kv, i| {
+            buf[2 * i] = kv[0];
+            buf[2 * i + 1] = kv[1];
+        }
+        const off = 2 * keeps.len;
+        for (reqs, 0..) |q, i| buf[off + 3 * i ..][0..3].* = .{ q.slot, @intCast(q.n), q.anchor };
+        try x.send(.{ .kind = @backingInt(Kind.keep_and_block), .a = keeps.len, .depth = @intCast(reqs.len), .flags = @import("dflash_proposals.zig").mask(reqs) }, buf[0 .. off + 3 * reqs.len]);
+        for (keeps) |kv| {
+            try x.e.bind(kv[0]);
+            try x.e.keep(kv[1]);
+        }
+        try x.e.draftBlock(reqs);
+    }
+
     /// Structured output's first token: every rank gathers the prompt's last row again, rank 0 draws it among `bits`.
     pub fn redraw(x: Leader, len: usize, bits: u64) !u32 {
         try x.flush();
@@ -382,7 +499,7 @@ pub fn follow(e: *Engine, link: *Link) !void {
         const step = try link.receive();
         const h = step.h;
         const kind: Kind = @fromBackingInt(@intCast(h.kind));
-        if (kind != .end and kind != .drop and kind != .shared and kind != .block and kind != .many and kind != .idle and kind != .snapshots and kind != .pool and kind != .form and kind != .layout) try e.bind(h.slot);
+        if (kind != .end and kind != .drop and kind != .shared and kind != .block and kind != .many and kind != .idle and kind != .snapshots and kind != .pool and kind != .form and kind != .layout and kind != .keep_many and kind != .keep_and_block) try e.bind(h.slot);
         e.prompt_logprobs = if (promptRows(h)) .{} else null;
         e.structured = structuredStep(h); // rank 0 alone masks them
         switch (kind) {
@@ -439,6 +556,27 @@ pub fn follow(e: *Engine, link: *Link) !void {
                 try e.prefillMany(decoded, &firsts);
             },
             .keep => try e.keep(@intCast(h.a)),
+            .keep_many => {
+                const k = h.depth;
+                if (k == 0 or k > engine.max_shared or step.ids.len != 2 * k) return error.BadStep;
+                for (0..k) |i| {
+                    try e.bind(step.ids[2 * i]);
+                    try e.keep(step.ids[2 * i + 1]);
+                }
+            },
+            .keep_and_block => {
+                const nk: usize = std.math.cast(usize, h.a) orelse return error.BadStep;
+                const k = h.depth;
+                if (nk > engine.max_shared or k == 0 or k > dflash.MAX_S or step.ids.len != 2 * nk + 3 * k) return error.BadStep;
+                for (0..nk) |i| {
+                    try e.bind(step.ids[2 * i]);
+                    try e.keep(step.ids[2 * i + 1]);
+                }
+                const off = 2 * nk;
+                var reqs: [dflash.MAX_S]dflash.Req = undefined;
+                for (reqs[0..k], 0..) |*q, i| q.* = .{ .slot = step.ids[off + 3 * i], .pos = 0, .n = step.ids[off + 3 * i + 1], .anchor = step.ids[off + 3 * i + 2], .propose = @import("dflash_proposals.zig").enabled(h.flags, i) };
+                try e.draftBlock(reqs[0..k]);
+            },
             .form => e.m.experts.fact = h.a != 0,
             .draft => {
                 const ids = try e.gpa.dupe(u32, step.ids);

@@ -73,8 +73,8 @@ fn gather(e: anytype, buf: u64, bytes: usize) !void {
     try e.lib.check(e.lib.api.ncclAllGather(buf + e.share.rank * bytes, buf, bytes, .u8, e.comm, e.stream.handle), "ncclAllGather");
 }
 
-/// `N` context rows (at `cin_ptr`, with cpos/crings uploaded) through fc, hidden norm and each layer's k, v into the rings.
-pub fn ingestPassAt(dr: *Drafter, e: anytype, cin_ptr: u64, N: usize) !void {
+/// `N` context rows (at `cin_ptr`, with cpos/crings at `cpos_ptr`/`crings_ptr`) through fc, hidden norm and each layer's k, v into the rings.
+pub fn ingestPassAtPtrs(dr: *Drafter, e: anytype, cin_ptr: u64, cpos_ptr: u64, crings_ptr: u64, N: usize) !void {
     try lin(dr, e, cin_ptr, dr.fc, dr.c1, N, false);
     try glue.rmsnorm(set(e), e.stream, dr.c1, D, dr.hnorm, dr.ctx, D, dr.gs, df.EPS, N, D);
     for (dr.layers, 0..) |l, li| {
@@ -82,13 +82,17 @@ pub fn ingestPassAt(dr: *Drafter, e: anytype, cin_ptr: u64, N: usize) !void {
         var a: cuda.Args = .{};
         a.add(dr.ckv);
         a.add(l.kn);
-        a.add(dr.cpos);
-        a.add(dr.crings);
+        a.add(cpos_ptr);
+        a.add(crings_ptr);
         a.add(@as(i32, @intCast(li)));
         a.add(df.EPS);
         a.add(df.THETA);
         try go(dr.k.ctx_kv, .{ .x = @intCast(N), .y = 8 }, 64, e, &a);
     }
+}
+
+pub fn ingestPassAt(dr: *Drafter, e: anytype, cin_ptr: u64, N: usize) !void {
+    return ingestPassAtPtrs(dr, e, cin_ptr, dr.cpos, dr.crings, N);
 }
 
 pub fn ingestPass(dr: *Drafter, e: anytype, N: usize) !void {
