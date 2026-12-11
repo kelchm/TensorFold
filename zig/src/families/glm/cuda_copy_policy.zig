@@ -13,13 +13,13 @@ pub const shared_costs_tp1 = piecewiseCostTable(engine.shared_rows, 55.5, 8, 5.4
 pub const shared_costs_tp1_s2 = costTable(engine.shared_rows, 55.5, 5.65);
 pub const shared_costs_tp1_s3 = costTable(engine.shared_rows, 55.5, 5.15);
 pub const shared_costs_tp1_s4 = costTable(engine.shared_rows, 55.5, 4.70);
-/// On one GB10 (TP=1, EXL3 2.5bpw mul1 + native 5/6-bit EXL3 dense): lower fixed base (~44 ms, 5/6-bit dense/head)
-/// with higher per-row routed slope (2.5bpw mul1 + non-shared suh): C=1 7.00, S=2 6.05, S=3 5.50, S>=4 5.00 ms/row.
-pub const window_costs_tp1_mul1 = costTable(@import("cuda_forward.zig").window_rows, 44.0, 7.00);
-pub const shared_costs_tp1_mul1 = piecewiseCostTable(engine.shared_rows, 44.0, 8, 5.80, 5.00);
-pub const shared_costs_tp1_mul1_s2 = costTable(engine.shared_rows, 44.0, 6.05);
-pub const shared_costs_tp1_mul1_s3 = costTable(engine.shared_rows, 44.0, 5.50);
-pub const shared_costs_tp1_mul1_s4 = costTable(engine.shared_rows, 44.0, 5.00);
+/// On one GB10 (TP=1, EXL3 2.5bpw mul1 + native 5/6-bit EXL3 dense, patches 0059-0060):
+/// fixed base ~40.5 ms (vectorized 5/6-bit exl3_linear + wc10), routed slope: C=1 7.00, S=2 5.90, S=3 5.50, S>=4 5.10 ms/row.
+pub const window_costs_tp1_mul1 = costTable(@import("cuda_forward.zig").window_rows, 40.5, 7.00);
+pub const shared_costs_tp1_mul1 = piecewiseCostTable(engine.shared_rows, 40.5, 8, 5.75, 5.10);
+pub const shared_costs_tp1_mul1_s2 = costTable(engine.shared_rows, 40.5, 5.90);
+pub const shared_costs_tp1_mul1_s3 = costTable(engine.shared_rows, 40.5, 5.50);
+pub const shared_costs_tp1_mul1_s4 = costTable(engine.shared_rows, 40.5, 5.10);
 
 fn costTable(comptime n: usize, comptime one: f64, comptime row: f64) [n]lanes.config.Cost {
     var c: [n]lanes.config.Cost = undefined;

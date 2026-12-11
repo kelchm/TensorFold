@@ -394,16 +394,30 @@ __device__ __forceinline__ void tmain_m1_k64(const half* __restrict__ X0, const 
     };
     int lword, loff;
     lane_start<K2>(lane, lword, loff);
+    const int w1_k5 = (lword + 1 >= TW) ? 0 : (lword + 1);
     auto dec_w = [&](const uint32_t* tile, uint32_t (&ai)[4]) {
-        uint32_t w[lane_words<K2>()];
+        if constexpr (K2 == 5 && CB == CB_MUL1) {
+            const uint32_t a0 = tile[lword], a1 = tile[w1_k5];
+            const uint32_t hi = __funnelshift_l(a1, a0, loff);
+            const uint32_t mid = a1 << loff;
+            uint32_t s[8];
 #pragma unroll
-        for (int ii = 0; ii < lane_words<K2>(); ++ii) {
-            const int idx = lword + ii;
-            w[ii] = tile[idx >= TW ? idx - TW : idx];
+            for (int j = 0; j < 8; ++j) s[j] = window16(hi, mid, 0u, stream_end<5>(j) - stream_end<5>(0));
+            ai[0] = decode2<CB_MUL1>(s[0], s[1]);
+            ai[1] = decode2<CB_MUL1>(s[4], s[5]);
+            ai[2] = decode2<CB_MUL1>(s[2], s[3]);
+            ai[3] = decode2<CB_MUL1>(s[6], s[7]);
+        } else {
+            uint32_t w[lane_words<K2>()];
+#pragma unroll
+            for (int ii = 0; ii < lane_words<K2>(); ++ii) {
+                const int idx = lword + ii;
+                w[ii] = tile[idx >= TW ? idx - TW : idx];
+            }
+            uint32_t b0[2], b1[2];
+            decode_lane<K2, CB>(w, lane, b0, b1);
+            ai[0] = b0[0]; ai[1] = b1[0]; ai[2] = b0[1]; ai[3] = b1[1];
         }
-        uint32_t b0[2], b1[2];
-        decode_lane<K2, CB>(w, lane, b0, b1);
-        ai[0] = b0[0]; ai[1] = b1[0]; ai[2] = b0[1]; ai[3] = b1[1];
     };
 #pragma unroll
     for (int c = 0; c < ST - 1; ++c) {
@@ -453,6 +467,48 @@ __device__ __forceinline__ void tmain_m1_k64(const half* __restrict__ X0, const 
                 } else {
 #pragma unroll
                     for (int jb = 0; jb < 4; ++jb) {
+                        qmm_frag::mma_f16(acc[2 * jb], ai_cur, rx[jb][0], rx[jb][1]);
+                        qmm_frag::mma_f16(acc[2 * jb + 1], ai_cur, rx[jb][2], rx[jb][3]);
+                    }
+                }
+            }
+        } else if constexpr (K2 == 5 && CB == CB_MUL1) {
+            uint32_t ai_cur[4], ai_nxt[4];
+            uint32_t rx[4][4];
+#pragma unroll
+            for (int jb = 0; jb < 4; ++jb) {
+                if (jb < nblocks) {
+                    const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
+                    const int ch = ((lane >> 3) & 1);
+                    ldmatrix4(rx[jb], base + (size_t)row * 64 + (ch ^ (row & 7)) * 8);
+                }
+            }
+            dec_w(ws + (size_t)warp * TW, ai_cur);
+#pragma unroll
+            for (int kk = 0; kk < TKT_; ++kk) {
+                if (kk + 1 < TKT_) {
+#pragma unroll
+                    for (int jb = 0; jb < 2; ++jb) if (jb < nblocks) {
+                        qmm_frag::mma_f16(acc[2 * jb], ai_cur, rx[jb][0], rx[jb][1]);
+                        qmm_frag::mma_f16(acc[2 * jb + 1], ai_cur, rx[jb][2], rx[jb][3]);
+                    }
+                    dec_w(ws + ((size_t)(kk + 1) * 8 + warp) * TW, ai_nxt);
+#pragma unroll
+                    for (int jb = 2; jb < 4; ++jb) if (jb < nblocks) {
+                        qmm_frag::mma_f16(acc[2 * jb], ai_cur, rx[jb][0], rx[jb][1]);
+                        qmm_frag::mma_f16(acc[2 * jb + 1], ai_cur, rx[jb][2], rx[jb][3]);
+                    }
+#pragma unroll
+                    for (int jb = 0; jb < 4; ++jb) if (jb < nblocks) {
+                        const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
+                        const int ch = (kk + 1) * 2 + ((lane >> 3) & 1);
+                        ldmatrix4(rx[jb], base + (size_t)row * 64 + (ch ^ (row & 7)) * 8);
+                    }
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) ai_cur[q] = ai_nxt[q];
+                } else {
+#pragma unroll
+                    for (int jb = 0; jb < 4; ++jb) if (jb < nblocks) {
                         qmm_frag::mma_f16(acc[2 * jb], ai_cur, rx[jb][0], rx[jb][1]);
                         qmm_frag::mma_f16(acc[2 * jb + 1], ai_cur, rx[jb][2], rx[jb][3]);
                     }

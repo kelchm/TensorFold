@@ -152,16 +152,17 @@ pub const ImageRows = struct { v: *images_mod.Images, slot: u32 };
 /// One stream's rows of a shared window: rows row0..row0 + rows, on sequence `st` from its position.
 pub const Seg = struct { st: *State, row0: usize, rows: usize };
 
-var l2pf_rmax_cached: std.atomic.Value(u32) = .init(0);
-fn l2pfRmax() usize {
+var l2pf_rmax_cached: std.atomic.Value(u32) = .init(0); // 0=unset, 1=use path default, >1=env value + 1
+fn l2pfRmax(is_mul1: bool) usize {
     const v = l2pf_rmax_cached.load(.monotonic);
-    if (v != 0) return v;
-    const r: u32 = if (std.c.getenv("TF_GLM_L2PF_RMAX")) |s|
-        std.fmt.parseInt(u32, std.mem.span(s), 10) catch 16
+    if (v != 0) return if (v == 1) (if (is_mul1) 5 else 16) else @as(usize, v - 1);
+    const parsed: u32 = if (std.c.getenv("TF_GLM_L2PF_RMAX")) |s|
+        std.fmt.parseInt(u32, std.mem.span(s), 10) catch 0
     else
-        16;
-    l2pf_rmax_cached.store(if (r == 0) 16 else r, .monotonic);
-    return if (r == 0) 16 else r;
+        0;
+    const stored: u32 = if (parsed == 0) 1 else parsed + 1;
+    l2pf_rmax_cached.store(stored, .monotonic);
+    return if (stored == 1) (if (is_mul1) 5 else 16) else @as(usize, stored - 1);
 }
 
 pub const Forward = struct {
@@ -545,7 +546,7 @@ pub fn exl3AtomicSyOn() bool {
                 if (r.segs.len > 0) try shared.mixer(f, r, l, li, di, R, slot(r, R)) else try f.mixerOut(r, l, li, di, R, @min(latent.chunksFor(r.st.pos + R), r.b.nch), slot(r, R), !bf16_g);
             }
             if (f.prof) |p| p.mark(f.stream, if (layers[j].mixer == .kda) .kda else .mla);
-            if (pf) |p| if (f.ranks[0].w.share.world > 1 or R <= l2pfRmax()) try p.fork(f.stream, j, .f);
+            if (pf) |p| if (f.ranks[0].w.share.world > 1 or R <= l2pfRmax(f.ranks[0].w.quantPath() == .mul1)) try p.fork(f.stream, j, .f);
             try f.resolve(R);
             if (f.prof) |p| p.mark(f.stream, .gather_a);
             prof_mod.context(f.prof, j, null, .ffn);

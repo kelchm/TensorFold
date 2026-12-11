@@ -1183,13 +1183,18 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k5_mul1_n
     };
     int lword, loff;
     lane_start<5>(lane, lword, loff);
+    const int w1_idx = (lword + 1 >= TW) ? 0 : (lword + 1);
     auto dec_tile = [&](const uint32_t* tile, uint32_t (&ai)[4]) {
-        uint32_t w[2];
-        w[0] = tile[lword];
-        w[1] = tile[lword + 1 >= TW ? 0 : lword + 1];
-        uint32_t b0[2], b1[2];
-        decode_lane<5, CB_MUL1>(w, lane, b0, b1);
-        ai[0] = b0[0]; ai[1] = b1[0]; ai[2] = b0[1]; ai[3] = b1[1];
+        const uint32_t a0 = tile[lword], a1 = tile[w1_idx];
+        const uint32_t hi = __funnelshift_l(a1, a0, loff);
+        const uint32_t mid = a1 << loff;
+        uint32_t s[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) s[j] = window16(hi, mid, 0u, stream_end<5>(j) - stream_end<5>(0));
+        ai[0] = decode2<CB_MUL1>(s[0], s[1]);
+        ai[1] = decode2<CB_MUL1>(s[4], s[5]);
+        ai[2] = decode2<CB_MUL1>(s[2], s[3]);
+        ai[3] = decode2<CB_MUL1>(s[6], s[7]);
     };
 #pragma unroll
     for (int c = 0; c < ST_ - 1; ++c) {
@@ -1258,29 +1263,59 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k5_mul1_n
                 qmm_frag::mma_f16(acc[1][2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
             }
         } else {
+            uint32_t rx[4][4], ai0[4], ai1[4];
 #pragma unroll
-            for (int kk = 0; kk < TKT_; ++kk) {
-                uint32_t rx[4][4];
-#pragma unroll
-                for (int jb = 0; jb < 4; ++jb) {
-                    if (jb < nblocks) {
-                        const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
-                        const int ch = kk * 2 + ((lane >> 3) & 1);
-                        ldmatrix4(rx[jb], xs + (size_t)row * TXS_ + (ch ^ ((row >> 1) & 3)) * 8);
-                    }
+            for (int jb = 0; jb < 4; ++jb) {
+                if (jb < nblocks) {
+                    const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
+                    const int ch = ((lane >> 3) & 1);
+                    ldmatrix4(rx[jb], xs + (size_t)row * TXS_ + (ch ^ ((row >> 1) & 3)) * 8);
                 }
+            }
+            dec_tile(ws + (size_t)(warp * 2) * TW, ai0);
 #pragma unroll
-                for (int i = 0; i < TMT; ++i) {
-                    uint32_t ai[4];
-                    dec_tile(ws + ((size_t)kk * 16 + warp * TMT + i) * TW, ai);
+            for (int jb = 0; jb < 2; ++jb) if (jb < nblocks) {
+                qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
+                qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
+            }
+            dec_tile(ws + (size_t)(warp * 2 + 1) * TW, ai1);
 #pragma unroll
-                    for (int jb = 0; jb < 4; ++jb) {
-                        if (jb < nblocks) {
-                            qmm_frag::mma_f16(acc[i][2 * jb], ai, rx[jb][0], rx[jb][1]);
-                            qmm_frag::mma_f16(acc[i][2 * jb + 1], ai, rx[jb][2], rx[jb][3]);
-                        }
-                    }
-                }
+            for (int jb = 2; jb < 4; ++jb) if (jb < nblocks) {
+                qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
+                qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
+            }
+#pragma unroll
+            for (int jb = 0; jb < 2; ++jb) if (jb < nblocks) {
+                qmm_frag::mma_f16(acc[1][2 * jb], ai1, rx[jb][0], rx[jb][1]);
+                qmm_frag::mma_f16(acc[1][2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
+            }
+            dec_tile(ws + (size_t)(16 + warp * 2) * TW, ai0);
+#pragma unroll
+            for (int jb = 2; jb < 4; ++jb) if (jb < nblocks) {
+                qmm_frag::mma_f16(acc[1][2 * jb], ai1, rx[jb][0], rx[jb][1]);
+                qmm_frag::mma_f16(acc[1][2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
+            }
+#pragma unroll
+            for (int jb = 0; jb < 4; ++jb) if (jb < nblocks) {
+                const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
+                const int ch = 2 + ((lane >> 3) & 1);
+                ldmatrix4(rx[jb], xs + (size_t)row * TXS_ + (ch ^ ((row >> 1) & 3)) * 8);
+            }
+#pragma unroll
+            for (int jb = 0; jb < 2; ++jb) if (jb < nblocks) {
+                qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
+                qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
+            }
+            dec_tile(ws + (size_t)(16 + warp * 2 + 1) * TW, ai1);
+#pragma unroll
+            for (int jb = 2; jb < 4; ++jb) if (jb < nblocks) {
+                qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
+                qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
+            }
+#pragma unroll
+            for (int jb = 0; jb < 4; ++jb) if (jb < nblocks) {
+                qmm_frag::mma_f16(acc[1][2 * jb], ai1, rx[jb][0], rx[jb][1]);
+                qmm_frag::mma_f16(acc[1][2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
             }
         }
     }
