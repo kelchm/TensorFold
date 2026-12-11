@@ -228,6 +228,22 @@ const Loader = struct {
             const ga = try L.get("layers.{d}.self_attn.g_a_proj.weight", .{i});
             const bp = try L.get("layers.{d}.self_attn.b_proj.weight", .{i});
             const qkv_rows = 3 * h.len() * dk;
+            var native_exl3 = h.lo == 0 and h.hi == c.kda_heads;
+            if (std.c.getenv("TF_GLM_EXL3_DENSE")) |v| {
+                if (v[0] == '0') native_exl3 = false;
+            }
+            if (native_exl3) {
+                const info = try exl3.matrixInfo(L.ck, qkv_mod);
+                if (exl3.linearSupported(info) and info.n == qkv_rows and info.k == c.hidden) {
+                    var ep: projection.Exl3Proj = .{ .len = 1 };
+                    ep.parts[0] = try exl3.loadLinear(L, L.ck, qkv_mod, "layers.{d}.kda.qkv", .{i});
+                    try L.whole(fa, .bf16);
+                    try L.whole(ga, .bf16);
+                    try L.rows(bp, h.lo, h.hi, c.kda_heads, .bf16);
+                    const rest = try L.put("layers.{d}.kda.rest", .{i});
+                    break :blk .{ .split = .{ .qkv = .{ .exl3 = ep }, .rest = rest } };
+                }
+            }
             const total_rows = qkv_rows + fa.dim(0) + ga.dim(0) + h.len();
             var buf = try cuda.DeviceBuffer.alloc(L.d, total_rows * c.hidden * 2);
             errdefer buf.free();
@@ -249,10 +265,10 @@ const Loader = struct {
         } else blk: {
             const mx = (try L.get("layers.{d}.self_attn.q_proj.weight", .{i})).dtype == .f8_e4m3; // FP4-Local's q, k, v and o
             inline for (.{ "q", "k", "v" }) |x| try L.format("layers.{d}.self_attn." ++ x ++ "_proj", .{i}, if (mx) .mxfp8 else .bf16);
-            var qkv: ?cuda.qmmf.Weight = null; // [q | k | v] as one lane weight, then the stack's bf16 rest
+            var qkv: ?projection.Proj = null; // [q | k | v] as one lane weight, then the stack's bf16 rest
             if (mx) {
                 const parts = [_]formats.Part{ .{ .rel = "self_attn.q_proj", .rows = hr }, .{ .rel = "self_attn.k_proj", .rows = hr }, .{ .rel = "self_attn.v_proj", .rows = hr } };
-                qkv = (try formats.cutProj(L, prefix, i, &parts, &.{.mxfp8}, "layers.{d}.kda.qkv")).mxfp8;
+                qkv = try formats.cutProj(L, prefix, i, &parts, &.{.mxfp8}, "layers.{d}.kda.qkv");
             } else inline for (.{ "q", "k", "v" }) |x| try L.rows(try L.get("layers.{d}.self_attn." ++ x ++ "_proj.weight", .{i}), hr[0], hr[1], all, .bf16);
             inline for (.{ "f_a", "g_a" }) |x| try L.whole(try L.get("layers.{d}.self_attn." ++ x ++ "_proj.weight", .{i}), .bf16);
             try L.rows(try L.get("layers.{d}.self_attn.b_proj.weight", .{i}), h.lo, h.hi, c.kda_heads, .bf16);
@@ -386,8 +402,12 @@ const Loader = struct {
             const parts = [_]formats.Part{ .{ .rel = "mlp.gate_proj", .rows = .{ s.lo, s.hi } }, .{ .rel = "mlp.up_proj", .rows = .{ s.lo, s.hi } } };
             const gu = try formats.cutProj(L, prefix, i, &parts, &.{ .bf16, .exl3 }, "layers.{d}.mlp.gu");
             const down = try formats.cutProj(L, prefix, i, &.{.{ .rel = "mlp.down_proj", .cols = .{ s.lo, s.hi } }}, &.{ .bf16, .exl3 }, "layers.{d}.mlp.down");
+            const w: mlp.Weights = if (gu == .bf16 and down == .bf16)
+                .{ .bf16 = .{ .gu = gu.bf16, .down = down.bf16 } }
+            else
+                .{ .proj = .{ .gu = gu, .down = down } };
             return .{
-                .w = .{ .bf16 = .{ .gu = gu.bf16, .down = down.bf16 } },
+                .w = w,
                 .width = s.len(),
                 .dims = d,
                 .limit = c.swiglu_limit,

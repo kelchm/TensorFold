@@ -6,6 +6,8 @@ const cuda_pdl = @import("cuda_pdl.zig");
 const mm_mod = @import("cuda_mm.zig");
 const index_mod = @import("cuda_index.zig");
 
+pub const Exl3Scratch = struct { xh: u64 = 0, z: u64 = 0, counters: u64 = 0, x_tmp: u64 = 0, out_tmp: u64 = 0 };
+
 /// What the forward's kernels launch from: our glue's, glm_mm's when tiled, qlinear's lane for FP8 kinds, copy_rows.
 pub const Set = struct {
     glue: *const Kernels,
@@ -14,6 +16,9 @@ pub const Set = struct {
     packs: ?*const mm_mod.Packed = null,
     prompt: bool = false,
     linear: cuda.qlinear.Linear = .{},
+    exl3_linear: ?*const cuda.exl3.Linear = null,
+    exl3_pfd: ?*const cuda.exl3.Pfdense = null,
+    exl3_scratch: Exl3Scratch = .{},
     copy_rows: ?cuda.Function = null,
     /// A decode window's DSA select on many CTAs (cuda_sparse.decodeSelect; TF_GLM_DSEL, default on).
     dsel: bool = false,

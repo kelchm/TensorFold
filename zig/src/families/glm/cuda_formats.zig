@@ -246,12 +246,26 @@ pub fn cut(L: anytype, ck: *core.Checkpoint, mods: []const []const u8, parts: []
             var infos: [3]exl3.MatrixInfo = undefined;
             var total_n: usize = 0;
             var k_width: usize = 0;
+            var native_ok = parts.len <= 3;
+            if (std.c.getenv("TF_GLM_EXL3_DENSE")) |v| {
+                if (v[0] == '0') native_ok = false;
+            }
             for (parts, mods, 0..) |q, m, j| {
                 infos[j] = try exl3.matrixInfo(ck, m);
                 const r = q.rows orelse [2]usize{ 0, infos[j].n };
                 const c = q.cols orelse [2]usize{ 0, infos[j].k };
+                if (r[0] != 0 or r[1] != infos[j].n or c[0] != 0 or c[1] != infos[j].k or !exl3.linearSupported(infos[j])) {
+                    native_ok = false;
+                }
                 if (j == 0) k_width = c[1] - c[0] else if (k_width != c[1] - c[0]) return error.UnreadableFormat;
                 total_n += r[1] - r[0];
+            }
+            if (native_ok) {
+                var ep: projection.Exl3Proj = .{ .len = @intCast(parts.len) };
+                for (mods, 0..) |m, j| {
+                    ep.parts[j] = try exl3.loadLinear(L, ck, m, name, args);
+                }
+                return .{ .exl3 = ep };
             }
             var dst = try cuda.DeviceBuffer.alloc(L.d, total_n * k_width * 2);
             errdefer dst.free();

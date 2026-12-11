@@ -223,6 +223,8 @@ pub const Buffers = struct {
     mcat: u64, // bf16 [rows][2 dims]: [enorm(me) | hnorm(hin)]
     mx: u64, // bf16 [rows][dims]: its stream
     part: u64, // fp32 [rows][dims]: this rank's partial rows a split exchange sends from
+    exl3_buf: ?cuda.DeviceBuffer = null,
+    exl3: glue.Exl3Scratch = .{},
 
     pub fn init(d: *const cuda.Driver, w: *const weights.Weights, rows: usize, prefill: bool, capacity: usize) !Buffers {
         return make(d, w, rows, prefill, capacity, rows, prefill, null, false);
@@ -447,16 +449,99 @@ pub const Buffers = struct {
         };
         out.moe.x3 = .{ .picks = p[71], .xg = p[72], .xu = p[73], .z = p[74] };
         out.kda.tmp = p[75];
+        if (twin == null) try initExl3Scratch(d, w, rows, &out);
         if (twin) |of| {
             var t = of.*;
             t.arena = out.arena;
+            t.exl3_buf = null;
             inline for (@typeInfo(@TypeOf(twin_at)).@"struct".field_names) |f| @field(t, f) = @field(out, f);
             return t;
         }
         return out;
     }
 
+    fn scanExl3Proj(proj: @import("cuda_proj.zig").Proj, m_cap: usize, max_k: *usize, max_z: *usize, max_c: *usize, max_out_tmp: *usize, has: *bool) void {
+        switch (proj) {
+            .exl3 => |ex| {
+                has.* = true;
+                for (ex.parts[0..ex.len]) |pw| {
+                    max_k.* = @max(max_k.*, pw.k);
+                    max_z.* = @max(max_z.*, cuda.exl3.Linear.zBytes(pw, m_cap));
+                    max_c.* = @max(max_c.*, cuda.exl3.Linear.counterBytes(pw));
+                    if (ex.len > 1) max_out_tmp.* = @max(max_out_tmp.*, pw.n * 4);
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn initExl3Scratch(d: *const cuda.Driver, w: *const weights.Weights, rows: usize, out: *Buffers) !void {
+        const m_cap = @min(rows, 128);
+        var has = false;
+        var max_k: usize = 0;
+        var max_z: usize = 0;
+        var max_c: usize = 0;
+        var max_out_tmp: usize = 0;
+        for (w.layers) |l| {
+            switch (l.mixer) {
+                .kda => |k| {
+                    switch (k.proj) {
+                        .split => |sp| scanExl3Proj(sp.qkv, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has),
+                        .bf16 => {},
+                    }
+                    scanExl3Proj(k.o, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
+                },
+                .mla => |a| {
+                    scanExl3Proj(a.proj, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
+                    scanExl3Proj(a.q_b, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
+                    scanExl3Proj(a.index.kw, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
+                    scanExl3Proj(a.index.qb, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
+                    scanExl3Proj(a.o, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
+                },
+            }
+            switch (l.ffn) {
+                .moe => |m| {
+                    scanExl3Proj(m.shared_gu, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
+                    scanExl3Proj(m.shared_down, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
+                },
+                .dense => |dm| switch (dm.w) {
+                    .proj => |pr| {
+                        scanExl3Proj(pr.gu, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
+                        scanExl3Proj(pr.down, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
+                    },
+                    else => {},
+                },
+            }
+        }
+        scanExl3Proj(w.head, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
+        if (!has) return;
+        const align256 = struct {
+            fn f(x: usize) usize {
+                return std.mem.alignForward(usize, @max(x, 256), 256);
+            }
+        }.f;
+        const xh_b = align256(rows * max_k * 2);
+        const z_b = align256(max_z);
+        const c_b = align256(max_c);
+        const xt_b = if (rows > 1) align256(rows * max_k * 2) else 256;
+        const ot_b = if (rows > 1 and max_out_tmp > 0) align256(@min(rows, 16) * max_out_tmp) else 256;
+        const total = xh_b + z_b + c_b + xt_b + ot_b;
+        var buf = try cuda.DeviceBuffer.alloc(d, total);
+        errdefer buf.free();
+        const base = buf.ptr;
+        try buf.fill8(0, null);
+        out.exl3_buf = buf;
+        out.exl3 = .{
+            .xh = base,
+            .z = base + xh_b,
+            .counters = base + xh_b + z_b,
+            .x_tmp = base + xh_b + z_b + c_b,
+            .out_tmp = base + xh_b + z_b + c_b + xt_b,
+        };
+    }
+
     pub fn deinit(b: *Buffers) void {
+        if (b.exl3_buf) |*eb| eb.free();
         b.arena.buf.free();
         b.* = undefined;
     }

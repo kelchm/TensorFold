@@ -255,6 +255,38 @@ pub fn dequantInto(
     try L.stream.synchronize();
 }
 
+pub fn linearSupported(info: MatrixInfo) bool {
+    return info.cb == .mul1 and (info.k2 == 10 or info.k2 == 12) and info.k % 128 == 0 and info.n % 128 == 0;
+}
+
+/// Upload an EXL3 linear `module` from `ck` directly (trellis, suh, svh) without dequantization.
+pub fn loadLinear(L: anytype, ck: *core.Checkpoint, module: []const u8, comptime name: []const u8, args: anytype) !cuda.exl3.Weight {
+    const info = try matrixInfo(ck, module);
+    if (!linearSupported(info)) return error.UnreadableExl3;
+    var buf: [256]u8 = undefined;
+    const t = try ck.get(try std.fmt.bufPrint(&buf, "{s}.trellis", .{module}));
+    const suh = try ck.get(try std.fmt.bufPrint(&buf, "{s}.suh", .{module}));
+    const svh = try ck.get(try std.fmt.bufPrint(&buf, "{s}.svh", .{module}));
+    if (suh.dtype != .f16 or suh.numel() != info.k or svh.dtype != .f16 or svh.numel() != info.n) return error.UnreadableExl3;
+    const keep_mod = @import("cuda_upload_owner.zig");
+    const pt = try keep_mod.keep(L, try cuda.DeviceBuffer.fromHost(L.d, t.bytes), name ++ ".t", args);
+    const psuh = try keep_mod.keep(L, try cuda.DeviceBuffer.fromHost(L.d, suh.bytes), name ++ ".suh", args);
+    const psvh = try keep_mod.keep(L, try cuda.DeviceBuffer.fromHost(L.d, svh.bytes), name ++ ".svh", args);
+    const st = cuda.exl3.strides(info.k, info.n, info.k2, false);
+    return .{
+        .trellis = pt,
+        .suh = psuh,
+        .svh = psvh,
+        .bias = 0,
+        .k = @intCast(info.k),
+        .n = @intCast(info.n),
+        .halves = info.k2,
+        .codebook = info.cb,
+        .stride_k = st.k,
+        .stride_nb = st.nb,
+    };
+}
+
 /// Layer `i`'s EXL3 experts through `L` (cuda_weights' loader): gate, up by `cut`'s tile columns, down by its rows.
 /// Every expert and projection keeps its own width (its trellis's last dimension); the tables hold them by expert.
 pub fn load(L: anytype, i: u32, count: usize, dims: usize, inter: usize, cut: Span) !Experts {

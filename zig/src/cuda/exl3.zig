@@ -314,6 +314,91 @@ pub const Linear = struct {
     }
 };
 
+/// Prefill dense EXL3 GEMM (pfdense cfg=5: BM=128, WM=2, WN=4, KS=2, NST=2) for 5-bit (k2=10) and 6-bit (k2=12) mul1.
+pub const Pfdense = struct {
+    mod_k10: Module,
+    mod_k12: Module,
+    fn_k10: Function,
+    fn_k12: Function,
+
+    const ArgsC = extern struct {
+        xh: u64,
+        t: u64,
+        stride_k: i64,
+        stride_nb: i64,
+        svh: u64,
+        bias: u64,
+        out: u64,
+        o_stride: i64,
+        m: c_int,
+        k: c_int,
+        n: c_int,
+        group: c_int,
+        out_type: c_int,
+    };
+
+    pub fn load(d: *const Driver) !Pfdense {
+        if (!kernels.available) return error.BuiltWithoutKernels;
+        var mod_k10 = try Module.load(d, kernels.exl3_pfdense_k10);
+        errdefer mod_k10.unload();
+        var mod_k12 = try Module.load(d, kernels.exl3_pfdense_k12);
+        errdefer mod_k12.unload();
+        const fn_k10 = try mod_k10.function("_ZN9dsv41_pfd10pfd_kernelILi10ELb0ENS_3CfgILi128ELi2ELi4ELi2ELi2EEEEEvNS_4ArgsE");
+        const fn_k12 = try mod_k12.function("_ZN9dsv41_pfd10pfd_kernelILi12ELb0ENS_3CfgILi128ELi2ELi4ELi2ELi2EEEEEvNS_4ArgsE");
+        return .{ .mod_k10 = mod_k10, .mod_k12 = mod_k12, .fn_k10 = fn_k10, .fn_k12 = fn_k12 };
+    }
+
+    pub fn unload(p: *Pfdense) void {
+        p.mod_k10.unload();
+        p.mod_k12.unload();
+    }
+
+    pub fn supports(w: Weight) bool {
+        return w.codebook == .mul1 and (w.halves == 10 or w.halves == 12) and w.k % 128 == 0 and w.n % 128 == 0 and w.sk == 0;
+    }
+
+    pub fn matmul(p: *const Pfdense, lin: *const Linear, s: Stream, w: Weight, x: u64, x_dtype: DType, m: usize, y: u64, y_dtype: DType, o_stride: usize, xh: u64) !void {
+        if (!supports(w) or m == 0 or xh == 0) return error.Exl3Shape;
+        var r: launch_.Args = .{};
+        r.add(x);
+        r.add(w.suh);
+        r.add(xh);
+        r.add(@as(i32, @backingInt(x_dtype)));
+        r.add(@as(i32, @intCast(m)));
+        r.add(@as(i32, @intCast(w.k)));
+        try launch_.launch(lin.rot_in, .{
+            .grid = .{ .x = @intCast((w.k / 128 + 3) / 4), .y = @intCast(m), .z = 1 },
+            .block = .{ .x = 128, .y = 1, .z = 1 },
+            .shared = 0,
+            .pdl = lin.pdl,
+        }, s, &r);
+
+        const fn_k = if (w.halves == 10) p.fn_k10 else p.fn_k12;
+        const smem: u32 = if (w.halves == 10) 37888 else 38912; // Lay<K2, false, Cfg<128,2,4,2,2>>::SMEM
+        var args: launch_.Args = .{};
+        args.add(ArgsC{
+            .xh = xh,
+            .t = w.trellis,
+            .stride_k = @intCast(w.stride_k),
+            .stride_nb = @intCast(w.stride_nb),
+            .svh = w.svh,
+            .bias = w.bias,
+            .out = y,
+            .o_stride = @intCast(o_stride),
+            .m = @intCast(m),
+            .k = @intCast(w.k),
+            .n = @intCast(w.n),
+            .group = 1,
+            .out_type = @backingInt(y_dtype),
+        });
+        try launch_.launch(fn_k, .{
+            .grid = .{ .x = @intCast(((m + 127) / 128) * (w.n >> 7)), .y = 1, .z = 1 },
+            .block = .{ .x = 256, .y = 1, .z = 1 },
+            .shared = smem,
+        }, s, &args);
+    }
+};
+
 /// Members one group launch takes: 2 or 3 4-bit mul1 layers of one K and one warp count, at 1 to 16 rows.
 pub fn groupable(ws: []const Weight, m: usize) bool {
     if (ws.len < 2 or ws.len > 3 or m < 1 or m > 16) return false;

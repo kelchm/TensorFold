@@ -92,6 +92,7 @@ const Sources = struct {
         switch (w) {
             .bf16 => |p| s.add(p),
             .fp8g, .mxfp8 => |q| s.lane(q),
+            .exl3 => |ex| if (ex.len > 0) s.add(ex.parts[0].trellis),
         }
     }
 };
@@ -104,7 +105,7 @@ fn sources(l: weights.Layer, site: Site) Sources {
             .kda => |k| switch (k.proj) {
                 .bf16 => |p| s.add(p),
                 .split => |sp| {
-                    s.lane(sp.qkv);
+                    s.proj(sp.qkv);
                     s.add(sp.rest);
                 },
             },
@@ -125,6 +126,7 @@ fn sources(l: weights.Layer, site: Site) Sources {
                 },
                 .bf16 => |x| s.add(x.gu),
                 .mxfp8 => |x| s.lane(x.gu),
+                .proj => |x| s.proj(x.gu),
             },
         },
         .o => switch (l.mixer) {

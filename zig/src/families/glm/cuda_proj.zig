@@ -4,9 +4,15 @@ const std = @import("std");
 const cuda = @import("cuda");
 const glue = @import("cuda_glue.zig");
 const b16 = @import("cuda_b16.zig");
+const cuda_pdl = @import("cuda_pdl.zig");
 
-/// A rank's projection: bf16 rows for the glue, or FP8_PB_WO's block FP8 or MXFP8, packed for the lane as stored.
-pub const Proj = union(enum) { bf16: u64, fp8g: cuda.qmmf.Weight, mxfp8: cuda.qmmf.Weight };
+pub const Exl3Proj = struct {
+    parts: [3]cuda.exl3.Weight = undefined,
+    len: u8 = 0,
+};
+
+/// A rank's projection: bf16 rows for the glue, FP8_PB_WO / MXFP8 for qlinear, or native EXL3 weights.
+pub const Proj = union(enum) { bf16: u64, fp8g: cuda.qmmf.Weight, mxfp8: cuda.qmmf.Weight, exl3: Exl3Proj };
 
 /// x [m][k] (rows `x_stride` apart) by `w` into out [m][n]: bf16, or fp32 with `wide`; `part` the bf16 path's slices.
 pub fn matmul(set: glue.Set, stream: cuda.Stream, w: Proj, x: u64, x_stride: usize, out: u64, part: u64, m: usize, n: usize, k: usize, wide: bool) !void {
@@ -20,6 +26,54 @@ pub fn matmul(set: glue.Set, stream: cuda.Stream, w: Proj, x: u64, x_stride: usi
             const in: cuda.qlinear.Rows = .{ .x = x, .ldx = x_stride };
             const f: cuda.qlinear.Weight = if (w == .fp8g) .{ .fp8g = q } else .{ .mxfp8 = q };
             return if (wide) set.linear.decodeF32(stream, f, in, out, m) else set.linear.decode(stream, f, in, out, m);
+        },
+        .exl3 => |ex| {
+            const lin = set.exl3_linear orelse return error.FormatNotLoaded;
+            const sc = set.exl3_scratch;
+            var total_n: usize = 0;
+            for (ex.parts[0..ex.len]) |pw| {
+                if (pw.k != k) return error.ShapeMismatch;
+                total_n += pw.n;
+            }
+            if (total_n != n or ex.len == 0) return error.ShapeMismatch;
+            var x_in = x;
+            if (m > 1 and x_stride != k) {
+                const cr = set.copy_rows orelse return error.FormatNotLoaded;
+                if (sc.x_tmp == 0) return error.Exl3Scratch;
+                var ca: cuda.Args = .{};
+                ca.add(x);
+                ca.add(@as(c_longlong, @intCast(x_stride * 2)));
+                ca.add(sc.x_tmp);
+                ca.add(@as(c_longlong, @intCast(k * 2)));
+                ca.add(@as(c_int, @intCast(m)));
+                ca.add(@as(c_int, @intCast(k * 2)));
+                try cuda_pdl.launch(cr, .{ .grid = .{ .x = @intCast((m * k * 2 + 255) / 256) }, .block = .{ .x = 256 } }, stream, &ca);
+                x_in = sc.x_tmp;
+            }
+            const elem_bytes: usize = if (wide) 4 else 2;
+            const y_dtype: cuda.exl3.DType = if (wide) .f32 else .bf16;
+            var n_off: usize = 0;
+            for (ex.parts[0..ex.len]) |pw| {
+                const out_p = out + n_off * elem_bytes;
+                if (m <= 128 and (ex.len == 1 or m == 1)) {
+                    try lin.matmul(stream, pw, x_in, .bf16, m, out_p, y_dtype, sc.xh, sc.z, sc.counters);
+                } else if (m <= 16 and ex.len > 1 and sc.out_tmp != 0) {
+                    const cr = set.copy_rows orelse return error.FormatNotLoaded;
+                    try lin.matmul(stream, pw, x_in, .bf16, m, sc.out_tmp, y_dtype, sc.xh, sc.z, sc.counters);
+                    var ca: cuda.Args = .{};
+                    ca.add(sc.out_tmp);
+                    ca.add(@as(c_longlong, @intCast(pw.n * elem_bytes)));
+                    ca.add(out_p);
+                    ca.add(@as(c_longlong, @intCast(n * elem_bytes)));
+                    ca.add(@as(c_int, @intCast(m)));
+                    ca.add(@as(c_int, @intCast(pw.n * elem_bytes)));
+                    try cuda_pdl.launch(cr, .{ .grid = .{ .x = @intCast((m * pw.n * elem_bytes + 255) / 256) }, .block = .{ .x = 256 } }, stream, &ca);
+                } else {
+                    const pfd = set.exl3_pfd orelse return error.FormatNotLoaded;
+                    try pfd.matmul(lin, stream, pw, x_in, .bf16, m, out_p, y_dtype, n, sc.xh);
+                }
+                n_off += pw.n;
+            }
         },
     }
 }
