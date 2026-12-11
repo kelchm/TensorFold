@@ -7,6 +7,12 @@ extern "C" __global__ void __launch_bounds__(1024) tf_draw_rows(const __nv_bfloa
     tf_sample::draw<false, true>(L, V, rule, meta, 0, TOK, nullptr, nullptr);
 }
 
+// Same as tf_draw_rows with per-row Exact Maximal Coupling draft distributions `mc`.
+extern "C" __global__ void __launch_bounds__(1024) tf_draw_rows_mc(const __nv_bfloat16* L, unsigned V, const tf_sample::Rule* rule,
+                                                                   const int* meta, unsigned* TOK, const tf_sample::DraftDist* mc) {
+    tf_sample::draw<false, true>(L, V, rule, meta, 0, TOK, nullptr, nullptr, mc);
+}
+
 // The same with IDS mapping each row's columns to token ids (a draft head's vocabulary); IDS null: whole head.
 extern "C" __global__ void __launch_bounds__(1024) tf_draw_ids_rows(const __nv_bfloat16* L, unsigned V, const tf_sample::Rule* rule,
                                                                     const int* meta, int offset, unsigned* TOK,

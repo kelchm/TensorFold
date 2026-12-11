@@ -39,6 +39,53 @@ fn raceUniform(seed: u64, pos: u32, id: u32) f32 {
     return @min(uniform24(seed, pos, id), below_one);
 }
 
+var max_couple_mode: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=off, 2=lone(S==1), 3=all(S>=1)
+pub fn maxCoupleMode() u8 {
+    const v = max_couple_mode.load(.monotonic);
+    if (v != 0) return v;
+    const mode: u8 = if (std.c.getenv("TF_GLM_MAX_COUPLE")) |s|
+        (if (s[0] == '0') 1 else if (s[0] == '2') 3 else 2)
+    else
+        2;
+    max_couple_mode.store(mode, .monotonic);
+    return mode;
+}
+pub fn maxCoupleOn() bool {
+    return maxCoupleMode() >= 2;
+}
+
+var mc_qtemp_bits: std.atomic.Value(u32) = .init(0xFFFF_FFFF);
+var mc_qtemp_override: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=default, 2=override
+fn mcQTemp(t: usize) f32 {
+    const mode = mc_qtemp_override.load(.monotonic);
+    if (mode == 1) return if (t == 1) 1.05 else 1.15;
+    if (mode == 2) return @bitCast(mc_qtemp_bits.load(.monotonic));
+    if (std.c.getenv("TF_GLM_MC_QTEMP")) |s| {
+        const val = std.fmt.parseFloat(f32, std.mem.span(s)) catch 1.05;
+        mc_qtemp_bits.store(@bitCast(val), .monotonic);
+        mc_qtemp_override.store(2, .monotonic);
+        return val;
+    }
+    mc_qtemp_override.store(1, .monotonic);
+    return if (t == 1) 1.05 else 1.15;
+}
+
+var mc_ptemp_bits: std.atomic.Value(u32) = .init(0xFFFF_FFFF);
+var mc_ptemp_override: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=default, 2=override
+fn mcPTemp(t: usize) f32 {
+    const mode = mc_ptemp_override.load(.monotonic);
+    if (mode == 1) return if (t == 1) 1.55 else 1.95;
+    if (mode == 2) return @bitCast(mc_ptemp_bits.load(.monotonic));
+    if (std.c.getenv("TF_GLM_MC_PTEMP")) |s| {
+        const val = std.fmt.parseFloat(f32, std.mem.span(s)) catch 1.55;
+        mc_ptemp_bits.store(@bitCast(val), .monotonic);
+        mc_ptemp_override.store(2, .monotonic);
+        return val;
+    }
+    mc_ptemp_override.store(1, .monotonic);
+    return if (t == 1) 1.55 else 1.95;
+}
+
 var couple_scale_bits: std.atomic.Value(u32) = .init(0xFFFF_FFFF);
 fn coupleScale() f32 {
     const raw = couple_scale_bits.load(.monotonic);
@@ -91,8 +138,8 @@ fn wbScale2() f32 {
     return val;
 }
 
-/// Stream `i`'s 7 drafts: each row's best of every rank's 16 by logit plus codebook score; coupled Gumbel-Max when sampled.
-pub fn select(dr: *const df.Drafter, i: usize, M: usize, q: df.Req) void {
+/// Stream `i`'s 7 drafts: Exact Maximal Coupling at S==1 (optimal TV overlap) and coupled Gumbel-Max at S>=2 (cross-stream oracle).
+pub fn select(dr: *const df.Drafter, i: usize, M: usize, S: usize, q: df.Req) void {
     const out = q.out.?;
     const alpha = coupleScale();
     const rl_opt: ?sampler.Rule = if (alpha > 0.0) q.rule else null;
@@ -172,15 +219,19 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, q: df.Req) void {
                 }
                 ord[b] = key_idx;
             }
+            const use_race = (rl.top_k == 0 or rl.top_k > 1024);
+            const mc_mode = maxCoupleMode();
+            const use_mc = use_race and (mc_mode == 3 or (mc_mode == 2 and S == 1));
+            const filt_inv_t: f32 = if (use_mc) (rl.inv_t / mcQTemp(t)) else rl.inv_t;
             var keep: usize = n;
             if (rl.top_k > 0 and rl.top_k < keep) keep = rl.top_k;
-            const max_v: f32 = sc[ord[0]] * rl.inv_t;
+            const max_v: f32 = sc[ord[0]] * filt_inv_t;
             if (rl.top_p > 0.0 and rl.top_p < 1.0) {
                 var z_all: f32 = 0.0;
-                for (0..keep) |j| z_all += @exp(sc[ord[j]] * rl.inv_t - max_v);
+                for (0..keep) |j| z_all += @exp(sc[ord[j]] * filt_inv_t - max_v);
                 var cum: f32 = 0.0;
                 for (0..keep) |j| {
-                    cum += @exp(sc[ord[j]] * rl.inv_t - max_v) / z_all;
+                    cum += @exp(sc[ord[j]] * filt_inv_t - max_v) / z_all;
                     if (cum >= rl.top_p) {
                         keep = j + 1;
                         break;
@@ -190,44 +241,100 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, q: df.Req) void {
             if (rl.min_log > -std.math.inf(f32)) {
                 const floor_v = max_v + rl.min_log;
                 var j: usize = 1;
-                while (j < keep and sc[ord[j]] * rl.inv_t >= floor_v) j += 1;
+                while (j < keep and sc[ord[j]] * filt_inv_t >= floor_v) j += 1;
                 keep = j;
             }
-            // Coupled keyed Gumbel-Max race at exact target position (q.pos + t).
             const pos32: u32 = @intCast(q.pos + @as(i64, @intCast(t)));
-            const use_race = (rl.top_k == 0 or rl.top_k > 1024);
-            const g_scale: f32 = alpha / rl.inv_t;
-            var eff: [TOPK]f32 = undefined;
-            var best_j: usize = 0;
-            var best_eff: f32 = -std.math.inf(f32);
-            for (0..n) |j| {
-                const m = ord[j];
-                const u = if (use_race) raceUniform(rl.seed, pos32, c[m].id) else uniform24(rl.seed, pos32, c[m].id);
-                const g_noise: f32 = -@log(-@log(u));
-                const e_val = sc[m] + g_noise * g_scale;
-                eff[j] = e_val;
-                if (j < keep and (j == 0 or e_val > best_eff)) {
-                    best_eff = e_val;
-                    best_j = j;
+            if (use_mc and keep > 0) {
+                // Exact Maximal Coupling (Leviathan et al. 2023): calibrated discrete proposal q over ord[0..keep-1],
+                // deterministic draw from q, DraftDist for sample.cu, and ZERO-BIAS pre-draw certainty p_pick = 1/z_cal!
+                const q_inv_t: f32 = filt_inv_t;
+                const q_max: f32 = max_v;
+                var q_probs: [TOPK]f32 = @splat(0.0);
+                var z_q: f32 = 0.0;
+                for (0..keep) |j| {
+                    const e = @exp(sc[ord[j]] * q_inv_t - q_max);
+                    q_probs[j] = e;
+                    z_q += e;
                 }
+                const inv_zq: f32 = if (z_q > 0.0) 1.0 / z_q else 0.0;
+                for (0..keep) |j| q_probs[j] *= inv_zq;
+                // Deterministic inverse-CDF draw from q (independent PRNG tag from target accept & residual tags).
+                const u_draw: f32 = raceUniform(rl.seed, pos32, 0x5A17D001);
+                var cum_q: f32 = 0.0;
+                var last_pos: usize = 0;
+                var best_j: usize = 0;
+                var picked: bool = false;
+                for (0..keep) |j| {
+                    if (q_probs[j] > 0.0) last_pos = j;
+                    cum_q += q_probs[j];
+                    if (u_draw <= cum_q and q_probs[j] > 0.0) {
+                        best_j = j;
+                        picked = true;
+                        break;
+                    }
+                }
+                if (!picked) best_j = last_pos;
+                const best_m = ord[best_j];
+                // Populate DraftDist for sample.cu verification.
+                var dist: sampler.DraftDist = .{
+                    .draft_id = c[best_m].id,
+                    .n = @intCast(keep),
+                    .q_draft = q_probs[best_j],
+                };
+                for (0..keep) |j| {
+                    dist.ids[j] = c[ord[j]].id;
+                    dist.q[j] = q_probs[j];
+                }
+                if (q.slot < dr.slots.items.len) dr.slots.items[q.slot].mc_dists[t - 1] = dist;
+                // Zero-bias pre-draw survival estimate strictly from pre-codebook logits c[m].v (monotone in drafter certainty,
+                // 100% independent of all realized draws d_1..d_7 so adaptive verify width W introduces zero marginal bias).
+                var c_max: f32 = c[0].v;
+                for (1..n) |m| if (c[m].v > c_max) {
+                    c_max = c[m].v;
+                };
+                const cal_denom: f64 = dr.temp * @as(f64, mcPTemp(t));
+                var z_cal: f64 = 0.0;
+                for (0..n) |m| z_cal += @exp(@as(f64, c[m].v - c_max) / cal_denom);
+                out[t - 1] = c[best_m].id;
+                if (q.probs) |p| p[t - 1] = if (z_cal > 0.0) 1.0 / z_cal else 0.0;
+                prev = c[best_m].id;
+            } else {
+                // Coupled keyed Gumbel-Max race at exact target position (q.pos + t).
+                if (q.slot < dr.slots.items.len) dr.slots.items[q.slot].mc_dists[t - 1] = .{};
+                const g_scale: f32 = alpha / rl.inv_t;
+                var eff: [TOPK]f32 = undefined;
+                var best_j: usize = 0;
+                var best_eff: f32 = -std.math.inf(f32);
+                for (0..n) |j| {
+                    const m = ord[j];
+                    const u = if (use_race) raceUniform(rl.seed, pos32, c[m].id) else uniform24(rl.seed, pos32, c[m].id);
+                    const g_noise: f32 = -@log(-@log(u));
+                    const e_val = sc[m] + g_noise * g_scale;
+                    eff[j] = e_val;
+                    if (j < keep and (j == 0 or e_val > best_eff)) {
+                        best_eff = e_val;
+                        best_j = j;
+                    }
+                }
+                const best_m = ord[best_j];
+                const ptemp = couplePtemp(t);
+                const p_pick: f64 = if (ptemp > 0.0) blk: {
+                    // Calibrated conditional acceptance prob P(target agrees | shared G) over all n candidates.
+                    const denom: f64 = dr.temp * @as(f64, ptemp);
+                    var z_eff: f64 = 0;
+                    for (0..n) |j| z_eff += @exp(@as(f64, eff[j] - best_eff) / denom);
+                    break :blk 1.0 / z_eff;
+                } else blk: {
+                    const sc_max = sc[ord[0]];
+                    var z: f64 = 0;
+                    for (sc[0..n]) |x| z += @exp(@as(f64, x - sc_max) / dr.temp);
+                    break :blk @exp(@as(f64, sc[best_m] - sc_max) / dr.temp) / z;
+                };
+                out[t - 1] = c[best_m].id;
+                if (q.probs) |p| p[t - 1] = p_pick;
+                prev = c[best_m].id;
             }
-            const best_m = ord[best_j];
-            const ptemp = couplePtemp(t);
-            const p_pick: f64 = if (ptemp > 0.0) blk: {
-                // Calibrated conditional acceptance prob P(target agrees | shared G) over all n candidates.
-                const denom: f64 = dr.temp * @as(f64, ptemp);
-                var z_eff: f64 = 0;
-                for (0..n) |j| z_eff += @exp(@as(f64, eff[j] - best_eff) / denom);
-                break :blk 1.0 / z_eff;
-            } else blk: {
-                const sc_max = sc[ord[0]];
-                var z: f64 = 0;
-                for (sc[0..n]) |x| z += @exp(@as(f64, x - sc_max) / dr.temp);
-                break :blk @exp(@as(f64, sc[best_m] - sc_max) / dr.temp) / z;
-            };
-            out[t - 1] = c[best_m].id;
-            if (q.probs) |p| p[t - 1] = p_pick;
-            prev = c[best_m].id;
         } else {
             const g_denom: f64 = dr.temp * (if (t == 1) @as(f64, 1.45) else @as(f64, 1.75));
             var z: f64 = 0;

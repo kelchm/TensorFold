@@ -100,6 +100,7 @@ pub const Slot = struct {
     v_row0: usize = 0,
     v_rows: usize = 0,
     v_pos0: i64 = 0,
+    mc_dists: [BLOCK - 1]sampler.DraftDist = @splat(.{}),
 };
 
 /// One stream's request: `n` rows of its last verify into its context first (0: none), the anchor, rank 0's `out`.
@@ -236,7 +237,7 @@ pub const Drafter = struct {
     pub fn noteVerify(dr: *Drafter, i: u32, row0: usize, rows: usize, pos0: usize, first: bool) !void {
         if (first) dr.verifies += 1; // a shared verify's parts share one
         const s = try dr.slot(i);
-        s.* = .{ .ring = s.ring, .from = s.from, .v_step = dr.verifies, .v_row0 = row0, .v_rows = rows, .v_pos0 = @intCast(pos0) };
+        s.* = .{ .ring = s.ring, .from = s.from, .v_step = dr.verifies, .v_row0 = row0, .v_rows = rows, .v_pos0 = @intCast(pos0), .mc_dists = s.mc_dists };
     }
 
     /// A prompt chunk on slot `i` (rows start.. of a `len`-id prompt): its rows within the last window into the ring.
@@ -265,6 +266,12 @@ pub const Drafter = struct {
         try block.upload(dr, e, dr.cpos, std.mem.sliceAsBytes(dr.h_cpos[0..N]));
         try block.upload(dr, e, dr.crings, std.mem.sliceAsBytes(dr.h_crings[0..N]));
         try block.ingestPass(dr, e, N);
+    }
+
+    /// Maximal-coupling proposal distribution for `slot_idx`'s `idx`-th drafted token (0..BLOCK-2).
+    pub fn draftDist(dr: *const Drafter, slot_idx: usize, idx: usize) sampler.DraftDist {
+        if (slot_idx < dr.slots.items.len and idx < BLOCK - 1) return dr.slots.items[slot_idx].mc_dists[idx];
+        return .{};
     }
 
     /// Kept rows into each context, then the block pass for every stream (every rank); rank 0 selects 7 drafts each.
@@ -305,7 +312,9 @@ pub const Drafter = struct {
                 dr.h_bpos[i * BLOCK + t] = @intCast(q.pos + @as(i64, @intCast(t)));
             }
         }
-        const nch: usize = std.math.clamp((max_t + 127) / 128, 1, CH);
+        // SM-aware chunk cap: keep S*8*nch <= ~96 CTAs (2 waves on GB10), cutting pacc traffic 5.3x at S=4 long context.
+        const max_ch: usize = @max(@as(usize, 1), @min(CH, (96 + S * 8 - 1) / (S * 8)));
+        const nch: usize = std.math.clamp((max_t + 127) / 128, 1, max_ch);
         const M = S * BLOCK;
         try block.upload(dr, e, dr.ids, std.mem.sliceAsBytes(dr.h_ids[0..M]));
         try block.upload(dr, e, dr.bpos, std.mem.sliceAsBytes(dr.h_bpos[0..M]));
@@ -322,7 +331,7 @@ pub const Drafter = struct {
             const m_sel = if (dr.world == 1) S * (BLOCK - 1) else M;
             try cuda.memory.download(e.d, dr.gtk, std.mem.sliceAsBytes(dr.cand[0..@import("dflash_candidates.zig").Layout.init(dr.world, m_sel, CW).read]));
             try cuda.memory.download(e.d, dr.g, std.mem.sliceAsBytes(dr.gh[0 .. m_sel * RANK]));
-            for (active, 0..) |q, i| select.select(dr, i, m_sel, q);
+            for (active, 0..) |q, i| select.select(dr, i, m_sel, S, q);
             if (dr.log > dr.calls) for (active) |q| std.log.info("dflash2 round {d}: slot {d} pos {d} kept {d} anchor {d} drafts {any}", .{ dr.calls, q.slot, q.pos, q.n, q.anchor, q.out.?[0 .. BLOCK - 1] });
             if (dr.calls % 256 == 255) std.log.info("dflash2: {d} rounds, {d} contexts restarted", .{ dr.calls + 1, dr.lost });
         }

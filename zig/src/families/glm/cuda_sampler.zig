@@ -16,6 +16,19 @@ pub fn check(s: ?Sampling) ?Sampling {
 
 pub const Rule = cuda.sample.Rule;
 
+/// Per-row discrete proposal distribution for Exact Maximal Coupling (matches sample.cu DraftDist, 144 bytes).
+pub const DraftDist = extern struct {
+    draft_id: u32 = 0,
+    n: u32 = 0, // 0 = disabled (standard Gumbel-Max), 1..16 = exact maximal coupling
+    q_draft: f32 = 0,
+    pad: u32 = 0,
+    ids: [16]u32 = @splat(0),
+    q: [16]f32 = @splat(0),
+};
+comptime {
+    std.debug.assert(@sizeOf(DraftDist) == 144);
+}
+
 /// The rule sample.cu reads for `s` (cuda.sample.rule over lanes.gpu_rule).
 pub fn rule(s: Sampling) Rule {
     return cuda.sample.rule(s);
@@ -34,6 +47,8 @@ pub const Sampler = struct {
     module: cuda.Module,
     tf_draw: cuda.Function,
     tf_draw_rows: cuda.Function,
+    tf_draw_mc: cuda.Function,
+    tf_draw_rows_mc: cuda.Function,
     tf_logprob_rows: cuda.Function,
     tf_grammar_mask: cuda.Function,
     vocab: usize,
@@ -42,6 +57,7 @@ pub const Sampler = struct {
     stage: cuda.DeviceBuffer, // bf16, rows * vocab: every rank's columns as one block a rank (gather)
     rule: cuda.DeviceBuffer,
     meta: cuda.DeviceBuffer,
+    mc: cuda.DeviceBuffer, // DraftDist[slots] for Exact Maximal Coupling
     tok: cuda.DeviceBuffer,
     prob: cuda.DeviceBuffer,
 
@@ -50,6 +66,8 @@ pub const Sampler = struct {
         errdefer m.unload();
         const f = try m.function("tf_draw");
         const fr = try m.function("tf_draw_rows");
+        const fmc = try m.function("tf_draw_mc");
+        const frmc = try m.function("tf_draw_rows_mc");
         const lp = try m.function("tf_logprob_rows");
         const gm = try m.function("tf_grammar_mask");
         var full = try cuda.DeviceBuffer.alloc(d, rows * vocab * 2);
@@ -61,15 +79,18 @@ pub const Sampler = struct {
         errdefer r.free();
         var meta = try cuda.DeviceBuffer.alloc(d, slots * 16);
         errdefer meta.free();
+        var mc = try cuda.DeviceBuffer.alloc(d, slots * @sizeOf(DraftDist));
+        errdefer mc.free();
         var tok = try cuda.DeviceBuffer.alloc(d, rows * 4);
         errdefer tok.free();
         const prob = try cuda.DeviceBuffer.alloc(d, rows * 4);
-        return .{ .d = d, .module = m, .tf_draw = f, .tf_draw_rows = fr, .tf_logprob_rows = lp, .tf_grammar_mask = gm, .vocab = vocab, .rows = rows, .full = full, .stage = stage, .rule = r, .meta = meta, .tok = tok, .prob = prob };
+        return .{ .d = d, .module = m, .tf_draw = f, .tf_draw_rows = fr, .tf_draw_mc = fmc, .tf_draw_rows_mc = frmc, .tf_logprob_rows = lp, .tf_grammar_mask = gm, .vocab = vocab, .rows = rows, .full = full, .stage = stage, .rule = r, .meta = meta, .mc = mc, .tok = tok, .prob = prob };
     }
 
     pub fn deinit(s: *Sampler) void {
         s.prob.free();
         s.tok.free();
+        s.mc.free();
         s.meta.free();
         s.rule.free();
         s.stage.free();
@@ -132,6 +153,52 @@ pub const Sampler = struct {
         args.add(s.meta.ptr);
         args.add(s.tok.ptr);
         try cuda.launch.launch(s.tf_draw_rows, .{ .grid = .{ .x = @intCast(total_rows) }, .block = .{ .x = 1024 } }, stream, &args);
+        try stream.synchronize();
+        try s.tok.download(0, std.mem.sliceAsBytes(out[0..total_rows]));
+    }
+
+    /// Single-stream Exact Maximal Coupling draw (`dists.len == rows`).
+    pub fn drawAtMc(s: *Sampler, stream: cuda.Stream, logits: u64, rows: usize, first: u64, r: Rule, dists: []const DraftDist, out: []u32) !void {
+        std.debug.assert(rows <= s.rows and dists.len == rows and out.len >= rows and first >= 1);
+        try s.rule.uploadAsync(0, std.mem.asBytes(&r), stream.handle);
+        const meta = [4]i32{ @intCast(first - 1), 0, 0, 0 };
+        try s.meta.uploadAsync(0, std.mem.asBytes(&meta), stream.handle);
+        try s.mc.uploadAsync(0, std.mem.sliceAsBytes(dists), stream.handle);
+        var args: cuda.Args = .{};
+        args.add(logits);
+        args.add(@as(u32, @intCast(s.vocab)));
+        args.add(s.rule.ptr);
+        args.add(s.meta.ptr);
+        args.add(@as(i32, 0));
+        args.add(s.tok.ptr);
+        args.add(s.mc.ptr);
+        try cuda.launch.launch(s.tf_draw_mc, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, stream, &args);
+        try stream.synchronize();
+        try s.tok.download(0, std.mem.sliceAsBytes(out[0..rows]));
+    }
+
+    /// Batched multi-stream Exact Maximal Coupling draw (`dists.len == total_rows`).
+    pub fn drawBatchMc(s: *Sampler, stream: cuda.Stream, logits: u64, total_rows: usize, parts: []const BatchPart, dists: []const DraftDist, out: []u32) !void {
+        std.debug.assert(total_rows <= s.rows and total_rows <= 64 and dists.len == total_rows and out.len >= total_rows and parts.len <= 16);
+        var rules: [64]Rule = undefined;
+        var metas: [64]i32 = undefined;
+        for (parts) |p| {
+            for (0..p.rows) |j| {
+                rules[p.row0 + j] = p.rule;
+                metas[p.row0 + j] = @intCast(p.first - 1 + j);
+            }
+        }
+        try s.rule.uploadAsync(0, std.mem.sliceAsBytes(rules[0..total_rows]), stream.handle);
+        try s.meta.uploadAsync(0, std.mem.sliceAsBytes(metas[0..total_rows]), stream.handle);
+        try s.mc.uploadAsync(0, std.mem.sliceAsBytes(dists), stream.handle);
+        var args: cuda.Args = .{};
+        args.add(logits);
+        args.add(@as(u32, @intCast(s.vocab)));
+        args.add(s.rule.ptr);
+        args.add(s.meta.ptr);
+        args.add(s.tok.ptr);
+        args.add(s.mc.ptr);
+        try cuda.launch.launch(s.tf_draw_rows_mc, .{ .grid = .{ .x = @intCast(total_rows) }, .block = .{ .x = 1024 } }, stream, &args);
         try stream.synchronize();
         try s.tok.download(0, std.mem.sliceAsBytes(out[0..total_rows]));
     }

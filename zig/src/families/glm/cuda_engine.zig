@@ -205,7 +205,7 @@ pub const Engine = struct {
             e.free(0);
             e.seqs.deinit(gpa);
         }
-        const solo_on = o.settings.solo;
+        const solo_on = o.settings.solo or (world == 1 and std.c.getenv("TF_GLM_CHUNK_SOLO") == null);
         e.bp = try fw.Buffers.initPrompt(d, &e.w, prompt_solo.bufferRows(solo_on), o.capacity, o.settings.pages and o.settings.kv8);
         errdefer e.bp.deinit();
         if (solo_on and rank == 0) std.log.info("glm: prompt passes of {d} rows, {d} while another stream decodes", .{ fw.solo_rows, fw.prefill_rows });
@@ -436,6 +436,8 @@ pub const Engine = struct {
             if (e.kv_ctx.counts) |c| c.owner_prompts += 1;
         }
         if (start + rows <= len -| @as(usize, @intCast(dflash.WIN))) f.taps = null; // none read (dflash.promptRun)
+        const last = start + rows == len;
+        f.skip_finish = !last and e.prompt_logprobs == null and !(e.mtp and e.w.mtp != null);
         const as_i32: []const i32 = @ptrCast(part);
         if (marks) |m| if (start > 0 and std.mem.indexOfScalar(u32, m.at, @intCast(start)) != null) m.call(m.ctx, @intCast(start));
         f.prof = e.prompt_profs[if (rows <= 64) 0 else if (rows <= 256) 1 else if (rows <= 1024) 2 else 3];
@@ -465,7 +467,6 @@ pub const Engine = struct {
         if (e.drafter) |dr| try dr.prompt(e, e.slot, start, rows, len);
         stamp.end();
         stamp = prof_mod.span(f.prof, e.stream, .draw);
-        const last = start + rows == len;
         var first: ?u32 = null;
         if (last) {
             var t: [1]u32 = undefined;
@@ -510,7 +511,18 @@ pub const Engine = struct {
         try f.run(@ptrCast(ids));
         if (e.drafter) |dr| try dr.noteVerify(e.slot, 0, ids.len, at, true);
         e.cur.rows_at = e.bd.fnormed;
-        try e.draw(e.bd.logits, ids.len, at + 1, bits, out);
+        if (@import("dflash_select.zig").maxCoupleOn() and !e.structured and e.spans.len == 1 and e.cur.sampling != null and e.drafter != null and bits == 0 and ids.len > 1) {
+            const dr = e.drafter.?;
+            var dists: [fw.window_rows]sampler.DraftDist = @splat(.{});
+            for (0..ids.len - 1) |r| {
+                const d = dr.draftDist(e.slot, r);
+                if (d.n > 0 and d.draft_id == ids[r + 1]) dists[r] = d;
+            }
+            try e.smp.drawAtMc(e.stream, e.bd.logits, ids.len, at + 1, sampler.rule(e.cur.sampling.?), dists[0..ids.len], out);
+            try e.checkGathers();
+        } else {
+            try e.draw(e.bd.logits, ids.len, at + 1, bits, out);
+        }
         if (f.prof) |p| p.end();
     }
 
@@ -556,7 +568,19 @@ pub const Engine = struct {
                 batch[i] = .{ .row0 = g.row0, .rows = g.rows, .first = g.st.pos + 1, .rule = sampler.rule(e.seqs.items[p.slot].?.sampling.?) };
             }
             var all_out: [shared_rows]u32 = undefined;
-            try e.smp.drawBatch(e.stream, b.logits, rows, batch[0..parts.len], all_out[0..rows]);
+            if (@import("dflash_select.zig").maxCoupleOn() and e.drafter != null) {
+                const dr = e.drafter.?;
+                var dists: [shared_rows]sampler.DraftDist = @splat(.{});
+                for (parts, segs[0..parts.len]) |p, g| {
+                    for (0..p.ids.len - 1) |r| {
+                        const d = dr.draftDist(p.slot, r);
+                        if (d.n > 0 and d.draft_id == p.ids[r + 1]) dists[g.row0 + r] = d;
+                    }
+                }
+                try e.smp.drawBatchMc(e.stream, b.logits, rows, batch[0..parts.len], dists[0..rows], all_out[0..rows]);
+            } else {
+                try e.smp.drawBatch(e.stream, b.logits, rows, batch[0..parts.len], all_out[0..rows]);
+            }
             try e.checkGathers();
             for (parts, segs[0..parts.len]) |p, g| {
                 try e.bind(p.slot);
