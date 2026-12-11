@@ -111,8 +111,15 @@ pub fn body(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, x:
 
 pub fn bodyFrom(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, x: u64, x_stride: usize, prep_lo: usize, rows: usize, pos: u64, host_pos: usize, nch: usize, part_rows: usize) !void {
     if (prep_lo < rows) {
-        try prepareRange(k.set, stream, l, s, x, x_stride, prep_lo, rows, sparseRows(l, host_pos, rows), k.prof);
+        if (prep_lo > 0) {
+            try prepareRangeNoAbsorb(k.set, stream, l, s, x, x_stride, prep_lo, rows, sparseRows(l, host_pos, rows), k.prof);
+        } else {
+            try prepareRange(k.set, stream, l, s, x, x_stride, prep_lo, rows, sparseRows(l, host_pos, rows), k.prof);
+        }
     }
+    // Piece and tail absorb_q calls are not equivalent (issue #3). Early MLA overlap prepares the
+    // other products, then absorbs every query row once after the tail has completed q_b.
+    if (prep_lo > 0) try latent.absorbQ(k.set, stream, s.q, l.wk, s.qa, rows, l.heads, l.qk, l.lw);
     try attend(k, stream, l, c, s, 0, rows, pos, host_pos, nch, part_rows);
     const stamp = prof.span(k.prof, stream, .projections);
     defer stamp.end();
@@ -130,7 +137,16 @@ pub fn prepare(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, x: u64,
 }
 
 pub fn prepareRange(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, lo: usize, hi: usize, qi: bool, profile: ?*prof.Prof) !void {
-    if (lo == 0) return prepareProfile(set, stream, l, s, x, x_stride, hi, qi, profile);
+    return prepareRangeOpt(set, stream, l, s, x, x_stride, lo, hi, qi, profile, false);
+}
+
+/// Prepare a range without absorb_q; bodyFrom absorbs the full rows after the tail.
+pub fn prepareRangeNoAbsorb(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, lo: usize, hi: usize, qi: bool, profile: ?*prof.Prof) !void {
+    return prepareRangeOpt(set, stream, l, s, x, x_stride, lo, hi, qi, profile, true);
+}
+
+fn prepareRangeOpt(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, lo: usize, hi: usize, qi: bool, profile: ?*prof.Prof, defer_absorb: bool) !void {
+    if (lo == 0) return prepareProfileOpt(set, stream, l, s, x, x_stride, hi, qi, profile, defer_absorb);
     const ix = l.index;
     var v = s;
     v.dp += lo * (l.q_lora + l.lw) * 2;
@@ -143,10 +159,14 @@ pub fn prepareRange(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, x:
     v.igr += lo * ix.d * 4;
     v.qa += lo * l.heads * l.lw * 2;
     v.qi += lo * ix.heads * ix.d * 2;
-    return prepareProfile(set, stream, l, v, x + lo * x_stride * 2, x_stride, hi - lo, qi, profile);
+    return prepareProfileOpt(set, stream, l, v, x + lo * x_stride * 2, x_stride, hi - lo, qi, profile, defer_absorb);
 }
 
 pub fn prepareProfile(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, rows: usize, qi: bool, profile: ?*prof.Prof) !void {
+    return prepareProfileOpt(set, stream, l, s, x, x_stride, rows, qi, profile, false);
+}
+
+fn prepareProfileOpt(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, rows: usize, qi: bool, profile: ?*prof.Prof, defer_absorb: bool) !void {
     var stamp = prof.span(profile, stream, .replicated_qakva);
     const width = l.q_lora + l.lw;
     try projection.matmul(set, stream, l.proj, x, x_stride, s.dp, s.mm_part, rows, width, l.dims, false);
@@ -159,7 +179,7 @@ pub fn prepareProfile(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, 
     const ix = l.index;
     try projection.matmul(set, stream, ix.kw, x, x_stride, s.ikr, s.mm_part, rows, ix.d + ix.heads, l.dims, false);
     try glue.router(set, stream, x, x_stride, ix.gate, s.igr, s.router_part, rows, l.dims, ix.d);
-    try latent.absorbQ(set, stream, s.q, l.wk, s.qa, rows, l.heads, l.qk, l.lw);
+    if (!defer_absorb) try latent.absorbQ(set, stream, s.q, l.wk, s.qa, rows, l.heads, l.qk, l.lw);
     if (qi) try projection.matmul(set, stream, ix.qb, s.qr, l.q_lora, s.qi, s.mm_part, rows, ix.heads * ix.d, l.q_lora, false);
 }
 

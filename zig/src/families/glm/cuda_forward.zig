@@ -676,7 +676,7 @@ pub fn exl3AtomicSyOn() bool {
                     .mla => |a| if (!kv_attn.wanted(f, r)) {
                         try f.awaitSharedPiece(p, j, .ffn, sent_f, 0);
                         prof_mod.context(f.prof, j + 1, 0, .mixer);
-                        try dsa_block.prepareRange(f.set(), f.stream, a, r.b.dsa, r.b.normed, r.w.config.hidden, cut[0][0], cut[0][1], dsa_block.sparseRows(a, r.st.pos, R), f.prof);
+                        try dsa_block.prepareRangeNoAbsorb(f.set(), f.stream, a, r.b.dsa, r.b.normed, r.w.config.hidden, cut[0][0], cut[0][1], dsa_block.sparseRows(a, r.st.pos, R), f.prof);
                         prep_lo = cut[0][1];
                         try f.awaitSharedFrom(p, j, .ffn, sent_f, 1, cut.len);
                     } else {
