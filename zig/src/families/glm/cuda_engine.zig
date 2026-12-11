@@ -536,17 +536,27 @@ pub const Engine = struct {
         try f.run(@ptrCast(ids[0..rows]));
         if (e.drafter) |dr| for (parts, segs[0..parts.len], 0..) |p, g, i| try dr.noteVerify(p.slot, g.row0, g.rows, g.st.pos, i == 0);
         var all_greedy = !e.structured;
-        if (all_greedy) {
-            for (parts) |p| {
-                if (e.seqs.items[p.slot].?.sampling != null) {
-                    all_greedy = false;
-                    break;
-                }
-            }
+        var all_sampled = !e.structured and e.spans.len == 1 and parts.len <= 16;
+        for (parts) |p| {
+            const has_s = e.seqs.items[p.slot].?.sampling != null;
+            if (has_s) all_greedy = false else all_sampled = false;
         }
         if (all_greedy) {
             var all_out: [shared_rows]u32 = undefined;
             try @import("cuda_engine_pick.zig").greedyRows(e, b.logits, rows, all_out[0..rows]);
+            for (parts, segs[0..parts.len]) |p, g| {
+                try e.bind(p.slot);
+                e.cur.rows_at = b.fnormed + g.row0 * e.c.hidden * 2;
+                @memcpy(p.out, all_out[g.row0..][0..g.rows]);
+            }
+        } else if (all_sampled) {
+            var batch: [16]sampler.Sampler.BatchPart = undefined;
+            for (parts, segs[0..parts.len], 0..) |p, g, i| {
+                batch[i] = .{ .row0 = g.row0, .rows = g.rows, .first = g.st.pos + 1, .rule = sampler.rule(e.seqs.items[p.slot].?.sampling.?) };
+            }
+            var all_out: [shared_rows]u32 = undefined;
+            try e.smp.drawBatch(e.stream, b.logits, rows, batch[0..parts.len], all_out[0..rows]);
+            try e.checkGathers();
             for (parts, segs[0..parts.len]) |p, g| {
                 try e.bind(p.slot);
                 e.cur.rows_at = b.fnormed + g.row0 * e.c.hidden * 2;

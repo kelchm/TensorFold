@@ -54,9 +54,9 @@ pub const Sampler = struct {
         errdefer full.free();
         var stage = try cuda.DeviceBuffer.alloc(d, stagingBytes(vocab, rows));
         errdefer stage.free();
-        var r = try cuda.DeviceBuffer.alloc(d, @sizeOf(Rule));
+        var r = try cuda.DeviceBuffer.alloc(d, 16 * @sizeOf(Rule));
         errdefer r.free();
-        var meta = try cuda.DeviceBuffer.alloc(d, 16);
+        var meta = try cuda.DeviceBuffer.alloc(d, 16 * 16);
         errdefer meta.free();
         var tok = try cuda.DeviceBuffer.alloc(d, rows * 4);
         errdefer tok.free();
@@ -76,19 +76,27 @@ pub const Sampler = struct {
 
     /// `rows` rows of `mine` -> `out`, tokens at positions first, first + 1, ...; `spans`: every rank's, rank order.
     pub fn draw(s: *Sampler, stream: cuda.Stream, exchange: Exchange, spans: []const Span, mine: []const Local, rows: usize, first: u64, r: Rule, out: []u32) !void {
+        if (spans.len == 1 and mine.len == 1 and spans[0].lo == 0 and spans[0].len() == s.vocab) {
+            return s.drawAt(stream, mine[0].logits, rows, first, r, out);
+        }
         try s.gather(stream, exchange, spans, mine, rows, s.stage.ptr, s.full.ptr);
         try s.drawFull(stream, rows, first, r, out);
     }
 
     /// `rows` whole rows already in `full` -> `out` under `r`, tokens at positions first, first + 1, ...
     pub fn drawFull(s: *Sampler, stream: cuda.Stream, rows: usize, first: u64, r: Rule, out: []u32) !void {
+        return s.drawAt(stream, s.full.ptr, rows, first, r, out);
+    }
+
+    /// `rows` whole contiguous rows at `logits` -> `out` under `r`, tokens at positions first, first + 1, ...
+    pub fn drawAt(s: *Sampler, stream: cuda.Stream, logits: u64, rows: usize, first: u64, r: Rule, out: []u32) !void {
         std.debug.assert(rows <= s.rows and out.len >= rows and first >= 1);
         const V = s.vocab;
         try s.rule.uploadAsync(0, std.mem.asBytes(&r), stream.handle);
         const meta = [4]i32{ @intCast(first - 1), 0, 0, 0 }; // row r keys meta[0] + r + 1
         try s.meta.uploadAsync(0, std.mem.asBytes(&meta), stream.handle);
         var args: cuda.Args = .{};
-        args.add(s.full.ptr);
+        args.add(logits);
         args.add(@as(u32, @intCast(V)));
         args.add(s.rule.ptr);
         args.add(s.meta.ptr);
@@ -98,6 +106,34 @@ pub const Sampler = struct {
         try cuda.launch.launch(s.tf_draw, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, stream, &args);
         try stream.synchronize();
         try s.tok.download(0, std.mem.sliceAsBytes(out[0..rows]));
+    }
+
+    /// Batched TP=1 sampled draw across multiple streams in one shared verify: 1 rule H2D, 1 meta H2D, 1 sync, 1 D2H.
+    pub const BatchPart = struct { row0: usize, rows: usize, first: u64, rule: Rule };
+    pub fn drawBatch(s: *Sampler, stream: cuda.Stream, logits: u64, total_rows: usize, parts: []const BatchPart, out: []u32) !void {
+        std.debug.assert(total_rows <= s.rows and out.len >= total_rows and parts.len <= 16);
+        var rules: [16]Rule = undefined;
+        var metas: [16][4]i32 = undefined;
+        for (parts, 0..) |p, i| {
+            rules[i] = p.rule;
+            metas[i] = .{ @intCast(p.first - 1), 0, 0, 0 };
+        }
+        try s.rule.uploadAsync(0, std.mem.sliceAsBytes(rules[0..parts.len]), stream.handle);
+        try s.meta.uploadAsync(0, std.mem.sliceAsBytes(metas[0..parts.len]), stream.handle);
+        const V = s.vocab;
+        for (parts, 0..) |p, i| {
+            var args: cuda.Args = .{};
+            args.add(logits + p.row0 * V * 2);
+            args.add(@as(u32, @intCast(V)));
+            args.add(s.rule.ptr + i * @sizeOf(Rule));
+            args.add(s.meta.ptr + i * 16);
+            args.add(@as(i32, 0));
+            args.add(s.tok.ptr + p.row0 * 4);
+            args.add(s.prob.ptr + p.row0 * 4);
+            try cuda.launch.launch(s.tf_draw, .{ .grid = .{ .x = @intCast(p.rows) }, .block = .{ .x = 1024 } }, stream, &args);
+        }
+        try stream.synchronize();
+        try s.tok.download(0, std.mem.sliceAsBytes(out[0..total_rows]));
     }
 
     /// `full` (bf16 [rows][vocab]) whole on every rank: one broadcast a rank into `stage`, one strided copy a rank.
