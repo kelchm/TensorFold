@@ -24,8 +24,12 @@ pub fn useBf16Part(f: *const Forward, j: usize, site: Site, n: usize, total_rows
     const r = f.ranks[0];
     const world = r.w.share.world;
     if (world != 2 or !pairBf16On()) return false;
-    const mine = share(n, world, r.w.share.rank);
-    if (!f.canGlueZeroCopy(j, site, mine[1] - mine[0])) return false;
+    // The partials exchange is a collective, so every rank must take the same path. canGlueZeroCopy's
+    // nr >= 64 is per-rank (a rank's own glued rows), and rank_scatter.share gives the first n % world
+    // ranks one extra row: an uneven piece like 127 rows splits 64/63, putting rank 0 (64) on the BF16
+    // zero-copy path and rank 1 (63) on fp32, whose mismatched NCCL send/recv datatypes deadlock both
+    // ranks (issue #5: any 127-row prefill piece). Decide on the smallest share any rank gets, n / world.
+    if (!f.canGlueZeroCopy(j, site, n / world)) return false;
     return f.canFillBf16(r.w.layers[j], site, total_rows, r.b.prefill);
 }
 
