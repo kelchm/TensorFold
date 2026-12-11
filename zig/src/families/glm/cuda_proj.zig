@@ -78,12 +78,23 @@ pub fn matmulStrided(set: glue.Set, stream: cuda.Stream, w: Proj, x: u64, x_stri
                         if (!cuda.exl3.Pfdense.supports(pw)) all_pfd = false;
                     }
                     if (all_pfd) {
-                        try lin.rotGroup(stream, parts, x_in, .bf16, m, sc.xh);
-                        var n_off: usize = 0;
-                        for (parts, 0..) |pw, j| {
-                            const out_p = out + n_off * elem_bytes;
-                            try pfd.matmulPreRot(stream, pw, m, out_p, y_dtype, o_stride, sc.xh + j * m * k * 2, j == 0 and lin.pdl);
-                            n_off += pw.n;
+                        const use_fp8 = k <= 16384 and cuda.exl3.pfdenseFp8TcOn();
+                        if (use_fp8) {
+                            try lin.rotGroupFp8(stream, parts, x_in, .bf16, m, sc.xh);
+                            var n_off: usize = 0;
+                            for (parts, 0..) |pw, j| {
+                                const out_p = out + n_off * elem_bytes;
+                                try pfd.matmulPreRotFp8(stream, pw, m, out_p, y_dtype, o_stride, sc.xh + j * m * k * 2, j == 0 and lin.pdl);
+                                n_off += pw.n;
+                            }
+                        } else {
+                            try lin.rotGroup(stream, parts, x_in, .bf16, m, sc.xh);
+                            var n_off: usize = 0;
+                            for (parts, 0..) |pw, j| {
+                                const out_p = out + n_off * elem_bytes;
+                                try pfd.matmulPreRot(stream, pw, m, out_p, y_dtype, o_stride, sc.xh + j * m * k * 2, j == 0 and lin.pdl);
+                                n_off += pw.n;
+                            }
                         }
                         return;
                     }

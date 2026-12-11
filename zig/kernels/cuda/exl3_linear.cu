@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 
 #include "exl3_decode.cuh"
 
@@ -160,6 +161,155 @@ struct RotGroupArgs {
     int x_dtype;
     int m, k, count;
 };
+
+struct RotInFp8Args {
+    const void* x;
+    const half* suh;
+    uint8_t* x8;
+    float* xsc;
+    int x_dtype;
+    int m, k;
+};
+
+struct RotGroupFp8Args {
+    const void* x;
+    const half* suh[3];
+    uint8_t* x8[3];
+    float* xsc[3];
+    int x_dtype;
+    int m, k, count;
+};
+
+__device__ __forceinline__ uint32_t pack_k16_perm_e4m3_lin(const float (&v)[4], float inv_s, int lane) {
+    const __nv_fp8_storage_t b0 = __nv_cvt_float_to_fp8(v[0] * inv_s, __NV_SATFINITE, __NV_E4M3);
+    const __nv_fp8_storage_t b1 = __nv_cvt_float_to_fp8(v[1] * inv_s, __NV_SATFINITE, __NV_E4M3);
+    const __nv_fp8_storage_t b2 = __nv_cvt_float_to_fp8(v[2] * inv_s, __NV_SATFINITE, __NV_E4M3);
+    const __nv_fp8_storage_t b3 = __nv_cvt_float_to_fp8(v[3] * inv_s, __NV_SATFINITE, __NV_E4M3);
+    const uint32_t p = (uint32_t)b0 | ((uint32_t)b1 << 8) | ((uint32_t)b2 << 16) | ((uint32_t)b3 << 24);
+    const int q = lane & 3, base = lane & ~3;
+    const uint32_t pa = __shfl_sync(0xffffffffu, p, base | (q >> 1));
+    const uint32_t pb = __shfl_sync(0xffffffffu, p, base | ((q >> 1) + 2));
+    return (q & 1) ? __byte_perm(pa, pb, 0x7632) : __byte_perm(pa, pb, 0x5410);
+}
+
+// Single-pass register-cached FP8 input rotation for pfdense_fp8 (K <= 16384):
+// 1 CTA per row, 256 threads (K <= 8192) or 512 threads (K <= 16384), k16-permuted E4M3 out + per-row FP32 scale.
+extern "C" __global__ void tf_exl3_rot_in_fp8(RotInFp8Args a) {
+    pdl_trigger();
+    pdl_wait();
+    const int row = blockIdx.x;
+    if (row >= a.m) return;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nwarps = blockDim.x >> 5;
+    const int nblks = a.k >> 7;
+    float buf[8][4];
+    float amax = 0.0f;
+#pragma unroll
+    for (int bi = 0; bi < 8; ++bi) {
+        const int blk = warp + bi * nwarps;
+        if (blk < nblks) {
+            const int col = blk * 128 + 4 * lane;
+            float v[4], s[4];
+            load4(a.x, a.x_dtype, (size_t)row * a.k + col, v);
+            load4(a.suh, F16, col, s);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) v[j] *= s[j];
+            fwht128(v, lane);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                v[j] *= HAD_SCALE;
+                buf[bi][j] = v[j];
+                amax = fmaxf(amax, fabsf(v[j]));
+            }
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    __shared__ float sm[16];
+    if (lane == 0) sm[warp] = amax;
+    __syncthreads();
+    if (warp == 0) {
+        float m = (lane < nwarps) ? sm[lane] : 0.0f;
+        for (int off = 8; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+        if (lane == 0) {
+            const float sc = fmaxf(m, 1e-12f) / 448.0f;
+            sm[0] = 1.0f / sc;
+            a.xsc[row] = sc;
+        }
+    }
+    __syncthreads();
+    const float inv_s = sm[0];
+#pragma unroll
+    for (int bi = 0; bi < 8; ++bi) {
+        const int blk = warp + bi * nwarps;
+        if (blk < nblks) {
+            const int col = blk * 128 + 4 * lane;
+            *reinterpret_cast<uint32_t*>(a.x8 + (size_t)row * a.k + col) = pack_k16_perm_e4m3_lin(buf[bi], inv_s, lane);
+        }
+    }
+}
+
+// Grouped FP8 rotation for 2 or 3 weights sharing x (K <= 16384): reads x once per (row, blk), writes k16-permuted E4M3 + xsc.
+extern "C" __global__ void tf_exl3_rot_group_fp8(RotGroupFp8Args a) {
+    pdl_trigger();
+    pdl_wait();
+    const int row = blockIdx.x;
+    if (row >= a.m) return;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nwarps = blockDim.x >> 5;
+    const int nblks = a.k >> 7;
+    float xbuf[8][4];
+#pragma unroll
+    for (int bi = 0; bi < 8; ++bi) {
+        const int blk = warp + bi * nwarps;
+        if (blk < nblks) load4(a.x, a.x_dtype, (size_t)row * a.k + blk * 128 + 4 * lane, xbuf[bi]);
+    }
+    __shared__ float sm[16];
+    for (int g = 0; g < a.count; ++g) {
+        float buf[8][4];
+        float amax = 0.0f;
+#pragma unroll
+        for (int bi = 0; bi < 8; ++bi) {
+            const int blk = warp + bi * nwarps;
+            if (blk < nblks) {
+                const int col = blk * 128 + 4 * lane;
+                float s[4], v[4];
+                load4(a.suh[g], F16, col, s);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) v[j] = xbuf[bi][j] * s[j];
+                fwht128(v, lane);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    v[j] *= HAD_SCALE;
+                    buf[bi][j] = v[j];
+                    amax = fmaxf(amax, fabsf(v[j]));
+                }
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        if (lane == 0) sm[warp] = amax;
+        __syncthreads();
+        if (warp == 0) {
+            float m = (lane < nwarps) ? sm[lane] : 0.0f;
+            for (int off = 8; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+            if (lane == 0) {
+                const float sc = fmaxf(m, 1e-12f) / 448.0f;
+                sm[0] = 1.0f / sc;
+                a.xsc[g][row] = sc;
+            }
+        }
+        __syncthreads();
+        const float inv_s = sm[0];
+#pragma unroll
+        for (int bi = 0; bi < 8; ++bi) {
+            const int blk = warp + bi * nwarps;
+            if (blk < nblks) {
+                const int col = blk * 128 + 4 * lane;
+                *reinterpret_cast<uint32_t*>(a.x8[g] + (size_t)row * a.k + col) = pack_k16_perm_e4m3_lin(buf[bi], inv_s, lane);
+            }
+        }
+        if (g + 1 < a.count) __syncthreads();
+    }
+}
 
 extern "C" __global__ void __launch_bounds__(128) tf_exl3_rot_group(RotGroupArgs a) {
     pdl_trigger();

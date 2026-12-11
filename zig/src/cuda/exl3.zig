@@ -177,6 +177,8 @@ pub const Linear = struct {
     mpg: [mpg_variants.len]Function = undefined,
     group: [6]Function = undefined, // tf_exl3_group_{8,10,12}_2_{4,8}: projection groups of 4/5/6-bit mul1 layers
     rot_group: Function = undefined,
+    rot_in_fp8: Function = undefined,
+    rot_group_fp8: Function = undefined,
     wc: [wc_variants.len]Function = undefined,
     /// 17-128 rows of 4- and 6-bit mul1 layers on linear_wc (false: the mid-M kernels; the same bits either way).
     use_wc: bool = true,
@@ -212,6 +214,8 @@ pub const Linear = struct {
             try l.mod.function("tf_exl3_group_12_2_8"),
         };
         l.rot_group = try l.mod.function("tf_exl3_rot_group");
+        l.rot_in_fp8 = try l.mod.function("tf_exl3_rot_in_fp8");
+        l.rot_group_fp8 = try l.mod.function("tf_exl3_rot_group_fp8");
         l.pdl = dependentLaunches(d); // sm_90 and newer; the kernels' waits compile to nothing below
         if (platform.c.getenv("TF_EXL3_PDL")) |v| l.pdl = !std.mem.eql(u8, std.mem.span(v), "0");
         return l;
@@ -371,7 +375,39 @@ pub const Linear = struct {
         ra.add(rot);
         try launch_.launch(l.rot_group, .{ .grid = .{ .x = @intCast((k / 128 + 3) / 4), .y = @intCast(m), .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = l.pdl }, s, &ra);
     }
+
+    /// Single-pass FP8 rotation for 2 or 3 weights sharing `x`: each slot `j` at `xh + j*m*k*2` holds `x8` (`m*k` B) + aligned `xsc` (`m*4` B).
+    pub fn rotGroupFp8(l: *const Linear, s: Stream, ws: []const Weight, x: u64, x_dtype: DType, m: usize, xh: u64) !void {
+        if (ws.len < 2 or ws.len > 3 or m == 0 or xh == 0) return error.Exl3Shape;
+        const k = ws[0].k;
+        if (k > 16384 or (k & 127) != 0) return error.Exl3Shape;
+        const sc_off: usize = ((m * k + 255) / 256) * 256;
+        var rot: RotGroupFp8C = .{ .x = x, .suh = @splat(0), .x8 = @splat(0), .xsc = @splat(0), .x_dtype = @backingInt(x_dtype), .m = @intCast(m), .k = @intCast(k), .count = @intCast(ws.len) };
+        for (ws, 0..) |w, i| {
+            if (w.k != k) return error.Exl3Shape;
+            const slot = xh + i * m * k * 2;
+            rot.suh[i] = w.suh;
+            rot.x8[i] = slot;
+            rot.xsc[i] = slot + sc_off;
+        }
+        const threads: u32 = if (k > 8192) 512 else 256;
+        var ra: launch_.Args = .{};
+        ra.add(rot);
+        try launch_.launch(l.rot_group_fp8, .{ .grid = .{ .x = @intCast(m), .y = 1, .z = 1 }, .block = .{ .x = threads, .y = 1, .z = 1 }, .pdl = l.pdl }, s, &ra);
+    }
 };
+
+var pfdense_fp8_tc_mode: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=off, 2=on
+pub fn pfdenseFp8TcOn() bool {
+    const v = pfdense_fp8_tc_mode.load(.monotonic);
+    if (v != 0) return v == 2;
+    const mode: u8 = if (platform.c.getenv("TF_GLM_PFDENSE_FP8_TC")) |s|
+        (if (s[0] == '0') 1 else 2)
+    else
+        2;
+    pfdense_fp8_tc_mode.store(mode, .monotonic);
+    return mode == 2;
+}
 
 /// Prefill dense EXL3 GEMM (pfdense cfg=5: BM=128, WM=2, WN=4, KS=2, NST=2) for 5-bit (k2=10) and 6-bit (k2=12) mul1.
 pub const Pfdense = struct {
@@ -379,6 +415,8 @@ pub const Pfdense = struct {
     mod_k12: Module,
     fn_k10: Function,
     fn_k12: Function,
+    fn_fp8_k10: Function,
+    fn_fp8_k12: Function,
 
     const ArgsC = extern struct {
         xh: u64,
@@ -404,7 +442,11 @@ pub const Pfdense = struct {
         errdefer mod_k12.unload();
         const fn_k10 = try mod_k10.function("_ZN9dsv41_pfd10pfd_kernelILi10ELb0ENS_3CfgILi128ELi4ELi2ELi2ELi2EEEEEvNS_4ArgsE");
         const fn_k12 = try mod_k12.function("_ZN9dsv41_pfd10pfd_kernelILi12ELb0ENS_3CfgILi128ELi4ELi2ELi2ELi2EEEEEvNS_4ArgsE");
-        return .{ .mod_k10 = mod_k10, .mod_k12 = mod_k12, .fn_k10 = fn_k10, .fn_k12 = fn_k12 };
+        const fn_fp8_k10 = try mod_k10.function("tf_exl3_pfd_fp8_k10");
+        const fn_fp8_k12 = try mod_k12.function("tf_exl3_pfd_fp8_k12");
+        try fn_fp8_k10.allowDynamicShared(43008);
+        try fn_fp8_k12.allowDynamicShared(45056);
+        return .{ .mod_k10 = mod_k10, .mod_k12 = mod_k12, .fn_k10 = fn_k10, .fn_k12 = fn_k12, .fn_fp8_k10 = fn_fp8_k10, .fn_fp8_k12 = fn_fp8_k12 };
     }
 
     pub fn unload(p: *Pfdense) void {
@@ -414,6 +456,10 @@ pub const Pfdense = struct {
 
     pub fn supports(w: Weight) bool {
         return w.codebook == .mul1 and (w.halves == 10 or w.halves == 12) and w.k % 128 == 0 and w.n % 128 == 0 and w.sk == 0;
+    }
+
+    pub fn supportsFp8(w: Weight) bool {
+        return supports(w) and w.k <= 16384 and pfdenseFp8TcOn();
     }
 
     pub fn matmul(p: *const Pfdense, lin: *const Linear, s: Stream, w: Weight, x: u64, x_dtype: DType, m: usize, y: u64, y_dtype: DType, o_stride: usize, xh: u64) !void {
@@ -428,8 +474,35 @@ pub const Pfdense = struct {
         return p.launchPreRot(s, w, m, y, @backingInt(y_dtype), o_stride, xh, pdl);
     }
 
+    pub fn matmulPreRotFp8(p: *const Pfdense, s: Stream, w: Weight, m: usize, y: u64, y_dtype: DType, o_stride: usize, xh: u64, pdl: bool) !void {
+        const sc_off: usize = ((m * w.k + 255) / 256) * 256;
+        return p.launchPreRotFp8(s, w, m, y, @backingInt(y_dtype), o_stride, xh, xh + sc_off, pdl);
+    }
+
     fn matmulRaw(p: *const Pfdense, lin: *const Linear, s: Stream, w: Weight, x: u64, x_dtype: DType, m: usize, y: u64, out_type: c_int, o_stride: usize, xh: u64) !void {
         if (!supports(w) or m == 0 or xh == 0) return error.Exl3Shape;
+        if (w.k <= 16384 and pfdenseFp8TcOn()) {
+            const sc_off: usize = ((m * w.k + 255) / 256) * 256;
+            const xsc = xh + sc_off;
+            const threads: u32 = if (w.k > 8192) 512 else 256;
+            var r: launch_.Args = .{};
+            r.add(RotInFp8C{
+                .x = x,
+                .suh = w.suh,
+                .x8 = xh,
+                .xsc = xsc,
+                .x_dtype = @backingInt(x_dtype),
+                .m = @intCast(m),
+                .k = @intCast(w.k),
+            });
+            try launch_.launch(lin.rot_in_fp8, .{
+                .grid = .{ .x = @intCast(m), .y = 1, .z = 1 },
+                .block = .{ .x = threads, .y = 1, .z = 1 },
+                .shared = 0,
+                .pdl = lin.pdl,
+            }, s, &r);
+            return p.launchPreRotFp8(s, w, m, y, out_type, o_stride, xh, xsc, lin.pdl);
+        }
         var r: launch_.Args = .{};
         r.add(x);
         r.add(w.suh);
@@ -444,6 +517,36 @@ pub const Pfdense = struct {
             .pdl = lin.pdl,
         }, s, &r);
         return p.launchPreRot(s, w, m, y, out_type, o_stride, xh, lin.pdl);
+    }
+
+    fn launchPreRotFp8(p: *const Pfdense, s: Stream, w: Weight, m: usize, y: u64, out_type: c_int, o_stride: usize, x8: u64, xsc: u64, pdl: bool) !void {
+        if (!supports(w) or m == 0 or x8 == 0 or xsc == 0) return error.Exl3Shape;
+        const fn_k = if (w.halves == 10) p.fn_fp8_k10 else p.fn_fp8_k12;
+        const smem: u32 = if (w.halves == 10) 43008 else 45056;
+        const group: c_int = if (w.n >= 16384) 8 else if (w.n >= 4096) 4 else 1;
+        var args: launch_.Args = .{};
+        args.add(ArgsC{
+            .xh = x8,
+            .t = w.trellis,
+            .stride_k = @intCast(w.stride_k),
+            .stride_nb = @intCast(w.stride_nb),
+            .svh = w.svh,
+            .bias = w.bias,
+            .out = y,
+            .o_stride = @intCast(o_stride),
+            .m = @intCast(m),
+            .k = @intCast(w.k),
+            .n = @intCast(w.n),
+            .group = group,
+            .out_type = out_type,
+        });
+        args.add(xsc);
+        try launch_.launch(fn_k, .{
+            .grid = .{ .x = @intCast(((m + 127) / 128) * (w.n >> 7)), .y = 1, .z = 1 },
+            .block = .{ .x = 256, .y = 1, .z = 1 },
+            .shared = smem,
+            .pdl = pdl,
+        }, s, &args);
     }
 
     fn launchPreRot(p: *const Pfdense, s: Stream, w: Weight, m: usize, y: u64, out_type: c_int, o_stride: usize, xh: u64, pdl: bool) !void {
@@ -494,6 +597,8 @@ pub fn groupable(ws: []const Weight, m: usize) bool {
 const LinearArgsC = extern struct { xh: u64, t: u64, stride_k: i64, stride_nb: i64, svh: u64, bias: u64, y: u64, z: u64, counters: u64, y_dtype: i32, n: i32, sk: i32, m: i32, k: i32, o_stride: i32 };
 const GroupArgsC = extern struct { l: [3]LinearArgsC, ends: [3]i32 };
 const RotGroupC = extern struct { x: u64, suh: [3]u64, xh: [3]u64, x_dtype: i32, m: i32, k: i32, count: i32 };
+const RotInFp8C = extern struct { x: u64, suh: u64, x8: u64, xsc: u64, x_dtype: i32, m: i32, k: i32 };
+const RotGroupFp8C = extern struct { x: u64, suh: [3]u64, x8: [3]u64, xsc: [3]u64, x_dtype: i32, m: i32, k: i32, count: i32 };
 
 /// The loaded kernels plus the scratch one stream's dense calls share; prompt rows run in 128-row blocks (forward.py).
 pub const Dense = struct {
