@@ -303,7 +303,7 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
         try lone_costs.seed(e.gpa, lone_costs.slot(&e.lone_kept, s).*, s);
     }
     const own = if (live) try lone_costs.prices(e, plans[0]) else untimed;
-    const costs = if (explicit) &untimed else if (live) &own else if (plans.len == 1 and !e.cfg.family_costs.empty()) &e.cfg.family_costs else &e.cfg.shared_costs;
+    const costs = if (explicit) &untimed else if (live) &own else if (plans.len == 1 and !e.cfg.family_costs.empty()) &e.cfg.family_costs else e.cfg.sharedCostsFor(plans.len);
     var has_copy = false;
     for (plans) |p| if (p.kind == .copy) {
         has_copy = true;
@@ -317,7 +317,7 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
     const ctx_row_ms: f64 = 0.0;
     const overhead = if (explicit or live or use_lam) 0 else e.rule.overheadMs(plans.len, anySampled(plans));
     const paired = if (explicit or live or use_lam) null else e.rule.verifyPrice(plans.len, anySampled(plans));
-    const causal_mc = use_lam and plans.len == 1 and anySampled(plans);
+    const causal_mc = use_lam and anySampled(plans);
     const counts = if (paired) |p|
         try alloc.allocateDrafts(a, fixed, probs, costs, p.fixed, e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .plain_ms = p.plain, .row_ms = p.row, .least_rows = e.rule.row_cost.leastRows(plans.len, anySampled(plans)), .lambda_ms = lam, .causal_stop = causal_mc })
     else

@@ -152,6 +152,52 @@ fn attendScratch(l: Layer, s: Scratch, r0: usize) Scratch {
     return v;
 }
 
+pub const BatchSeg = struct {
+    c: Caches,
+    row0: usize,
+    rows: usize,
+    pos: u64,
+    host_pos: usize,
+    nch: usize,
+};
+
+/// Batched multi-stream dense FP8 paged attend across 2..4 segments (bit-identical to per-segment attend).
+pub fn attendBatch(k: Kernels, stream: cuda.Stream, l: Layer, segs: []const BatchSeg, s: Scratch, total_rows: usize) !void {
+    const set = k.set;
+    const ix = l.index;
+    const kw_rows = ix.d + ix.heads;
+    var wb: latent.LatWriteBatch = .{ .n_segs = @intCast(segs.len) };
+    var mb: latent.MlaDenseBatch = .{ .n_segs = @intCast(segs.len) };
+    var max_nch: usize = 0;
+    for (segs, 0..) |g, i| {
+        const lt = latTable(l, g.c);
+        wb.row0[i] = @intCast(g.row0);
+        wb.rows[i] = @intCast(g.rows);
+        wb.cache[i] = g.c.lc;
+        wb.scales[i] = g.c.ls;
+        wb.pos[i] = g.pos;
+        wb.pt[i] = lt.pt;
+        wb.ps[i] = @intCast(lt.ps);
+        mb.row0[i] = @intCast(g.row0);
+        mb.rows[i] = @intCast(g.rows);
+        mb.nch[i] = @intCast(g.nch);
+        mb.lc[i] = g.c.lc;
+        mb.scales[i] = g.c.ls;
+        mb.pos[i] = g.pos;
+        mb.pt[i] = lt.pt;
+        mb.pstep[i] = @intCast(lt.ps);
+        max_nch = @max(max_nch, g.nch);
+    }
+    try latent.latentWriteFormatBatch(set, stream, s.lat, l.lw, total_rows, wb);
+    for (segs) |g| {
+        _, const tk = try tables(l, g.c);
+        const v = attendScratch(l, s, g.row0);
+        try sparse.indexUpdate(set, stream, v.ikr, kw_rows, v.igr, ix.ln_w, ix.ln_b, ix.ape, g.c.ik, g.c.ig, g.c.pk, tk, g.pos, g.rows);
+    }
+    const scale: f32 = @floatCast(std.math.pow(f64, @floatFromInt(l.qk), -0.5));
+    try latent.attentionDenseBatch(set, stream, s.qa, s.partials, s.ol, total_rows, l.heads, max_nch, scale, mb);
+}
+
 /// One sequence's rows r0..r0 + rows at pos: latent and index keys written, dense then sparse attention into s.ol.
 pub fn attend(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, r0: usize, rows: usize, pos: u64, host_pos: usize, nch: usize, part_rows: usize) !void {
     const set = k.set;

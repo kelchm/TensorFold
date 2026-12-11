@@ -122,6 +122,12 @@ fn allocLambdaOn() bool {
             .draft_confidence = if (block) null else self.mtp_confidence,
             .window_costs = if (costs) |c| &c.window else if (block) (if (tp1) &copy_policy.window_costs_tp1 else &copy_policy.window_costs) else &.{},
             .shared_costs = if (block) (if (tp1) &copy_policy.shared_costs_tp1 else &copy_policy.shared_costs) else &.{}, // DFlash2's shared rounds keep main's prices
+            .shared_costs_by_s = if (block and tp1) .{
+                &copy_policy.shared_costs_tp1_s2,
+                &copy_policy.shared_costs_tp1_s3,
+                &copy_policy.shared_costs_tp1_s4,
+                &copy_policy.shared_costs_tp1_s4,
+            } else .{ &.{}, &.{}, &.{}, &.{} },
             .window_costs_lone = costs != null, // timed windows are one stream's: shared rounds keep the rule they had
             .shared_drafts = if (block) 0 else shared_head_drafts,
             .floor_rates = !block, // a chain's step costs a forward: --mtp-confidence cuts the rates' depth, not max_drafts

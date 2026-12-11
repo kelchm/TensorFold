@@ -7,8 +7,12 @@ pub const window_costs = costTable(@import("cuda_forward.zig").window_rows, 52.0
 pub const shared_costs = costTable(engine.shared_rows, 76.0, 4.1);
 /// On one GB10 (TP=1, EXL3 2.33bpw, v9): measured ~55.5 ms at 1 row, +6.50 ms/row (constant slope = causally prefix-separable).
 pub const window_costs_tp1 = costTable(@import("cuda_forward.zig").window_rows, 55.5, 6.50);
-/// Shared TP=1 verify table (v9, measured direct T(S, N)): 5.45 ms/row for w=1..8 (C=2, MR=8), 4.70 ms/row for w>=9 (C=4, MR=16).
+/// Shared TP=1 verify tables (v11, per-concurrency linear tables — no concave knee under irrevocable causal_stop):
+/// S=2: 5.65 ms/row, S=3: 5.15 ms/row, S>=4: 4.70 ms/row flat across all w>=4.
 pub const shared_costs_tp1 = piecewiseCostTable(engine.shared_rows, 55.5, 8, 5.45, 4.70);
+pub const shared_costs_tp1_s2 = costTable(engine.shared_rows, 55.5, 5.65);
+pub const shared_costs_tp1_s3 = costTable(engine.shared_rows, 55.5, 5.15);
+pub const shared_costs_tp1_s4 = costTable(engine.shared_rows, 55.5, 4.70);
 
 fn costTable(comptime n: usize, comptime one: f64, comptime row: f64) [n]lanes.config.Cost {
     var c: [n]lanes.config.Cost = undefined;

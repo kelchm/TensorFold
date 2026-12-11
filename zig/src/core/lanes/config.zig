@@ -45,6 +45,7 @@ pub const Model = struct {
     batch_rows: u32 = 0, // a shared forward's rows at most (0: 32)
     max_streams: u32 = 0, // a shared forward's streams at most (0: 32)
     shared_costs: []const Cost = &.{}, // shared forwards' ms by total rows (timed at load)
+    shared_costs_by_s: [4][]const Cost = .{ &.{}, &.{}, &.{}, &.{} }, // optional per-concurrency linear tables for S=2,3,4,5+
     draft_probabilities: bool = false, // the head gives each drafted node's chance of landing
     granted_depth: bool = false, // with draft_probabilities: every stream drafts its last grant plus a slack
     draft_slack: u32 = 0, // drafts past a stream's last grant, short or not (0: the Constants' own)
@@ -108,6 +109,7 @@ pub const Config = struct {
     depth_prior: []f64,
     family_costs: Table,
     shared_costs: Table,
+    shared_costs_by_s: [4]Table = .{ .{}, .{}, .{}, .{} },
     lane_costs: Table, // window ms by rows to 64 (lanes/plan_lanes.zig)
     mtp_step_ms: f64,
     draft_step_ms: f64 = 0, // Model.draft_step_ms
@@ -151,6 +153,11 @@ pub const Config = struct {
         }
         const depth_prior = try gpa.dupe(f64, prior);
         errdefer gpa.free(depth_prior);
+        var shared_by_s: [4]Table = .{ .{}, .{}, .{}, .{} };
+        errdefer for (&shared_by_s) |*t| t.deinit(gpa);
+        for (m.shared_costs_by_s, 0..) |src, idx| {
+            if (src.len > 0) shared_by_s[idx] = try alloc.extendCosts(gpa, src, batch_rows);
+        }
         return .{
             .allocate_shared_drafts = m.allocate_shared_drafts,
             .global_lambda = m.global_lambda,
@@ -187,6 +194,7 @@ pub const Config = struct {
             .depth_prior = depth_prior,
             .family_costs = family_costs,
             .shared_costs = try alloc.extendCosts(gpa, timed.items, batch_rows),
+            .shared_costs_by_s = shared_by_s,
             .lane_costs = try alloc.extendCosts(gpa, m.lane_costs, 64),
             .mtp_step_ms = m.mtp_step_ms,
             .k = .{
@@ -206,10 +214,19 @@ pub const Config = struct {
         };
     }
 
+    pub fn sharedCostsFor(c: *const Config, streams: usize) *const Table {
+        if (streams >= 2) {
+            const idx = @min(streams - 2, c.shared_costs_by_s.len - 1);
+            if (!c.shared_costs_by_s[idx].empty()) return &c.shared_costs_by_s[idx];
+        }
+        return &c.shared_costs;
+    }
+
     pub fn deinit(c: *Config, gpa: Allocator) void {
         gpa.free(c.depth_prior);
         c.family_costs.deinit(gpa);
         c.shared_costs.deinit(gpa);
+        for (&c.shared_costs_by_s) |*t| t.deinit(gpa);
         c.lane_costs.deinit(gpa);
     }
 };

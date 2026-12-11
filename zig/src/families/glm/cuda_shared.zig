@@ -175,9 +175,34 @@ pub fn mixer(f: *const fw.Forward, r: fw.Rank, l: weights.Layer, li: usize, di: 
             var sparse_any = false;
             for (r.segs) |g| sparse_any = sparse_any or dsa_block.sparseRows(a, g.st.pos, g.rows);
             try dsa_block.prepare(f.set(), f.stream, a, b.dsa, b.normed, c.hidden, rows, sparse_any);
-            for (r.segs) |g| {
-                const nch = @min(latent.chunksFor(g.st.pos + g.rows), b.nch);
-                try dsa_block.attend(.{ .set = f.set(), .ops = f.m.ops() }, f.stream, a, g.st.caches[di], b.dsa, g.row0, g.rows, g.st.pos_dev, g.st.pos, nch, b.part_rows);
+            var can_batch = !sparse_any and r.segs.len >= 2 and r.segs.len <= 4 and rows <= b.part_rows and a.lw == 512;
+            if (can_batch) {
+                for (r.segs) |g| {
+                    const cc = g.st.caches[di];
+                    if (cc.ls == 0 or cc.latPt() == 0 or cc.pks != 0 or g.st.pos + g.rows > a.dense_limit) {
+                        can_batch = false;
+                        break;
+                    }
+                }
+            }
+            if (can_batch) {
+                var bsegs: [4]dsa_block.BatchSeg = undefined;
+                for (r.segs, 0..) |g, si| {
+                    bsegs[si] = .{
+                        .c = g.st.caches[di],
+                        .row0 = g.row0,
+                        .rows = g.rows,
+                        .pos = g.st.pos_dev,
+                        .host_pos = g.st.pos,
+                        .nch = @min(latent.chunksFor(g.st.pos + g.rows), b.nch),
+                    };
+                }
+                try dsa_block.attendBatch(.{ .set = f.set(), .ops = f.m.ops() }, f.stream, a, bsegs[0..r.segs.len], b.dsa, rows);
+            } else {
+                for (r.segs) |g| {
+                    const nch = @min(latent.chunksFor(g.st.pos + g.rows), b.nch);
+                    try dsa_block.attend(.{ .set = f.set(), .ops = f.m.ops() }, f.stream, a, g.st.caches[di], b.dsa, g.row0, g.rows, g.st.pos_dev, g.st.pos, nch, b.part_rows);
+                }
             }
             try latent.expandV(f.set(), f.stream, b.dsa.ol, a.wv, b.dsa.vn, rows, a.heads, a.dv, a.lw);
             if (out) |o| try dsa_block.fill(f.set(), f.stream, a, b.dsa, 0, rows, o);

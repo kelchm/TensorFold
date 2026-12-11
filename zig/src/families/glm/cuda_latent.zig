@@ -102,6 +102,54 @@ pub fn latentWriteFormat(set: glue.Set, stream: cuda.Stream, lat: u64, lat_strid
     try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 512 } }, stream, &a);
 }
 
+pub const LatWriteBatch = extern struct {
+    n_segs: c_int = 0,
+    pad: c_int = 0,
+    row0: [4]c_int = .{ 0, 0, 0, 0 },
+    rows: [4]c_int = .{ 0, 0, 0, 0 },
+    cache: [4]u64 = .{ 0, 0, 0, 0 },
+    scales: [4]u64 = .{ 0, 0, 0, 0 },
+    pos: [4]u64 = .{ 0, 0, 0, 0 },
+    pt: [4]u64 = .{ 0, 0, 0, 0 },
+    ps: [4]i64 = .{ 0, 0, 0, 0 },
+};
+
+pub const MlaDenseBatch = extern struct {
+    n_segs: c_int = 0,
+    pad: c_int = 0,
+    row0: [4]c_int = .{ 0, 0, 0, 0 },
+    rows: [4]c_int = .{ 0, 0, 0, 0 },
+    nch: [4]c_int = .{ 0, 0, 0, 0 },
+    lc: [4]u64 = .{ 0, 0, 0, 0 },
+    scales: [4]u64 = .{ 0, 0, 0, 0 },
+    pos: [4]u64 = .{ 0, 0, 0, 0 },
+    pt: [4]u64 = .{ 0, 0, 0, 0 },
+    pstep: [4]i64 = .{ 0, 0, 0, 0 },
+};
+
+pub fn latentWriteFormatBatch(set: glue.Set, stream: cuda.Stream, lat: u64, lat_stride: usize, total_rows: usize, batch: LatWriteBatch) !void {
+    var a: cuda.Args = .{};
+    a.add(lat);
+    a.add(@as(i64, @intCast(lat_stride)));
+    a.add(batch);
+    try cuda_pdl.launch(set.glue.lat_write_fp8_paged_batch, .{ .grid = .{ .x = @intCast(total_rows) }, .block = .{ .x = 512 } }, stream, &a);
+}
+
+pub fn attentionDenseBatch(set: glue.Set, stream: cuda.Stream, qa: u64, p: Partials, out: u64, total_rows: usize, heads: usize, max_nch: usize, scale: f32, batch: MlaDenseBatch) !void {
+    const use_32 = heads == 64 and total_rows * max_nch >= 14;
+    const hb: usize = if (use_32) heads_tile_wide else heads_tile;
+    const f = if (use_32) set.glue.chunks_32_fp8_paged_batch else set.glue.chunks_16_fp8_paged_batch;
+    var a: cuda.Args = .{};
+    inline for (.{ qa, p.po, p.pm, p.pl, @as(i64, @intCast(total_rows)), @as(i64, @intCast(heads)), scale }) |v| a.add(v);
+    a.add(batch);
+    const shared = if (use_32) glue.chunksSmemFp8(heads_tile_wide) else glue.chunksSmemFp8(heads_tile);
+    try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(total_rows), .y = cdiv(heads, hb), .z = @intCast(max_nch) }, .block = .{ .x = 256 }, .shared = shared }, stream, &a);
+    var ma: cuda.Args = .{};
+    inline for (.{ p.po, p.pm, p.pl, out, @as(i64, @intCast(total_rows)), @as(i64, @intCast(heads)) }) |v| ma.add(v);
+    ma.add(batch);
+    try cuda_pdl.launch(set.glue.merge_batch, .{ .grid = .{ .x = @intCast(total_rows), .y = @intCast(heads) }, .block = .{ .x = 128 } }, stream, &ma);
+}
+
 /// latent.latent_write: rows of `lat` (stride `lat_stride`) into slots pos .. pos + rows - 1 (pos an i32 on device).
 pub fn latentWrite(set: glue.Set, stream: cuda.Stream, lat: u64, lat_stride: usize, cache: u64, t: Table, pos: u64, rows: usize, lw: usize) !void {
     var a: cuda.Args = .{};

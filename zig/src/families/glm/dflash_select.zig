@@ -44,9 +44,9 @@ pub fn maxCoupleMode() u8 {
     const v = max_couple_mode.load(.monotonic);
     if (v != 0) return v;
     const mode: u8 = if (std.c.getenv("TF_GLM_MAX_COUPLE")) |s|
-        (if (s[0] == '0') 1 else if (s[0] == '2') 3 else 2)
+        (if (s[0] == '0') 1 else if (s[0] == '1') 2 else 3)
     else
-        2;
+        3;
     max_couple_mode.store(mode, .monotonic);
     return mode;
 }

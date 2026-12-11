@@ -67,6 +67,7 @@ pub const Kernels = struct {
     lat_write: cuda.Function,
     lat_write_fp8: cuda.Function,
     lat_write_fp8_paged: cuda.Function,
+    lat_write_fp8_paged_batch: cuda.Function,
     index_write: cuda.Function,
     pool_keys: cuda.Function,
     select_rows: cuda.Function,
@@ -87,11 +88,14 @@ pub const Kernels = struct {
     chunks_32_fp8: cuda.Function,
     chunks_16_fp8_paged: cuda.Function,
     chunks_32_fp8_paged: cuda.Function,
+    chunks_16_fp8_paged_batch: cuda.Function,
+    chunks_32_fp8_paged_batch: cuda.Function,
     chunks_16_fp8_paged_sp: cuda.Function,
     chunks_32_fp8_paged_sp: cuda.Function,
     chunks_64_fp8_paged: cuda.Function,
     chunks_64_fp8_paged_direct: cuda.Function,
     merge: cuda.Function,
+    merge_batch: cuda.Function,
     scores: cuda.Function,
 
     pub fn load(m: cuda.Module) !Kernels {
@@ -105,6 +109,8 @@ pub const Kernels = struct {
         try k.chunks_32_fp8.allowDynamicShared(chunksSmemFp8(32));
         try k.chunks_16_fp8_paged.allowDynamicShared(chunksSmemFp8(16));
         try k.chunks_32_fp8_paged.allowDynamicShared(chunksSmemFp8(32));
+        try k.chunks_16_fp8_paged_batch.allowDynamicShared(chunksSmemFp8(16));
+        try k.chunks_32_fp8_paged_batch.allowDynamicShared(chunksSmemFp8(32));
         try k.chunks_16_fp8_paged_sp.allowDynamicShared(chunksSmemFp8Kt16(16));
         try k.chunks_32_fp8_paged_sp.allowDynamicShared(chunksSmemFp8Kt16(32));
         try k.chunks_64_fp8_paged.allowDynamicShared(chunks64_fp8_smem);

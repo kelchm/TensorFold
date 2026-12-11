@@ -117,6 +117,93 @@ extern "C" __global__ void __launch_bounds__(128)
   for (int j = 0; j < 4; ++j) out[(r * heads + h) * LW + k0 + j] = __float2bfloat16_rn(glm_triton::div_full(o[j], l));
 }
 
+struct MlaDenseBatch {
+  int n_segs;
+  int pad;
+  int row0[4];
+  int rows[4];
+  int nch[4];
+  uint64_t lc[4];
+  uint64_t scales[4];
+  uint64_t pos[4];
+  uint64_t pt[4];
+  int64_t pstep[4];
+};
+
+// Batched multi-stream dense FP8 paged MLA chunks (bit-identical to per-segment launches).
+extern "C" __global__ void __launch_bounds__(256)
+    tf_glm_chunks_16_fp8_paged_batch(const __nv_bfloat16* qa, float* po, float* pm, float* pl, int64_t total_rows,
+                                     int64_t heads, float scale, const __grid_constant__ MlaDenseBatch b) {
+  glm_pdl::enter();
+  const int r = (int)blockIdx.x;
+  int seg = 0;
+  for (int i = 0; i < b.n_segs; ++i) {
+    if (r >= b.row0[i] && r < b.row0[i] + b.rows[i]) {
+      seg = i;
+      break;
+    }
+  }
+  if ((int)blockIdx.z >= b.nch[seg]) return;
+  glm_attn::chunks_wide<16, true, 0, false, true>(
+      qa, reinterpret_cast<const __nv_bfloat16*>(b.lc[seg]), reinterpret_cast<const int*>(b.pos[seg]), nullptr, nullptr,
+      po, pm, pl, total_rows, heads, 0, scale, 0, reinterpret_cast<const int*>(b.pt[seg]), b.pstep[seg],
+      reinterpret_cast<const float*>(b.scales[seg]), 1, 0, (int64_t)b.row0[seg]);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+    tf_glm_chunks_32_fp8_paged_batch(const __nv_bfloat16* qa, float* po, float* pm, float* pl, int64_t total_rows,
+                                     int64_t heads, float scale, const __grid_constant__ MlaDenseBatch b) {
+  glm_pdl::enter();
+  const int r = (int)blockIdx.x;
+  int seg = 0;
+  for (int i = 0; i < b.n_segs; ++i) {
+    if (r >= b.row0[i] && r < b.row0[i] + b.rows[i]) {
+      seg = i;
+      break;
+    }
+  }
+  if ((int)blockIdx.z >= b.nch[seg]) return;
+  glm_attn::chunks_wide<32, true, 0, false, true>(
+      qa, reinterpret_cast<const __nv_bfloat16*>(b.lc[seg]), reinterpret_cast<const int*>(b.pos[seg]), nullptr, nullptr,
+      po, pm, pl, total_rows, heads, 0, scale, 0, reinterpret_cast<const int*>(b.pt[seg]), b.pstep[seg],
+      reinterpret_cast<const float*>(b.scales[seg]), 1, 0, (int64_t)b.row0[seg]);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+    tf_glm_merge_batch(const float* po, const float* pm, const float* pl, __nv_bfloat16* out, int64_t total_rows,
+                       int64_t heads, const __grid_constant__ MlaDenseBatch b) {
+  glm_pdl::enter();
+  constexpr int LW = glm_attn::LW;
+  const int64_t r = blockIdx.x, h = blockIdx.y;
+  int seg = 0;
+  for (int i = 0; i < b.n_segs; ++i) {
+    if ((int)r >= b.row0[i] && (int)r < b.row0[i] + b.rows[i]) {
+      seg = i;
+      break;
+    }
+  }
+  const int nch = b.nch[seg];
+  const int k0 = threadIdx.x * 4;
+  float m = -INFINITY, l = 0.0f, o[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (int c = 0; c < nch; ++c) {
+    const int64_t base = (c * total_rows + r) * heads + h;
+    const float cm = pm[base], cl = pl[base];
+    const bool active = cl > 0.0f;
+    const float nm = active ? fmaxf(m, cm) : m;
+    const float bv = active ? glm_triton::exp_approx(cm - nm) : 0.0f;
+    if (c == 0) {
+      for (int j = 0; j < 4; ++j) o[j] = __fmaf_rn(bv, po[base * LW + k0 + j], 0.0f);
+      l = __fmaf_rn(bv, cl, 0.0f);
+    } else {
+      const float a = active ? (m == -INFINITY ? 0.0f : glm_triton::exp_approx(m - nm)) : 1.0f;
+      for (int j = 0; j < 4; ++j) o[j] = __fmaf_rn(o[j], a, __fmul_rn(bv, po[base * LW + k0 + j]));
+      l = __fmaf_rn(l, a, __fmul_rn(bv, cl));
+    }
+    m = nm;
+  }
+  for (int j = 0; j < 4; ++j) out[(r * heads + h) * LW + k0 + j] = __float2bfloat16_rn(glm_triton::div_full(o[j], l));
+}
+
 // sparse._scores, block (row, L pool blocks) of 4 warps, 16 pools a warp: sum_h w relu(dots scale), -inf past visible.
 extern "C" __global__ void __launch_bounds__(128)
     tf_glm_scores(const __nv_bfloat16* qi, const __nv_bfloat16* wts, int64_t w_stride, const __nv_bfloat16* pk,

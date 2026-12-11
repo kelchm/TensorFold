@@ -358,3 +358,41 @@ extern "C" __global__ void __launch_bounds__(512)
   float* s = reinterpret_cast<float*>(reinterpret_cast<unsigned char*>(scales) + page) + row;
   tf_kv_fp8::quant_row<512, true>(__bfloat162float(lat[r * stride + d]), d, cache + page + row * 512, s, red);
 }
+
+struct LatWriteBatch {
+  int n_segs;
+  int pad;
+  int row0[4];
+  int rows[4];
+  uint64_t cache[4];
+  uint64_t scales[4];
+  uint64_t pos[4];
+  uint64_t pt[4];
+  int64_t ps[4];
+};
+
+// Batched multi-stream FP8 paged latent write across up to 4 segments (bit-identical to per-segment launches).
+extern "C" __global__ void __launch_bounds__(512)
+    tf_glm_lat_write_fp8_paged_batch(const __nv_bfloat16* lat, int64_t stride,
+                                     const __grid_constant__ LatWriteBatch b) {
+  glm_pdl::enter();
+  const int r = (int)blockIdx.x;
+  int seg = 0;
+  for (int i = 0; i < b.n_segs; ++i) {
+    if (r >= b.row0[i] && r < b.row0[i] + b.rows[i]) {
+      seg = i;
+      break;
+    }
+  }
+  const int64_t local_r = (int64_t)(r - b.row0[seg]);
+  const int* pos = reinterpret_cast<const int*>(b.pos[seg]);
+  const int* pt = reinterpret_cast<const int*>(b.pt[seg]);
+  const int64_t at = (int64_t)pos[0] + local_r;
+  const int64_t page = (int64_t)pt[at / 512] * b.ps[seg], row = at % 512;
+  const int d = threadIdx.x;
+  __shared__ float red[16];
+  unsigned char* cache = reinterpret_cast<unsigned char*>(b.cache[seg]);
+  float* scales = reinterpret_cast<float*>(b.scales[seg]);
+  float* s = reinterpret_cast<float*>(reinterpret_cast<unsigned char*>(scales) + page) + row;
+  tf_kv_fp8::quant_row<512, true>(__bfloat162float(lat[(int64_t)r * stride + d]), d, cache + page + row * 512, s, red);
+}
