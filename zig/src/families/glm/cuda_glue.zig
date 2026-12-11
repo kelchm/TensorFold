@@ -47,8 +47,10 @@ pub const Kernels = struct {
     group_sums: cuda.Function,
     topk: cuda.Function,
     router_tile: cuda.Function,
+    router_tile_sk1: cuda.Function,
     hc_partial: cuda.Function,
     hc_partial8: cuda.Function,
+    hc_partial_dec: cuda.Function,
     hc_finish: cuda.Function,
     hc_finish_f32w: cuda.Function,
     absorb_q: cuda.Function,
@@ -203,6 +205,11 @@ pub const router_tile_smem: u32 = 2 * (64 + 32) * (64 + 8) * 2;
 pub fn router(set: Set, stream: cuda.Stream, x: u64, x_stride: usize, w: u64, out: u64, part: u64, m: usize, d: usize, ne: usize) !void {
     if (d % (router_ks * 64) != 0) return error.RouterWidth; // the Python family's single-pass _router: no GLM width
     if (x % 16 != 0 or x_stride % 8 != 0 or w % 16 != 0) return error.RowShape; // the tiles stage rows by cp.async
+    if (m >= 64) {
+        var a: cuda.Args = .{};
+        inline for (.{ x, w, out, i64of(m), i64of(x_stride), i64of(d), i64of(ne) }) |v| a.add(v);
+        return cuda_pdl.launch(set.glue.router_tile_sk1, .{ .grid = .{ .x = cdiv(m, 64), .y = cdiv(ne, 32), .z = 1 }, .block = .{ .x = 128 }, .shared = router_tile_smem }, stream, &a);
+    }
     var a: cuda.Args = .{};
     inline for (.{ x, w, part, i64of(m), i64of(x_stride), i64of(d), i64of(ne), @as(c_int, router_ks) }) |v| a.add(v);
     try cuda_pdl.launch(set.glue.router_tile, .{ .grid = .{ .x = cdiv(m, 64), .y = cdiv(ne, 32), .z = router_ks }, .block = .{ .x = 128 }, .shared = router_tile_smem }, stream, &a);
@@ -244,8 +251,11 @@ pub fn hcPre(set: Set, stream: cuda.Stream, x: u64, fn_w: u64, base: u64, scale:
     if (d != 4096 or s != 4) return error.HcShape;
     var a: cuda.Args = .{};
     inline for (.{ x, fn_w, part, i64of(s * d), @as(c_int, hc_blocks) }) |v| a.add(v);
-    // Decode windows (16 blocks a row) take each block's 8 steps at once; prompt rows 4 rows a 128-thread block.
-    if (rows < 64) {
+    // Decode windows: rows in [4..16] read fn once on 48 CTAs (grid 16x3); small rows use hc_partial8; prompts 4 rows/CTA.
+    if (rows >= 4 and rows <= 16) {
+        a.add(cint(rows));
+        try cuda_pdl.launch(set.glue.hc_partial_dec, .{ .grid = .{ .x = hc_blocks, .y = 3 }, .block = .{ .x = 1024 } }, stream, &a);
+    } else if (rows < 64) {
         try cuda_pdl.launch(set.glue.hc_partial8, .{ .grid = .{ .x = @intCast(rows), .y = hc_blocks }, .block = .{ .x = 1024 } }, stream, &a);
     } else {
         a.add(i64of(rows));

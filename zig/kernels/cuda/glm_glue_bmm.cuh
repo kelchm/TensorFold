@@ -309,6 +309,15 @@ extern "C" __global__ void __launch_bounds__(128)
                                                    static_cast<int>(d), static_cast<int>(ne), ks);
 }
 
+// Prefill single-slice router dot (SK=1, rows >= 64): writes directly to out, skipping 1.77 GB partials + slice_sum.
+extern "C" __global__ void __launch_bounds__(128)
+    tf_glm_router_tile_sk1(const __nv_bfloat16* x, const __nv_bfloat16* w, float* out, int64_t rows, int64_t x_stride,
+                           int64_t d, int64_t ne) {
+  glm_pdl::enter();
+  tf_router_mma::logits<4, 2, 64, 4, false, false>(x, static_cast<int>(x_stride), w, out, static_cast<int>(rows),
+                                                    static_cast<int>(d), static_cast<int>(ne), 1);
+}
+
 // Decode windows (under 128 rows): 16 x 64 a block of 4 warps, K 64 at a time, one K slice a block along z.
 extern "C" __global__ void __launch_bounds__(128)
     tf_glm_bmm_decode(const __nv_bfloat16* x, const __nv_bfloat16* w, void* out, float* part, int64_t m,

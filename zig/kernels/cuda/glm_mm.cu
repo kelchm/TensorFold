@@ -154,9 +154,10 @@ __device__ __forceinline__ void mm_kernel(const __nv_bfloat16* __restrict__ x, l
         for (int j = 0; j < T::NT; ++j)
 #pragma unroll
             for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
-    // Zero unused X rows once across all stages (instead of predicated zero-cp16z every K step in decode).
+    // Zero unused X rows once across active stages (clamped by per for short K=128 projections).
     if (xr < BM) {
-        for (int st = 0; st < STAGES; ++st) {
+        const int zs = STAGES < per ? STAGES : per;
+        for (int st = 0; st < zs; ++st) {
             unsigned char* p = stage(st);
             for (int c = tid; c < (BM - xr) * T::CHUNKS; c += T::THREADS) {
                 const int r = xr + c / T::CHUNKS, ch = c % T::CHUNKS;
@@ -250,7 +251,165 @@ __device__ __forceinline__ void mm_kernel(const __nv_bfloat16* __restrict__ x, l
         }
 }
 
+// Bit-identical 8-bit prefill GEMM: BM=64, BN=128, WM=2, WN=4, STAGES=3 (49,920 B -> 2 CTAs/SM, 0 spills, interleaved bpairs8).
+__device__ __forceinline__ void bpairs8_kt(const uint32_t* __restrict__ p, int kt, uint32_t& b0, uint32_t& b1) {
+    const uint32_t w = p[kt];
+    const uint32_t u0 = __byte_perm(w, 0u, 0x4140);
+    const uint32_t u1 = __byte_perm(w, 0u, 0x4342);
+    const uint32_t t0 = (u0 & 0x007F007Fu) | 0x43004300u;
+    const uint32_t s0 = 0x43804380u ^ (u0 & 0x00800080u);
+    const uint32_t t1 = (u1 & 0x007F007Fu) | 0x43004300u;
+    const uint32_t s1 = 0x43804380u ^ (u1 & 0x00800080u);
+#if __CUDA_ARCH__ >= 900
+    asm("sub.rn.bf16x2 %0, %1, %2;\n" : "=r"(b0) : "r"(t0), "r"(s0));
+    asm("sub.rn.bf16x2 %0, %1, %2;\n" : "=r"(b1) : "r"(t1), "r"(s1));
+#else
+    const __nv_bfloat162 h0 = __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&t0), *reinterpret_cast<const __nv_bfloat162*>(&s0));
+    const __nv_bfloat162 h1 = __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&t1), *reinterpret_cast<const __nv_bfloat162*>(&s1));
+    b0 = *reinterpret_cast<const uint32_t*>(&h0);
+    b1 = *reinterpret_cast<const uint32_t*>(&h1);
+#endif
+}
+
+template <int BITS, int BM, int BN, int WM, int WN, int STAGES>
+__device__ __forceinline__ void mm_kernel(
+        const __nv_bfloat16* __restrict__ x, long long ldx, const uint32_t* __restrict__ w,
+        const __half* __restrict__ s, void* __restrict__ out, float* __restrict__ part,
+        int f32, int M, int N, int K, int SK) {
+    (void)part; (void)SK;
+    static_assert(BITS == 8 && BM == 64 && BN == 128 && WM == 2 && WN == 4 && STAGES == 3);
+    constexpr int MT = 2, NT = 4, THREADS = 256;
+    constexpr int WPC = 4, ROW = 128, CHUNKS = 8, NT8 = 16;
+    constexpr int X_B = BM * ROW, W_B = NT8 * 32 * WPC * 4, S_B = NT8 * 8 * 2, STAGE = X_B + W_B + S_B;
+    extern __shared__ __align__(128) unsigned char buf[];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wm = warp / WN, wn = warp % WN;
+    const int KG = K >> 6, N8 = N >> 3;
+    const int m0 = blockIdx.x * BM, n0 = blockIdx.y * BN, t0 = n0 >> 3;
+    auto stage = [&](int st) { return buf + st * STAGE; };
+    const int xr = min(BM, M - m0);
+    auto loadX = [&](int st, int g) {
+        unsigned char* p = stage(st);
+        for (int c = tid; c < xr * CHUNKS; c += THREADS) {
+            const int r = c / CHUNKS, ch = c % CHUNKS;
+            cp16(p + r * ROW + swz<CHUNKS>(r, ch) * 16, x + (long long)(m0 + r) * ldx + g * 64 + ch * 8);
+        }
+    };
+    auto loadW = [&](int st, int g) {
+        unsigned char* pw = stage(st) + X_B;
+        constexpr int PER_TILE = 32;
+        for (int c = tid; c < NT8 * PER_TILE; c += THREADS) {
+            const int tt = c / PER_TILE, off = c % PER_TILE;
+            if (t0 + tt >= N8) continue;
+            const long long src = ((long long)(t0 + tt) * KG + g) * 32 * WPC * 4 + off * 16;
+            cp16(pw + c * 16, reinterpret_cast<const unsigned char*>(w) + src);
+        }
+        if (tid < NT8 && t0 + tid < N8) {
+            cp16(pw + W_B + tid * 16, s + ((long long)(t0 + tid) * KG + g) * 8);
+        }
+    };
+    float acc[MT][NT][4];
+#pragma unroll
+    for (int i = 0; i < MT; ++i)
+#pragma unroll
+        for (int j = 0; j < NT; ++j)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
+    if (xr < BM) {
+        const int zs = STAGES < KG ? STAGES : KG;
+        for (int st = 0; st < zs; ++st) {
+            unsigned char* p = stage(st);
+            for (int c = tid; c < (BM - xr) * CHUNKS; c += THREADS) {
+                const int r = xr + c / CHUNKS, ch = c % CHUNKS;
+                *reinterpret_cast<uint4*>(p + r * ROW + swz<CHUNKS>(r, ch) * 16) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+    }
+    grid_launch();
+#pragma unroll
+    for (int st = 0; st < STAGES - 1; ++st)
+        if (st < KG) loadW(st, st);
+    grid_wait();
+#pragma unroll
+    for (int st = 0; st < STAGES - 1; ++st) {
+        if (st < KG) loadX(st, st);
+        commit();
+    }
+    for (int it = 0; it < KG; ++it) {
+        wait<STAGES - 2>();
+        __syncthreads();
+        const int next = it + STAGES - 1;
+        if (next < KG) {
+            loadX(next % STAGES, next);
+            loadW(next % STAGES, next);
+        }
+        commit();
+        const unsigned char* p = stage(it % STAGES);
+        const uint32_t* pw = reinterpret_cast<const uint32_t*>(p + X_B);
+        const __half* ps = reinterpret_cast<const __half*>(p + X_B + W_B);
+        float d[MT][NT][4];
+#pragma unroll
+        for (int kt = 0; kt < 4; ++kt) {
+            uint32_t a[MT][4];
+#pragma unroll
+            for (int i = 0; i < MT; ++i) {
+                const int r = wm * 32 + i * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                const int ch = kt * 2 + (lane >> 4);
+                ldmatrix4(a[i], p + r * ROW + swz<CHUNKS>(r, ch) * 16);
+            }
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                uint32_t b0, b1;
+                bpairs8_kt(pw + ((wn * NT + j) * 32 + lane) * WPC, kt, b0, b1);
+#pragma unroll
+                for (int i = 0; i < MT; ++i) {
+                    if (kt == 0) mma0(d[i][j], a[i], b0, b1);
+                    else mma(d[i][j], a[i], b0, b1);
+                }
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            const __half2 h = *reinterpret_cast<const __half2*>(ps + (wn * NT + j) * 8 + (lane & 3) * 2);
+            const float s0 = __low2float(h), s1 = __high2float(h);
+#pragma unroll
+            for (int i = 0; i < MT; ++i)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) acc[i][j][e] = __fmaf_rn(d[i][j][e], (e & 1) ? s1 : s0, acc[i][j][e]);
+        }
+    }
+    wait<0>();
+#pragma unroll
+    for (int i = 0; i < MT; ++i)
+#pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            const int col = n0 + (wn * NT + j) * 8 + (lane & 3) * 2;
+            if (col >= N) continue;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int row = m0 + wm * 32 + i * 16 + (lane >> 2) + h * 8;
+                if (row >= M) continue;
+                const float v0 = acc[i][j][2 * h], v1 = acc[i][j][2 * h + 1];
+                if (f32) {
+                    float* dst = reinterpret_cast<float*>(out) + (long long)row * N + col;
+                    dst[0] = v0;
+                    dst[1] = v1;
+                } else {
+                    *reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<__nv_bfloat16*>(out) + (long long)row * N + col) =
+                        __floats2bfloat162_rn(v0, v1);
+                }
+            }
+        }
+}
+
 }  // namespace
+
+extern "C" __global__ void __launch_bounds__(256, 2) glm_mm8_rows_64x128(
+        const __nv_bfloat16* __restrict__ x, long long ldx, const uint32_t* __restrict__ w,
+        const __half* __restrict__ s, void* __restrict__ out, float* __restrict__ part,
+        int f32, int M, int N, int K, int SK) {
+    mm_kernel<8, 64, 128, 2, 4, 3>(x, ldx, w, s, out, part, f32, M, N, K, SK);
+}
 
 // The K slices' partials added in slice order, then rounded once. Vectorized 4x when aligned.
 extern "C" __global__ void glm_mm_reduce(const float* __restrict__ part, void* __restrict__ out, long long total, int SK, int f32) {

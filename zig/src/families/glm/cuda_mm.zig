@@ -42,6 +42,7 @@ pub const Kernels = struct {
     by_rows: [4]cuda.Function, // bf16: 16, 32, 64, 128 rows a block
     packed_rows: [3][4]cuda.Function, // 4, 6 and 8 bits, as by_rows
     packed_prompt: [3]cuda.Function, // 4, 6 and 8 bits, 128-row blocks, row blocks fastest for L2 weight reuse
+    prompt8_64x128: cuda.Function, // 8-bit prefill: BM=64, BN=128, STAGES=3 (49,920 B -> 2 CTAs/SM, bit-identical)
     prompt: cuda.Function, // 128-row blocks, row blocks fastest: a prompt's blocks share each weight tile in L2
     reduce: cuda.Function,
     tile: cuda.Function,
@@ -50,7 +51,8 @@ pub const Kernels = struct {
     pdl: bool, // dependent launches: a matmul's weights stream in while the kernel before it finishes
 
     pub fn load(m: cuda.Module) !Kernels {
-        var k: Kernels = .{ .by_rows = undefined, .packed_rows = undefined, .packed_prompt = undefined, .tile_packed = undefined, .prompt = try m.function("glm_mm16_rows"), .reduce = try m.function("glm_mm_reduce"), .tile = try m.function("glm_mm_tile16"), .pdl = true };
+        var k: Kernels = .{ .by_rows = undefined, .packed_rows = undefined, .packed_prompt = undefined, .tile_packed = undefined, .prompt8_64x128 = try m.function("glm_mm8_rows_64x128"), .prompt = try m.function("glm_mm16_rows"), .reduce = try m.function("glm_mm_reduce"), .tile = try m.function("glm_mm_tile16"), .pdl = true };
+        try k.prompt8_64x128.allowDynamicShared(prompt8_64x128_smem);
         inline for (.{ "glm_mm16_16", "glm_mm16_32", "glm_mm16_64", "glm_mm16_128" }, 0..) |name, i| {
             k.by_rows[i] = try m.function(name);
             try k.by_rows[i].allowDynamicShared(smem(bucket(i)));
@@ -71,6 +73,7 @@ pub const Kernels = struct {
 };
 
 const split_target = 192; // column tiles times K slices a launch aims at (the GB10's SMs, a few blocks each)
+const prompt8_64x128_smem: u32 = 3 * (64 * 128 + 16 * 32 * 4 * 4 + 16 * 8 * 2); // 49,920 B
 
 fn bucket(i: usize) usize {
     return @as(usize, 16) << @intCast(i);
@@ -133,9 +136,15 @@ pub fn matmul(k: *const Kernels, s: cuda.Stream, x: u64, ldx: usize, w: Tiled, o
         const cols: u32 = @intCast((w.n + 63) / 64);
         const row_blocks: u32 = @intCast((rows + bm - 1) / bm);
         if (big) {
-            const f = if (wi == 0) k.prompt else k.packed_prompt[wi - 1];
-            const sb = if (wi == 0) smem(128) else sharedBytesStages(w.bits, 128, 2);
-            try cuda.launch.launch(f, .{ .grid = .{ .x = row_blocks, .y = cols }, .block = .{ .x = 256 }, .shared = sb, .pdl = k.pdl }, s, &a);
+            if (w.bits == 8) {
+                const rb64: u32 = @intCast((rows + 63) / 64);
+                const cb128: u32 = @intCast((w.n + 127) / 128);
+                try cuda.launch.launch(k.prompt8_64x128, .{ .grid = .{ .x = rb64, .y = cb128 }, .block = .{ .x = 256 }, .shared = prompt8_64x128_smem, .pdl = k.pdl }, s, &a);
+            } else {
+                const f = if (wi == 0) k.prompt else k.packed_prompt[wi - 1];
+                const sb = if (wi == 0) smem(128) else sharedBytesStages(w.bits, 128, 2);
+                try cuda.launch.launch(f, .{ .grid = .{ .x = row_blocks, .y = cols }, .block = .{ .x = 256 }, .shared = sb, .pdl = k.pdl }, s, &a);
+            }
         } else {
             const f = if (wi == 0) k.by_rows[i] else k.packed_rows[wi - 1][i];
             try cuda.launch.launch(f, .{ .grid = .{ .x = cols, .y = row_blocks, .z = @intCast(sk) }, .block = .{ .x = if (bm <= 32) 128 else 256 }, .shared = sharedBytes(w.bits, bm), .pdl = k.pdl }, s, &a);

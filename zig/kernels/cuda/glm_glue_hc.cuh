@@ -105,6 +105,61 @@ extern "C" __global__ void __launch_bounds__(1024)
   }
 }
 
+// Multi-row decode hc_partial (4 <= rows <= 16): grid=(16, 3) = 48 CTAs (1 wave on GB10), reads fn ONCE across all rows.
+extern "C" __global__ void __launch_bounds__(1024, 1)
+    tf_glm_hc_partial_dec(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ fn,
+                          float* __restrict__ part, int64_t wide, int nb, int rows) {
+  glm_pdl::enter();
+  __shared__ float dots[16][8][8];
+  __shared__ float smem_ss[16][4];
+  const int64_t b = blockIdx.x, kb = wide / nb;
+  const int ig = blockIdx.y;
+  const int grp = threadIdx.x >> 7, t = threadIdx.x & 127, c = t & 15, m0 = (t >> 4) & 7;
+  const int steps = static_cast<int>(kb / 128);
+  if (grp < steps) {
+    const int64_t base = b * kb + grp * 128;
+    const uint4 uw = __ldg(reinterpret_cast<const uint4*>(fn + (int64_t)(m0 + 8 * ig) * wide + base + c * 8));
+    const __nv_bfloat16* hw = reinterpret_cast<const __nv_bfloat16*>(&uw);
+    float w[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) w[j] = bf(hw[j]);
+    for (int r = 0; r < rows; ++r) {
+      const uint4 ux = *reinterpret_cast<const uint4*>(x + (int64_t)r * wide + base + c * 8);
+      const __nv_bfloat16* hx = reinterpret_cast<const __nv_bfloat16*>(&ux);
+      float xv[8];
+#pragma unroll
+      for (int j = 0; j < 8; ++j) xv[j] = bf(hx[j]);
+      float d = __fmul_rn(xv[1], w[1]);
+      d = __fmaf_rn(xv[0], w[0], d);
+#pragma unroll
+      for (int j = 2; j < 8; ++j) d = __fmaf_rn(xv[j], w[j], d);
+      for (int o = 8; o > 0; o >>= 1) d = d + __shfl_xor_sync(0xffffffffu, d, o);
+      if (c == 0) dots[r][grp][m0] = d;
+    }
+  }
+  if (ig == 0 && grp == 0) {
+    for (int r = 0; r < rows; ++r) {
+      float ss = 0.0f;
+      for (int s = 0; s < steps; ++s) {
+        const float xt = bf(x[(int64_t)r * wide + b * kb + s * 128 + t]);
+        ss = __fmaf_rn(xt, xt, ss);
+      }
+      for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+      if ((t & 31) == 0) smem_ss[r][t >> 5] = ss;
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x < rows * 8) {
+    const int r = threadIdx.x >> 3, m = threadIdx.x & 7;
+    float acc = 0.0f;
+    for (int s = 0; s < steps; ++s) acc = acc + dots[r][s][m];
+    part[((int64_t)r * nb + b) * 32 + (m + 8 * ig)] = acc;
+  } else if (ig == 0 && threadIdx.x >= 128 && threadIdx.x < 128 + rows) {
+    const int r = threadIdx.x - 128;
+    part[((int64_t)r * nb + b) * 32 + 24] = (smem_ss[r][0] + smem_ss[r][2]) + (smem_ss[r][1] + smem_ss[r][3]);
+  }
+}
+
 namespace glm_hc {
 
 // The Sinkhorn sums of 4: lanes (i, j) = (lane / 4 % 4, lane % 4), rows over j (xor 2, 1), columns over i (xor 8, 4).
