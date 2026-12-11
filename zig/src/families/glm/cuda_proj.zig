@@ -16,10 +16,18 @@ pub const Proj = union(enum) { bf16: u64, fp8g: cuda.qmmf.Weight, mxfp8: cuda.qm
 
 /// x [m][k] (rows `x_stride` apart) by `w` into out [m][n]: bf16, or fp32 with `wide`; `part` the bf16 path's slices.
 pub fn matmul(set: glue.Set, stream: cuda.Stream, w: Proj, x: u64, x_stride: usize, out: u64, part: u64, m: usize, n: usize, k: usize, wide: bool) !void {
+    return matmulStrided(set, stream, w, x, x_stride, out, n, part, m, n, k, wide);
+}
+
+/// Same as `matmul` with output row stride `o_stride` (elements, >= n; supported directly by `.exl3`).
+pub fn matmulStrided(set: glue.Set, stream: cuda.Stream, w: Proj, x: u64, x_stride: usize, out: u64, o_stride: usize, part: u64, m: usize, n: usize, k: usize, wide: bool) !void {
     switch (w) {
-        .bf16 => |p| return b16.matmul(set, stream, x, x_stride, p, out, part, m, n, k, wide),
+        .bf16 => |p| {
+            if (o_stride != n) return error.ShapeMismatch;
+            return b16.matmul(set, stream, x, x_stride, p, out, part, m, n, k, wide);
+        },
         .fp8g, .mxfp8 => |q| {
-            if (q.n != n or q.k != k) return error.ShapeMismatch;
+            if (o_stride != n or q.n != n or q.k != k) return error.ShapeMismatch;
             const lane = set.linear.lane orelse return error.FormatNotLoaded;
             // GB10's lane meets its K slices in a cluster; a GPU that sums them in memory would need partials held here
             if (lane.partBytes(m, q) != 0) return error.SlicePartialsNotHeld;
@@ -35,7 +43,7 @@ pub fn matmul(set: glue.Set, stream: cuda.Stream, w: Proj, x: u64, x_stride: usi
                 if (pw.k != k) return error.ShapeMismatch;
                 total_n += pw.n;
             }
-            if (total_n != n or ex.len == 0) return error.ShapeMismatch;
+            if (total_n != n or o_stride < n or ex.len == 0) return error.ShapeMismatch;
             var x_in = x;
             if (m > 1 and x_stride != k) {
                 const cr = set.copy_rows orelse return error.FormatNotLoaded;
@@ -52,25 +60,25 @@ pub fn matmul(set: glue.Set, stream: cuda.Stream, w: Proj, x: u64, x_stride: usi
             }
             const elem_bytes: usize = if (wide) 4 else 2;
             const y_dtype: cuda.exl3.DType = if (wide) .f32 else .bf16;
+            const parts = ex.parts[0..ex.len];
+            if (m <= 16 and ex.len > 1 and cuda.exl3.groupable(parts, m)) {
+                var ys: [3]u64 = undefined;
+                var n_off: usize = 0;
+                for (parts, 0..) |pw, j| {
+                    ys[j] = out + n_off * elem_bytes;
+                    n_off += pw.n;
+                }
+                try lin.matmulGroupStrided(stream, parts, x_in, .bf16, m, ys[0..ex.len], y_dtype, o_stride, sc.xh, sc.z, sc.counters);
+                return;
+            }
             var n_off: usize = 0;
-            for (ex.parts[0..ex.len]) |pw| {
+            for (parts) |pw| {
                 const out_p = out + n_off * elem_bytes;
-                if (m <= 128 and (ex.len == 1 or m == 1)) {
-                    try lin.matmul(stream, pw, x_in, .bf16, m, out_p, y_dtype, sc.xh, sc.z, sc.counters);
-                } else if (m <= 16 and ex.len > 1 and sc.out_tmp != 0) {
-                    const cr = set.copy_rows orelse return error.FormatNotLoaded;
-                    try lin.matmul(stream, pw, x_in, .bf16, m, sc.out_tmp, y_dtype, sc.xh, sc.z, sc.counters);
-                    var ca: cuda.Args = .{};
-                    ca.add(sc.out_tmp);
-                    ca.add(@as(c_longlong, @intCast(pw.n * elem_bytes)));
-                    ca.add(out_p);
-                    ca.add(@as(c_longlong, @intCast(n * elem_bytes)));
-                    ca.add(@as(c_int, @intCast(m)));
-                    ca.add(@as(c_int, @intCast(pw.n * elem_bytes)));
-                    try cuda_pdl.launch(cr, .{ .grid = .{ .x = @intCast((m * pw.n * elem_bytes + 255) / 256) }, .block = .{ .x = 256 } }, stream, &ca);
+                if (m <= 128) {
+                    try lin.matmulStrided(stream, pw, x_in, .bf16, m, out_p, y_dtype, o_stride, sc.xh, sc.z, sc.counters);
                 } else {
                     const pfd = set.exl3_pfd orelse return error.FormatNotLoaded;
-                    try pfd.matmul(lin, stream, pw, x_in, .bf16, m, out_p, y_dtype, n, sc.xh);
+                    try pfd.matmul(lin, stream, pw, x_in, .bf16, m, out_p, y_dtype, o_stride, sc.xh);
                 }
                 n_off += pw.n;
             }
@@ -81,6 +89,7 @@ pub fn matmul(set: glue.Set, stream: cuda.Stream, w: Proj, x: u64, x_stride: usi
 pub fn canMatmulQ16(set: glue.Set, w: Proj, m: usize, n: usize, k: usize) bool {
     return switch (w) {
         .bf16 => |p| b16.canMatmulQ16(set, p, m, n, k),
+        .exl3 => |ex| ex.len == 1 and m > 128 and ex.parts[0].n == n and ex.parts[0].k == k and set.exl3_pfd != null and set.exl3_linear != null and cuda.exl3.Pfdense.supports(ex.parts[0]),
         else => false,
     };
 }
@@ -88,6 +97,27 @@ pub fn canMatmulQ16(set: glue.Set, w: Proj, m: usize, n: usize, k: usize) bool {
 pub fn matmulQ16(set: glue.Set, stream: cuda.Stream, w: Proj, x: u64, x_stride: usize, out: u64, part: u64, m: usize, n: usize, k: usize) !void {
     return switch (w) {
         .bf16 => |p| b16.matmulQ16(set, stream, x, x_stride, p, out, part, m, n, k),
+        .exl3 => |ex| {
+            if (ex.len != 1 or m <= 128 or ex.parts[0].n != n or ex.parts[0].k != k) return error.ShapeMismatch;
+            const lin = set.exl3_linear orelse return error.FormatNotLoaded;
+            const pfd = set.exl3_pfd orelse return error.FormatNotLoaded;
+            const sc = set.exl3_scratch;
+            var x_in = x;
+            if (x_stride != k) {
+                const cr = set.copy_rows orelse return error.FormatNotLoaded;
+                if (sc.x_tmp == 0) return error.Exl3Scratch;
+                var ca: cuda.Args = .{};
+                ca.add(x);
+                ca.add(@as(c_longlong, @intCast(x_stride * 2)));
+                ca.add(sc.x_tmp);
+                ca.add(@as(c_longlong, @intCast(k * 2)));
+                ca.add(@as(c_int, @intCast(m)));
+                ca.add(@as(c_int, @intCast(k * 2)));
+                try cuda_pdl.launch(cr, .{ .grid = .{ .x = @intCast((m * k * 2 + 255) / 256) }, .block = .{ .x = 256 } }, stream, &ca);
+                x_in = sc.x_tmp;
+            }
+            return pfd.matmulQ16(lin, stream, ex.parts[0], x_in, .bf16, m, out, n, sc.xh);
+        },
         else => error.BadShape,
     };
 }

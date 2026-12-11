@@ -240,6 +240,12 @@ pub const Engine = struct {
         errdefer e.shared_buf.free();
         errdefer @import("cuda_load_owner.zig").drain(stream, d);
         try e.stream.synchronize();
+        if (e.share.rank == 0) {
+            std.log.info("glm: quant path: {s} (dense: {s})", .{
+                @tagName(e.w.quantPath()),
+                if (e.w.hasExl3Dense()) "native-exl3" else "mm8",
+            });
+        }
         return e;
     }
 

@@ -181,6 +181,11 @@ __device__ __forceinline__ void store2(const Args& a, long long row, int col, fl
         *reinterpret_cast<float2*>(static_cast<float*>(a.out) + at) = make_float2(v0, v1);
     } else if (a.out_type == OUT_BF16) {
         *reinterpret_cast<__nv_bfloat162*>(static_cast<__nv_bfloat16*>(a.out) + at) = __floats2bfloat162_rn(v0, v1);
+    } else if (a.out_type == OUT_Q16_I32) {
+        int2 q;
+        q.x = __float2int_rn(fminf(fmaxf(v0 * 65536.0f, -2.0e8f), 2.0e8f));
+        q.y = __float2int_rn(fminf(fmaxf(v1 * 65536.0f, -2.0e8f), 2.0e8f));
+        *reinterpret_cast<int2*>(static_cast<int*>(a.out) + at) = q;
     } else {
         *reinterpret_cast<half2*>(static_cast<half*>(a.out) + at) = __floats2half2_rn(v0, v1);
     }
@@ -262,9 +267,13 @@ __global__ void __launch_bounds__(C::THREADS, (Lay<K2, LANES, C>::MINB)) pfd_ker
             if (f + 1 < S) load_w(f + 1, f % NST);
             cp_commit();
         }
-        if (s + 1 < S) decode_stage<K2, LANES, C>(words_of(s % NST), bbuf((s + 1) & 1), warp, lane);
+        if constexpr (!(!LANES && L::TPW == KS)) {
+            if (s + 1 < S) decode_stage<K2, LANES, C>(words_of(s % NST), bbuf((s + 1) & 1), warp, lane);
+        }
         const half* A = reinterpret_cast<const half*>(smem + (s % NST) * L::STAGE);
         const uint4* D = bbuf(s & 1);
+        const uint32_t* Wnext = words_of(s % NST);
+        uint4* Dnext = bbuf((s + 1) & 1);
 #pragma unroll
         for (int kk = 0; kk < KS; ++kk) {
             uint32_t af[MT][4];
@@ -272,6 +281,13 @@ __global__ void __launch_bounds__(C::THREADS, (Lay<K2, LANES, C>::MINB)) pfd_ker
             for (int mt = 0; mt < MT; ++mt) {
                 const int r = (wm * MT + mt) * 16 + (lane & 15);
                 ldmatrix4(af[mt], A + r * LDA + swz<CPR>(r, 2 * kk + (lane >> 4)) * 8);
+            }
+            uint4 dec_f;
+            if constexpr (!LANES && L::TPW == KS) {
+                if (s + 1 < S) {
+                    const int ti = warp * L::TPW + kk;
+                    dec_f = frag_strips<K2>(Wnext + ti * TW, lane);
+                }
             }
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) {
@@ -281,6 +297,12 @@ __global__ void __launch_bounds__(C::THREADS, (Lay<K2, LANES, C>::MINB)) pfd_ker
                 for (int mt = 0; mt < MT; ++mt) {
                     mma16816(acc[mt][2 * nt], af[mt], b0);
                     mma16816(acc[mt][2 * nt + 1], af[mt], b1);
+                }
+            }
+            if constexpr (!LANES && L::TPW == KS) {
+                if (s + 1 < S) {
+                    const int ti = warp * L::TPW + kk;
+                    Dnext[ti * 32 + lane] = dec_f;
                 }
             }
         }

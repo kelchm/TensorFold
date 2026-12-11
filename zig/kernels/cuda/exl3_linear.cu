@@ -23,6 +23,7 @@ struct LinearArgs {
     int* counters;           // per (pass, block) arrival counts: zero at launch, reset by the block's last program
     int y_dtype;
     int n, sk, m, k;
+    int o_stride;            // output row stride in elements (0 -> n)
 };
 
 struct RotInArgs {
@@ -149,6 +150,7 @@ __device__ __forceinline__ void linear_body(const LinearArgs& a, int bid) {
     extern __shared__ __align__(16) float red[];              // WK * RH * 128 floats
     __shared__ int last;
     const int M = a.m, K = a.k, N = a.n, SK = a.sk, NB = N >> 7;
+    const size_t y_stride = a.o_stride > 0 ? (size_t)a.o_stride : (size_t)N;
     const int RH = imin(M, 8);                                // rows of red a warp
     const int nb = bid % NB, split = bid / NB;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -239,7 +241,7 @@ __device__ __forceinline__ void linear_body(const LinearArgs& a, int bid) {
                         v[0] += q.x; v[1] += q.y; v[2] += q.z; v[3] += q.w;
                     }
                     finish(v, lane, a.svh, a.bias, col0 + 4 * lane);
-                    store4(a.y, a.y_dtype, (size_t)(m0 + rlo + r) * N + col0 + 4 * lane, v);
+                    store4(a.y, a.y_dtype, (size_t)(m0 + rlo + r) * y_stride + col0 + 4 * lane, v);
                 }
             } else {
                 for (int idx = threadIdx.x; idx < rn * 32; idx += WK * 32) {
@@ -270,7 +272,7 @@ __device__ __forceinline__ void linear_body(const LinearArgs& a, int bid) {
                     }
                     float v[4] = {s.x, s.y, s.z, s.w};
                     finish(v, lane, a.svh, a.bias, col0 + 4 * lane);
-                    store4(a.y, a.y_dtype, (size_t)(m0 + r) * N + col0 + 4 * lane, v);
+                    store4(a.y, a.y_dtype, (size_t)(m0 + r) * y_stride + col0 + 4 * lane, v);
                 }
                 if (threadIdx.x == 0) a.counters[pass * NB + nb] = 0;   // every program of the block has arrived
             }
@@ -288,6 +290,7 @@ __device__ __forceinline__ void linear_mpg_body(LinearArgs a) {
     extern __shared__ __align__(16) float red[];              // WK * RH * 128 floats
     __shared__ int last;
     const int M = a.m, K = a.k, N = a.n, SK = a.sk, NB = N >> 7;
+    const size_t y_stride = a.o_stride > 0 ? (size_t)a.o_stride : (size_t)N;
     const int RH = imin(M, 8);
     const int G = (M + 16 * P - 1) / (16 * P), grp = (int)blockIdx.x % G, nb = (int)blockIdx.x / G, split = blockIdx.y;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -386,7 +389,7 @@ __device__ __forceinline__ void linear_mpg_body(LinearArgs a) {
                         v[0] += o.x; v[1] += o.y; v[2] += o.z; v[3] += o.w;
                     }
                     finish(v, lane, a.svh, a.bias, col0 + 4 * lane);
-                    store4(a.y, a.y_dtype, (size_t)(m0 + rlo + r) * N + col0 + 4 * lane, v);
+                    store4(a.y, a.y_dtype, (size_t)(m0 + rlo + r) * y_stride + col0 + 4 * lane, v);
                 }
             } else {
                 for (int idx = threadIdx.x; idx < rn * 32; idx += WK * 32) {
@@ -417,7 +420,7 @@ __device__ __forceinline__ void linear_mpg_body(LinearArgs a) {
                     }
                     float v[4] = {s4.x, s4.y, s4.z, s4.w};
                     finish(v, lane, a.svh, a.bias, col0 + 4 * lane);
-                    store4(a.y, a.y_dtype, (size_t)(m0 + r) * N + col0 + 4 * lane, v);
+                    store4(a.y, a.y_dtype, (size_t)(m0 + r) * y_stride + col0 + 4 * lane, v);
                 }
                 if (threadIdx.x == 0) a.counters[pass * NB + nb] = 0;
             }
@@ -471,6 +474,22 @@ extern "C" __global__ void __launch_bounds__(128) tf_exl3_group_8_2_4(tf_exl3::G
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_group_8_2_8(tf_exl3::GroupArgs g) {
     const int b = blockIdx.x, i = group_member(g, b);
     tf_exl3::linear_body<8, 2, 8>(g.l[i], b - (i ? g.ends[i - 1] : 0));
+}
+extern "C" __global__ void __launch_bounds__(128) tf_exl3_group_10_2_4(tf_exl3::GroupArgs g) {
+    const int b = blockIdx.x, i = group_member(g, b);
+    tf_exl3::linear_body<10, 2, 4>(g.l[i], b - (i ? g.ends[i - 1] : 0));
+}
+extern "C" __global__ void __launch_bounds__(256) tf_exl3_group_10_2_8(tf_exl3::GroupArgs g) {
+    const int b = blockIdx.x, i = group_member(g, b);
+    tf_exl3::linear_body<10, 2, 8>(g.l[i], b - (i ? g.ends[i - 1] : 0));
+}
+extern "C" __global__ void __launch_bounds__(128) tf_exl3_group_12_2_4(tf_exl3::GroupArgs g) {
+    const int b = blockIdx.x, i = group_member(g, b);
+    tf_exl3::linear_body<12, 2, 4>(g.l[i], b - (i ? g.ends[i - 1] : 0));
+}
+extern "C" __global__ void __launch_bounds__(256) tf_exl3_group_12_2_8(tf_exl3::GroupArgs g) {
+    const int b = blockIdx.x, i = group_member(g, b);
+    tf_exl3::linear_body<12, 2, 8>(g.l[i], b - (i ? g.ends[i - 1] : 0));
 }
 #undef TF_EXL3_CODEBOOK
 #undef TF_EXL3_WIDTHS

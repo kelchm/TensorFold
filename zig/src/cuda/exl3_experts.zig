@@ -270,10 +270,15 @@ pub const Experts = struct {
         std.debug.assert(slots >= 1 and slots <= 32 and pick_stride >= slots and y_slot_stride >= slots);
         if (l.act_mode != 0 and l.act_mode != 1) return error.BadExperts;
         const plan_g_sk = try plan(d, w, true);
+        const is_mul1 = l.codebook == .mul1;
+        // Dedicated quant-path split-K cutoffs:
+        // - mcg (2.33bpw, K2=4/6): keep original rows>=9 cutoff (C=1 rows<=8 bit-identical).
+        // - mul1 (2.5bpw, K2=5): 2-step bundled load hits 239-242 GB/s at sk=1 from rows>=3, eliminating 4x sc.z split-K traffic.
+        const g_sk_cut: usize = if (is_mul1) 3 else 9;
         const g_sk: u32 = if (e.gateup_sk_env != 0 and e.gateup_sk_env <= plan_g_sk and d % (16 * e.gateup_sk_env * 4) == 0)
             e.gateup_sk_env
-        else if (rows >= 9 and d % (16 * 4) == 0)
-            1 // At C=2/C=4 wide shared batches (rows>=9, MR=16), sk=1 cuts 4x sc.z DRAM traffic & preserves shared_gu in L2 (-2.28 ms/r C=4) while keeping C=1 rows<=8 bit-identical.
+        else if (rows >= g_sk_cut and d % (16 * 4) == 0)
+            1
         else
             plan_g_sk;
         const d_sk = try plan(w, d, false);
@@ -305,7 +310,7 @@ pub const Experts = struct {
         }.f;
         const ws = prompt.widths(l);
         const m8 = rows <= 8;
-        const gu_m8 = rows <= 4;
+        const gu_m8 = if (is_mul1) rows <= 2 else rows <= 4;
         const gu_fixed = fixedFn(e, l.codebook, ws.gu, gu_m8);
         const dn_fixed = fixedFn(e, l.codebook, ws.d, m8);
         if (x_dtype != .bf16 or gu_fixed == null) return error.UnsupportedStrided;
@@ -472,10 +477,15 @@ pub const Experts = struct {
         std.debug.assert(l.experts >= 1 and l.experts <= 4096);
         if (l.act_mode != 0 and l.act_mode != 1) return error.BadExperts; // SwiGLU-OAI runs through Grouped only
         const plan_g_sk = try plan(d, w, true);
+        const is_mul1 = l.codebook == .mul1;
+        // Dedicated quant-path split-K cutoffs:
+        // - mcg (2.33bpw, K2=4/6): keep original rows>=9 cutoff (C=1 rows<=8 bit-identical).
+        // - mul1 (2.5bpw, K2=5): 2-step bundled load hits 239-242 GB/s at sk=1 from rows>=3, eliminating 4x sc.z split-K traffic.
+        const g_sk_cut: usize = if (is_mul1) 3 else 9;
         const g_sk: u32 = if (e.gateup_sk_env != 0 and e.gateup_sk_env <= plan_g_sk and d % (16 * e.gateup_sk_env * 4) == 0)
             e.gateup_sk_env
-        else if (rows >= 9 and d % (16 * 4) == 0)
-            1 // At C=2/C=4 wide shared batches (rows>=9, MR=16), sk=1 cuts 4x sc.z DRAM traffic & preserves shared_gu in L2 (-2.28 ms/r C=4) while keeping C=1 rows<=8 bit-identical.
+        else if (rows >= g_sk_cut and d % (16 * 4) == 0)
+            1
         else
             plan_g_sk;
         const d_sk = try plan(w, d, false);
@@ -507,7 +517,7 @@ pub const Experts = struct {
         }.f;
         const ws = prompt.widths(l);
         const m8 = rows <= 8;
-        const gu_m8 = rows <= 4;
+        const gu_m8 = if (is_mul1) rows <= 2 else rows <= 4;
         const gu_fixed = fixedFn(e, l.codebook, ws.gu, gu_m8);
         const dn_fixed = fixedFn(e, l.codebook, ws.d, m8);
         const shared_rot = l.shared_input and x_dtype == .bf16 and gu_fixed != null;

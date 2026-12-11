@@ -460,15 +460,24 @@ pub const Buffers = struct {
         return out;
     }
 
-    fn scanExl3Proj(proj: @import("cuda_proj.zig").Proj, m_cap: usize, max_k: *usize, max_z: *usize, max_c: *usize, max_out_tmp: *usize, has: *bool) void {
+    fn scanExl3Proj(proj: @import("cuda_proj.zig").Proj, m_cap: usize, max_xh_elems: *usize, max_k: *usize, max_z: *usize, max_c: *usize, has: *bool) void {
         switch (proj) {
             .exl3 => |ex| {
                 has.* = true;
+                var sum_z: usize = 0;
+                var sum_c: usize = 0;
+                const grp_m = @min(m_cap, 16);
                 for (ex.parts[0..ex.len]) |pw| {
                     max_k.* = @max(max_k.*, pw.k);
                     max_z.* = @max(max_z.*, cuda.exl3.Linear.zBytes(pw, m_cap));
                     max_c.* = @max(max_c.*, cuda.exl3.Linear.counterBytes(pw));
-                    if (ex.len > 1) max_out_tmp.* = @max(max_out_tmp.*, pw.n * 4);
+                    sum_z += cuda.exl3.Linear.zBytes(pw, grp_m);
+                    sum_c += cuda.exl3.Linear.counterBytes(pw);
+                }
+                if (ex.len > 1) {
+                    max_z.* = @max(max_z.*, sum_z);
+                    max_c.* = @max(max_c.*, sum_c);
+                    max_xh_elems.* = @max(max_xh_elems.*, @as(usize, ex.len) * grp_m * ex.parts[0].k);
                 }
             },
             else => {},
@@ -478,54 +487,53 @@ pub const Buffers = struct {
     fn initExl3Scratch(d: *const cuda.Driver, w: *const weights.Weights, rows: usize, out: *Buffers) !void {
         const m_cap = @min(rows, 128);
         var has = false;
+        var max_xh_elems: usize = 0;
         var max_k: usize = 0;
         var max_z: usize = 0;
         var max_c: usize = 0;
-        var max_out_tmp: usize = 0;
         for (w.layers) |l| {
             switch (l.mixer) {
                 .kda => |k| {
                     switch (k.proj) {
-                        .split => |sp| scanExl3Proj(sp.qkv, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has),
+                        .split => |sp| scanExl3Proj(sp.qkv, m_cap, &max_xh_elems, &max_k, &max_z, &max_c, &has),
                         .bf16 => {},
                     }
-                    scanExl3Proj(k.o, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
+                    scanExl3Proj(k.o, m_cap, &max_xh_elems, &max_k, &max_z, &max_c, &has);
                 },
                 .mla => |a| {
-                    scanExl3Proj(a.proj, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
-                    scanExl3Proj(a.q_b, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
-                    scanExl3Proj(a.index.kw, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
-                    scanExl3Proj(a.index.qb, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
-                    scanExl3Proj(a.o, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
+                    scanExl3Proj(a.proj, m_cap, &max_xh_elems, &max_k, &max_z, &max_c, &has);
+                    scanExl3Proj(a.q_b, m_cap, &max_xh_elems, &max_k, &max_z, &max_c, &has);
+                    scanExl3Proj(a.index.kw, m_cap, &max_xh_elems, &max_k, &max_z, &max_c, &has);
+                    scanExl3Proj(a.index.qb, m_cap, &max_xh_elems, &max_k, &max_z, &max_c, &has);
+                    scanExl3Proj(a.o, m_cap, &max_xh_elems, &max_k, &max_z, &max_c, &has);
                 },
             }
             switch (l.ffn) {
                 .moe => |m| {
-                    scanExl3Proj(m.shared_gu, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
-                    scanExl3Proj(m.shared_down, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
+                    scanExl3Proj(m.shared_gu, m_cap, &max_xh_elems, &max_k, &max_z, &max_c, &has);
+                    scanExl3Proj(m.shared_down, m_cap, &max_xh_elems, &max_k, &max_z, &max_c, &has);
                 },
                 .dense => |dm| switch (dm.w) {
                     .proj => |pr| {
-                        scanExl3Proj(pr.gu, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
-                        scanExl3Proj(pr.down, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
+                        scanExl3Proj(pr.gu, m_cap, &max_xh_elems, &max_k, &max_z, &max_c, &has);
+                        scanExl3Proj(pr.down, m_cap, &max_xh_elems, &max_k, &max_z, &max_c, &has);
                     },
                     else => {},
                 },
             }
         }
-        scanExl3Proj(w.head, m_cap, &max_k, &max_z, &max_c, &max_out_tmp, &has);
+        scanExl3Proj(w.head, m_cap, &max_xh_elems, &max_k, &max_z, &max_c, &has);
         if (!has) return;
         const align256 = struct {
             fn f(x: usize) usize {
                 return std.mem.alignForward(usize, @max(x, 256), 256);
             }
         }.f;
-        const xh_b = align256(rows * max_k * 2);
+        const xh_b = align256(@max(rows * max_k, max_xh_elems) * 2);
         const z_b = align256(max_z);
         const c_b = align256(max_c);
         const xt_b = if (rows > 1) align256(rows * max_k * 2) else 256;
-        const ot_b = if (rows > 1 and max_out_tmp > 0) align256(@min(rows, 16) * max_out_tmp) else 256;
-        const total = xh_b + z_b + c_b + xt_b + ot_b;
+        const total = xh_b + z_b + c_b + xt_b;
         var buf = try cuda.DeviceBuffer.alloc(d, total);
         errdefer buf.free();
         const base = buf.ptr;
@@ -536,7 +544,7 @@ pub const Buffers = struct {
             .z = base + xh_b,
             .counters = base + xh_b + z_b,
             .x_tmp = base + xh_b + z_b + c_b,
-            .out_tmp = base + xh_b + z_b + c_b + xt_b,
+            .out_tmp = 0,
         };
     }
 

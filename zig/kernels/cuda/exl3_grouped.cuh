@@ -104,9 +104,78 @@ __device__ __forceinline__ void warp_tiles(const uint32_t* T, int ntiles, int kt
                 }
                 __syncwarp();
             }
+        } else if constexpr (K2 == 5) {
+            // mul1 2.5bpw (K2 == 5): 40 uint4 per k-step -> bundle pairs of k-steps (80 uint4 = 32 + 32 + 16 lanes)
+            // to double tail warp efficiency (50% vs 25%), halve __syncwarp() count, and double prefetch distance.
+            const int pairs = nkt & ~1;
+            uint4 a0 = make_uint4(0u, 0u, 0u, 0u), a1 = make_uint4(0u, 0u, 0u, 0u), tail = make_uint4(0u, 0u, 0u, 0u);
+            auto load_pair = [&](int i) {
+                const uint4* p0 = reinterpret_cast<const uint4*>(tb + (size_t)i * kstride);
+                const uint4* p1 = reinterpret_cast<const uint4*>(tb + (size_t)(i + 1) * kstride);
+                a0 = ld_u4(p0 + lane);
+                a1 = ld_u4(p1 + lane);
+                if (lane < 16) {
+                    const uint4* pt = (lane < 8) ? (p0 + 32 + lane) : (p1 + 32 + (lane - 8));
+                    tail = ld_u4(pt);
+                }
+            };
+            if (pairs > 0) load_pair(0);
+            for (int i = 0; i < pairs; i += 2) {
+                uint4* d0 = reinterpret_cast<uint4*>(wsh);
+                uint4* d1 = d0 + 40;
+                d0[lane] = a0;
+                d1[lane] = a1;
+                if (lane < 16) {
+                    if (lane < 8) d0[32 + lane] = tail;
+                    else d1[32 + (lane - 8)] = tail;
+                }
+                if (i + 2 < pairs) load_pair(i + 2);
+                __syncwarp();
+#pragma unroll 1
+                for (int s = 0; s < 2; ++s) {
+                    const uint32_t* ws = wsh + s * 160;
+                    const int k = (kt0 + i + s) * 16;
+                    const uint32_t a[4] = {ok0 ? *reinterpret_cast<const uint32_t*>(x0 + k) : 0u,
+                                           (!MR8 && ok1) ? *reinterpret_cast<const uint32_t*>(x1 + k) : 0u,
+                                           ok0 ? *reinterpret_cast<const uint32_t*>(x0 + k + 8) : 0u,
+                                           (!MR8 && ok1) ? *reinterpret_cast<const uint32_t*>(x1 + k + 8) : 0u};
+#pragma unroll
+                    for (int j = 0; j < NT; ++j) {
+                        uint32_t w[LW];
+                        load_lane_words<K2>(ws + j * TW, lane, w);
+                        uint32_t b0[2], b1[2];
+                        decode_lane<K2, CB>(w, lane, b0, b1);
+                        mma16816(acc[j][0], a, b0);
+                        mma16816(acc[j][1], a, b1);
+                    }
+                }
+                __syncwarp();
+            }
+            if (pairs < nkt) {
+                const uint4* p0 = reinterpret_cast<const uint4*>(tb + (size_t)pairs * kstride);
+                uint4* dst = reinterpret_cast<uint4*>(wsh);
+                dst[lane] = ld_u4(p0 + lane);
+                if (lane < 8) dst[32 + lane] = ld_u4(p0 + 32 + lane);
+                __syncwarp();
+                const int k = (kt0 + pairs) * 16;
+                const uint32_t a[4] = {ok0 ? *reinterpret_cast<const uint32_t*>(x0 + k) : 0u,
+                                       (!MR8 && ok1) ? *reinterpret_cast<const uint32_t*>(x1 + k) : 0u,
+                                       ok0 ? *reinterpret_cast<const uint32_t*>(x0 + k + 8) : 0u,
+                                       (!MR8 && ok1) ? *reinterpret_cast<const uint32_t*>(x1 + k + 8) : 0u};
+#pragma unroll
+                for (int j = 0; j < NT; ++j) {
+                    uint32_t w[LW];
+                    load_lane_words<K2>(wsh + j * TW, lane, w);
+                    uint32_t b0[2], b1[2];
+                    decode_lane<K2, CB>(w, lane, b0, b1);
+                    mma16816(acc[j][0], a, b0);
+                    mma16816(acc[j][1], a, b1);
+                }
+                __syncwarp();
+            }
         } else {
-            // K2 == 5: 40 uint4 (32 + 8 lanes); K2 == 6: 48 uint4 (32 + 16 lanes).
-            constexpr int EXTRA = (K2 == 5) ? 8 : 16;
+            // K2 == 6 (mcg 3-bit): 48 uint4 (32 + 16 lanes).
+            constexpr int EXTRA = 16;
             uint4 nx0 = make_uint4(0u, 0u, 0u, 0u), nx1 = make_uint4(0u, 0u, 0u, 0u);
             if (nkt > 0) {
                 const uint4* p0 = reinterpret_cast<const uint4*>(tb);
@@ -232,7 +301,7 @@ __device__ __forceinline__ void grouped_body(const ArgsT a, int u, int nblock, i
     constexpr int RED_R = 8;
     __shared__ __align__(16) float red[W][RED_R][NT * 16];
     constexpr bool USE_VEC = (LOAD == AHEAD && NT == 8 && (FIXED_K2 == 4 || FIXED_K2 == 5 || FIXED_K2 == 6));
-    constexpr int WSH_WORDS = USE_VEC ? (NT * tile_words<FIXED_K2>()) : 1;
+    constexpr int WSH_WORDS = USE_VEC ? ((FIXED_K2 == 5 ? 2 : 1) * NT * tile_words<FIXED_K2>()) : 1;
     __shared__ __align__(16) uint32_t wsh[W][WSH_WORDS];
     if constexpr (FIXED_K2 > 0) {
         if constexpr (MR == 8) {

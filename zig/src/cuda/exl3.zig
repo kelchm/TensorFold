@@ -143,6 +143,14 @@ pub const Weight = struct {
 /// A weight's launch: the family's fixed (sk, wk) when given, else plan()'s; either is the shape's alone.
 pub fn planOf(w: Weight) struct { sk: u32, wk: u32 } {
     if (w.sk != 0) return .{ .sk = w.sk, .wk = w.wk };
+    if (w.codebook == .mul1 and (w.halves == 10 or w.halves == 12)) {
+        // GB10 (48 SMs): 128-block target keeps NB=32 at sk=4 (2x less z traffic than sk=8);
+        // 4 warps on NB>=64 when K<4096 or NB>=512 (mla.q_b, lm_head), 8 warps on wide K>=4096 (kda.qkv).
+        var p = plan(w.k, w.n, 128, 8);
+        const nb = w.n / 128;
+        if (nb >= wide_blocks and (w.k < 4096 or nb >= 512)) p.wk = 4;
+        return .{ .sk = p.sk, .wk = p.wk };
+    }
     const p = plan(w.k, w.n, 192, 8);
     return .{ .sk = p.sk, .wk = p.wk };
 }
@@ -161,7 +169,7 @@ pub const Linear = struct {
     fns: [variants.len]Function,
     rot_in: Function,
     mpg: [mpg_variants.len]Function = undefined,
-    group: [2]Function = undefined, // tf_exl3_group_8_2_{4,8}: projection groups of 4-bit mul1 layers
+    group: [6]Function = undefined, // tf_exl3_group_{8,10,12}_2_{4,8}: projection groups of 4/5/6-bit mul1 layers
     rot_group: Function = undefined,
     wc: [wc_variants.len]Function = undefined,
     /// 17-128 rows of 4- and 6-bit mul1 layers on linear_wc (false: the mid-M kernels; the same bits either way).
@@ -188,7 +196,14 @@ pub const Linear = struct {
             l.wc[i] = try l.mod.function(std.fmt.comptimePrint("tf_exl3_wc_{d}_{d}_{d}_{d}", .{ v.halves, v.mt, v.ks, @intFromBool(v.fold) }));
             try l.wc[i].allowDynamicShared(wcShared(v));
         }
-        l.group = .{ try l.mod.function("tf_exl3_group_8_2_4"), try l.mod.function("tf_exl3_group_8_2_8") };
+        l.group = .{
+            try l.mod.function("tf_exl3_group_8_2_4"),
+            try l.mod.function("tf_exl3_group_8_2_8"),
+            try l.mod.function("tf_exl3_group_10_2_4"),
+            try l.mod.function("tf_exl3_group_10_2_8"),
+            try l.mod.function("tf_exl3_group_12_2_4"),
+            try l.mod.function("tf_exl3_group_12_2_8"),
+        };
         l.rot_group = try l.mod.function("tf_exl3_rot_group");
         l.pdl = dependentLaunches(d); // sm_90 and newer; the kernels' waits compile to nothing below
         if (platform.c.getenv("TF_EXL3_PDL")) |v| l.pdl = !std.mem.eql(u8, std.mem.span(v), "0");
@@ -218,6 +233,11 @@ pub const Linear = struct {
 
     /// y [m, n] = x [m, k] through the weight; `xh` is fp16 [m, k] scratch, `z` the split partials, `counters` zeroed.
     pub fn matmul(l: *const Linear, s: Stream, w: Weight, x: u64, x_dtype: DType, m: usize, y: u64, y_dtype: DType, xh: u64, z: u64, counters: u64) !void {
+        return l.matmulStrided(s, w, x, x_dtype, m, y, y_dtype, w.n, xh, z, counters);
+    }
+
+    /// Same as `matmul` with output row stride `o_stride` (elements, >= w.n).
+    pub fn matmulStrided(l: *const Linear, s: Stream, w: Weight, x: u64, x_dtype: DType, m: usize, y: u64, y_dtype: DType, o_stride: usize, xh: u64, z: u64, counters: u64) !void {
         // Shapes the loader admits (linear.py's k % 128 and n % 128, 1..128 rows) are returned errors here too.
         if (m < 1 or m > 128) return error.Exl3Shape;
         if (w.k % 128 != 0 or w.n % 128 != 0) return error.Exl3Shape;
@@ -255,6 +275,7 @@ pub const Linear = struct {
         args.add(@as(i32, @intCast(p.sk)));
         args.add(@as(i32, @intCast(m)));
         args.add(@as(i32, @intCast(w.k)));
+        args.add(@as(i32, @intCast(o_stride)));
         switch (how) {
             .wc => |wi| {
                 const v = wc_variants[wi];
@@ -285,6 +306,11 @@ pub const Linear = struct {
 
     /// y_i = x through each of `ws` in one rotation and one launch (a member's own bits); scratch back to back, zeroed.
     pub fn matmulGroup(l: *const Linear, s: Stream, ws: []const Weight, x: u64, x_dtype: DType, m: usize, ys: []const u64, y_dtype: DType, xh: u64, z: u64, counters: u64) !void {
+        return l.matmulGroupStrided(s, ws, x, x_dtype, m, ys, y_dtype, 0, xh, z, counters);
+    }
+
+    /// Same as `matmulGroup` with shared output row stride `o_stride` (0: each member uses its own `w.n`).
+    pub fn matmulGroupStrided(l: *const Linear, s: Stream, ws: []const Weight, x: u64, x_dtype: DType, m: usize, ys: []const u64, y_dtype: DType, o_stride: usize, xh: u64, z: u64, counters: u64) !void {
         if (!groupable(ws, m) or ys.len != ws.len) return error.Exl3Group;
         const k = ws[0].k;
         var rot: RotGroupC = .{ .x = x, .suh = @splat(0), .xh = @splat(0), .x_dtype = @backingInt(x_dtype), .m = @intCast(m), .k = @intCast(k) };
@@ -297,7 +323,7 @@ pub const Linear = struct {
             if (p.sk > 1 and z == 0) return error.Exl3Scratch;
             rot.suh[i] = w.suh;
             rot.xh[i] = xh + i * m * k * 2;
-            g.l[i] = .{ .xh = rot.xh[i], .t = w.trellis, .stride_k = @intCast(w.stride_k), .stride_nb = @intCast(w.stride_nb), .svh = w.svh, .bias = w.bias, .y = y, .z = if (p.sk > 1) zat else 0, .counters = cat, .y_dtype = @backingInt(y_dtype), .n = @intCast(w.n), .sk = @intCast(p.sk), .m = @intCast(m), .k = @intCast(k) };
+            g.l[i] = .{ .xh = rot.xh[i], .t = w.trellis, .stride_k = @intCast(w.stride_k), .stride_nb = @intCast(w.stride_nb), .svh = w.svh, .bias = w.bias, .y = y, .z = if (p.sk > 1) zat else 0, .counters = cat, .y_dtype = @backingInt(y_dtype), .n = @intCast(w.n), .sk = @intCast(p.sk), .m = @intCast(m), .k = @intCast(k), .o_stride = @intCast(if (o_stride > 0) o_stride else w.n) };
             zat += zBytes(w, m);
             cat += counterBytes(w);
             end += @intCast(w.n / 128 * p.sk);
@@ -310,7 +336,13 @@ pub const Linear = struct {
         var ga: launch_.Args = .{};
         ga.add(g);
         const wk = planOf(ws[0]).wk;
-        try launch_.launch(l.group[if (wk == 4) 0 else 1], .{ .grid = .{ .x = @intCast(end), .y = 1, .z = 1 }, .block = .{ .x = wk * 32, .y = 1, .z = 1 }, .shared = sharedBytes(ws[0], m), .pdl = l.pdl }, s, &ga);
+        const hidx: usize = switch (ws[0].halves) {
+            8 => 0,
+            10 => 2,
+            12 => 4,
+            else => return error.Exl3Group,
+        };
+        try launch_.launch(l.group[hidx + @as(usize, if (wk == 4) 0 else 1)], .{ .grid = .{ .x = @intCast(end), .y = 1, .z = 1 }, .block = .{ .x = wk * 32, .y = 1, .z = 1 }, .shared = sharedBytes(ws[0], m), .pdl = l.pdl }, s, &ga);
     }
 };
 
@@ -358,6 +390,14 @@ pub const Pfdense = struct {
     }
 
     pub fn matmul(p: *const Pfdense, lin: *const Linear, s: Stream, w: Weight, x: u64, x_dtype: DType, m: usize, y: u64, y_dtype: DType, o_stride: usize, xh: u64) !void {
+        return p.matmulRaw(lin, s, w, x, x_dtype, m, y, @backingInt(y_dtype), o_stride, xh);
+    }
+
+    pub fn matmulQ16(p: *const Pfdense, lin: *const Linear, s: Stream, w: Weight, x: u64, x_dtype: DType, m: usize, y: u64, o_stride: usize, xh: u64) !void {
+        return p.matmulRaw(lin, s, w, x, x_dtype, m, y, 3, o_stride, xh); // OUT_Q16_I32
+    }
+
+    fn matmulRaw(p: *const Pfdense, lin: *const Linear, s: Stream, w: Weight, x: u64, x_dtype: DType, m: usize, y: u64, out_type: c_int, o_stride: usize, xh: u64) !void {
         if (!supports(w) or m == 0 or xh == 0) return error.Exl3Shape;
         var r: launch_.Args = .{};
         r.add(x);
@@ -375,6 +415,7 @@ pub const Pfdense = struct {
 
         const fn_k = if (w.halves == 10) p.fn_k10 else p.fn_k12;
         const smem: u32 = if (w.halves == 10) 37888 else 38912; // Lay<K2, false, Cfg<128,2,4,2,2>>::SMEM
+        const group: c_int = if (w.n >= 16384) 8 else if (w.n >= 4096) 4 else 1;
         var args: launch_.Args = .{};
         args.add(ArgsC{
             .xh = xh,
@@ -388,8 +429,8 @@ pub const Pfdense = struct {
             .m = @intCast(m),
             .k = @intCast(w.k),
             .n = @intCast(w.n),
-            .group = 1,
-            .out_type = @backingInt(y_dtype),
+            .group = group,
+            .out_type = out_type,
         });
         try launch_.launch(fn_k, .{
             .grid = .{ .x = @intCast(((m + 127) / 128) * (w.n >> 7)), .y = 1, .z = 1 },
@@ -399,20 +440,22 @@ pub const Pfdense = struct {
     }
 };
 
-/// Members one group launch takes: 2 or 3 4-bit mul1 layers of one K and one warp count, at 1 to 16 rows.
+/// Members one group launch takes: 2 or 3 4/5/6-bit mul1 layers of one width, one K and one warp count, at 1 to 16 rows.
 pub fn groupable(ws: []const Weight, m: usize) bool {
     if (ws.len < 2 or ws.len > 3 or m < 1 or m > 16) return false;
+    const h0 = ws[0].halves;
+    if (h0 != 8 and h0 != 10 and h0 != 12) return false;
     const wk = planOf(ws[0]).wk;
     if (wk != 4 and wk != 8) return false;
     for (ws) |w| {
-        if (w.halves != 8 or w.codebook != .mul1 or w.k != ws[0].k or planOf(w).wk != wk) return false;
+        if (w.halves != h0 or w.codebook != .mul1 or w.k != ws[0].k or planOf(w).wk != wk) return false;
         if (w.k % 128 != 0 or w.n % 128 != 0 or (w.k / 16) % (planOf(w).sk * wk) != 0) return false;
     }
     return true;
 }
 
 /// linear.cu's LinearArgs, GroupArgs and RotGroupArgs as the kernels read them.
-const LinearArgsC = extern struct { xh: u64, t: u64, stride_k: i64, stride_nb: i64, svh: u64, bias: u64, y: u64, z: u64, counters: u64, y_dtype: i32, n: i32, sk: i32, m: i32, k: i32 };
+const LinearArgsC = extern struct { xh: u64, t: u64, stride_k: i64, stride_nb: i64, svh: u64, bias: u64, y: u64, z: u64, counters: u64, y_dtype: i32, n: i32, sk: i32, m: i32, k: i32, o_stride: i32 };
 const GroupArgsC = extern struct { l: [3]LinearArgsC, ends: [3]i32 };
 const RotGroupC = extern struct { x: u64, suh: [3]u64, xh: [3]u64, x_dtype: i32, m: i32, k: i32 };
 

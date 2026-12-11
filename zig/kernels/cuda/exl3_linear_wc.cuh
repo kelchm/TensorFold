@@ -13,6 +13,7 @@ struct WcArgs {
     int* counters;
     int y_dtype;
     int n, sk, m, k;
+    int o_stride;
     int wk;
 };
 
@@ -51,6 +52,7 @@ __device__ __forceinline__ void linear_wc_body(const WcArgs& a) {
     extern __shared__ __align__(128) unsigned char smb[];
     __shared__ int last;
     const int M = a.m, K = a.k, N = a.n, SK = a.sk, WK = a.wk;
+    const size_t y_stride = a.o_stride > 0 ? (size_t)a.o_stride : (size_t)N;
     const int G = (M + RG - 1) / RG, grp = blockIdx.x % G, nb = blockIdx.x / G, split = blockIdx.y;
     const int NB = N >> 7;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
@@ -172,7 +174,7 @@ __device__ __forceinline__ void linear_wc_body(const WcArgs& a) {
             const float4 u = *reinterpret_cast<const float4*>(red + rr * 128 + 4 * lane);
             float v[4] = {u.x, u.y, u.z, u.w};
             finish(v, lane, a.svh, a.bias, col0 + 4 * lane);
-            store4(a.y, a.y_dtype, (size_t)(mg + rr) * N + col0 + 4 * lane, v);
+            store4(a.y, a.y_dtype, (size_t)(mg + rr) * y_stride + col0 + 4 * lane, v);
         }
         return;
     }
@@ -196,7 +198,7 @@ __device__ __forceinline__ void linear_wc_body(const WcArgs& a) {
             }
             float v[4] = {sum.x, sum.y, sum.z, sum.w};
             finish(v, lane, a.svh, a.bias, col0 + 4 * lane);
-            store4(a.y, a.y_dtype, (size_t)(mg + rr) * N + col0 + 4 * lane, v);
+            store4(a.y, a.y_dtype, (size_t)(mg + rr) * y_stride + col0 + 4 * lane, v);
         }
         if (threadIdx.x == 0) a.counters[grp * NB + nb] = 0;
     }

@@ -105,6 +105,7 @@ fn allocLambdaOn() bool {
         const costs = if (block) null else if (self.costs) |*c| c else null;
         const sharing = drafting and !self.alone;
         const tp1 = self.x.e.share.world == 1;
+        const mul1_native = self.x.e.w.quantPath() == .mul1 and self.x.e.w.hasExl3Dense();
         return .{
             .fixed_draft_block = block,
             .global_lambda = block and tp1 and allocLambdaOn(),
@@ -120,14 +121,19 @@ fn allocLambdaOn() bool {
             .shared_step_ms = if (costs == null) null else 0,
             .draft_probabilities = block or self.mtp_confidence != null, // chances size each window (DFlash2's by the costs)
             .draft_confidence = if (block) null else self.mtp_confidence,
-            .window_costs = if (costs) |c| &c.window else if (block) (if (tp1) &copy_policy.window_costs_tp1 else &copy_policy.window_costs) else &.{},
-            .shared_costs = if (block) (if (tp1) &copy_policy.shared_costs_tp1 else &copy_policy.shared_costs) else &.{}, // DFlash2's shared rounds keep main's prices
-            .shared_costs_by_s = if (block and tp1) .{
+            .window_costs = if (costs) |c| &c.window else if (block) (if (tp1) (if (mul1_native) &copy_policy.window_costs_tp1_mul1 else &copy_policy.window_costs_tp1) else &copy_policy.window_costs) else &.{},
+            .shared_costs = if (block) (if (tp1) (if (mul1_native) &copy_policy.shared_costs_tp1_mul1 else &copy_policy.shared_costs_tp1) else &copy_policy.shared_costs) else &.{}, // DFlash2's shared rounds keep main's prices
+            .shared_costs_by_s = if (block and tp1) (if (mul1_native) .{
+                &copy_policy.shared_costs_tp1_mul1_s2,
+                &copy_policy.shared_costs_tp1_mul1_s3,
+                &copy_policy.shared_costs_tp1_mul1_s4,
+                &copy_policy.shared_costs_tp1_mul1_s4,
+            } else .{
                 &copy_policy.shared_costs_tp1_s2,
                 &copy_policy.shared_costs_tp1_s3,
                 &copy_policy.shared_costs_tp1_s4,
                 &copy_policy.shared_costs_tp1_s4,
-            } else .{ &.{}, &.{}, &.{}, &.{} },
+            }) else .{ &.{}, &.{}, &.{}, &.{} },
             .window_costs_lone = costs != null, // timed windows are one stream's: shared rounds keep the rule they had
             .shared_drafts = if (block) 0 else shared_head_drafts,
             .floor_rates = !block, // a chain's step costs a forward: --mtp-confidence cuts the rates' depth, not max_drafts

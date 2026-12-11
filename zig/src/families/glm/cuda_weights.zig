@@ -61,6 +61,37 @@ pub const Weights = struct {
         for (w.named.items) |n| if (std.mem.eql(u8, n.name, name)) return n;
         return null;
     }
+
+    pub const QuantPath = enum { mcg, mul1, other };
+
+    /// Runtime quant path derived from the loaded routed experts' codebook (`mcg` vs `mul1` vs non-EXL3).
+    pub fn quantPath(w: *const Weights) QuantPath {
+        for (w.layers) |l| switch (l.ffn) {
+            .moe => |m| if (m.exl3) |x3| return switch (x3.codebook) {
+                .mcg => .mcg,
+                .mul1 => .mul1,
+                else => .other,
+            },
+            .dense => {},
+        };
+        return .other;
+    }
+
+    /// Whether non-expert dense projections loaded as native EXL3 (e.g. 5/6-bit mul1 dense + head).
+    pub fn hasExl3Dense(w: *const Weights) bool {
+        if (w.head == .exl3) return true;
+        for (w.layers) |l| {
+            switch (l.mixer) {
+                .kda => |k| if (k.o == .exl3) return true,
+                .mla => |a| if (a.o == .exl3 or a.proj == .exl3) return true,
+            }
+            switch (l.ffn) {
+                .moe => |m| if (m.shared_gu == .exl3 or m.shared_down == .exl3) return true,
+                .dense => |dm| if (dm.w == .proj and (dm.w.proj.gu == .exl3 or dm.w.proj.down == .exl3)) return true,
+            }
+        }
+        return false;
+    }
 };
 /// Host bf16 from fp32: round to nearest even (torch's float -> bfloat16), NaN kept quiet.
 const toBf16 = core.bf16_round.bits;
