@@ -566,6 +566,130 @@ __device__ __forceinline__ void step_lazy_kernel_body(
     }
 }
 
+// Multi-round lazy-commit decode step with union SMEM (TR_P=16 replay rows in 1 tile, TR_V=8 verify rows, 18.5 KiB -> 4 CTAs/SM).
+template <int WARPS, int TR_P, int TR_V>
+__device__ __forceinline__ void step_lazy_union_body(
+        int H, const float* __restrict__ state_in,
+        const float* __restrict__ prev_k, const __nv_bfloat16* __restrict__ prev_v,
+        const float* __restrict__ prev_g, const float* __restrict__ prev_b, int prev_rows,
+        const float* __restrict__ q_in, const float* __restrict__ k_save,
+        const __nv_bfloat16* __restrict__ v_save, const float* __restrict__ g_save, const float* __restrict__ b_save,
+        int rows, __nv_bfloat16* __restrict__ y_out, float* __restrict__ state_out) {
+    constexpr int NT = WARPS * 32, VR = WARPS * 4;
+    const int h = blockIdx.y;
+    const int part = blockIdx.x;
+    const int v0 = part * VR;
+    const int lw = threadIdx.x >> 5, lane = threadIdx.x & 31, warp = part * WARPS + lw;
+    __shared__ __align__(16) union {
+        struct {
+            float kt[TR_P][DK];
+            float gt[TR_P][DK];
+            float vt[TR_P][VR];
+            float bt[TR_P];
+        } p;
+        struct {
+            float kt[TR_V][DK];
+            float qt[TR_V][DK];
+            float gt[TR_V][DK];
+            float vt[TR_V][VR];
+            __nv_bfloat16 yt[TR_V][VR];
+            float bt[TR_V];
+        } v;
+    } sm;
+    float s[4][4];
+    const size_t sbase = (size_t)h * DV * DK;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float4* ptr = reinterpret_cast<const float4*>(state_in + sbase + (size_t)(warp * 4 + j) * DK + lane * 4);
+        float4 sv;
+        asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];\n" : "=f"(sv.x), "=f"(sv.y), "=f"(sv.z), "=f"(sv.w) : "l"(ptr));
+        s[j][0] = sv.x; s[j][1] = sv.y; s[j][2] = sv.z; s[j][3] = sv.w;
+    }
+    for (int r0 = 0; r0 < prev_rows; r0 += TR_P) {
+        const int n = prev_rows - r0 < TR_P ? prev_rows - r0 : TR_P;
+        if (r0 > 0) __syncthreads();
+        for (int x = threadIdx.x; x < n * (DK / 4); x += NT) {
+            const int rr = x / (DK / 4), c4 = x % (DK / 4);
+            const size_t base = ((size_t)(r0 + rr) * H + h) * DK + c4 * 4;
+            reinterpret_cast<float4*>(sm.p.kt[rr])[c4] = *reinterpret_cast<const float4*>(prev_k + base);
+            reinterpret_cast<float4*>(sm.p.gt[rr])[c4] = *reinterpret_cast<const float4*>(prev_g + base);
+        }
+        for (int x = threadIdx.x; x < n * (VR / 4); x += NT) {
+            const int rr = x / (VR / 4), c4 = x % (VR / 4);
+            const uint2 v4b = *reinterpret_cast<const uint2*>(prev_v + ((size_t)(r0 + rr) * H + h) * DV + v0 + c4 * 4);
+            const __nv_bfloat162 lo = *reinterpret_cast<const __nv_bfloat162*>(&v4b.x);
+            const __nv_bfloat162 hi = *reinterpret_cast<const __nv_bfloat162*>(&v4b.y);
+            reinterpret_cast<float4*>(sm.p.vt[rr])[c4] = make_float4(
+                __bfloat162float(lo.x), __bfloat162float(lo.y),
+                __bfloat162float(hi.x), __bfloat162float(hi.y));
+        }
+        if (threadIdx.x < n) sm.p.bt[threadIdx.x] = prev_b[(r0 + threadIdx.x) * H + h];
+        __syncthreads();
+        for (int rr = 0; rr < n; ++rr) {
+            const float4 k4 = reinterpret_cast<const float4*>(sm.p.kt[rr])[lane];
+            const float4 g4 = reinterpret_cast<const float4*>(sm.p.gt[rr])[lane];
+            const float4 v4 = reinterpret_cast<const float4*>(sm.p.vt[rr])[lw];
+            float kk[4] = {k4.x, k4.y, k4.z, k4.w};
+            float gg[4] = {g4.x, g4.y, g4.z, g4.w}, vv[4] = {v4.x, v4.y, v4.z, v4.w};
+            update4(s, kk, gg, vv, sm.p.bt[rr], lane);
+        }
+    }
+    if (state_out != nullptr && prev_rows > 0) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float4* ptr = reinterpret_cast<float4*>(state_out + sbase + (size_t)(warp * 4 + j) * DK + lane * 4);
+            asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};\n" ::"l"(ptr), "f"(s[j][0]), "f"(s[j][1]), "f"(s[j][2]), "f"(s[j][3]));
+        }
+    }
+    for (int r0 = 0; r0 < rows; r0 += TR_V) {
+        const int n = rows - r0 < TR_V ? rows - r0 : TR_V;
+        if (prev_rows > 0 || r0 > 0) __syncthreads();
+        for (int x = threadIdx.x; x < n * (DK / 4); x += NT) {
+            const int rr = x / (DK / 4), c4 = x % (DK / 4);
+            const size_t base = ((size_t)(r0 + rr) * H + h) * DK + c4 * 4;
+            reinterpret_cast<float4*>(sm.v.kt[rr])[c4] = *reinterpret_cast<const float4*>(k_save + base);
+            reinterpret_cast<float4*>(sm.v.qt[rr])[c4] = *reinterpret_cast<const float4*>(q_in + base);
+            reinterpret_cast<float4*>(sm.v.gt[rr])[c4] = *reinterpret_cast<const float4*>(g_save + base);
+        }
+        for (int x = threadIdx.x; x < n * (VR / 4); x += NT) {
+            const int rr = x / (VR / 4), c4 = x % (VR / 4);
+            const uint2 v4b = *reinterpret_cast<const uint2*>(v_save + ((size_t)(r0 + rr) * H + h) * DV + v0 + c4 * 4);
+            const __nv_bfloat162 lo = *reinterpret_cast<const __nv_bfloat162*>(&v4b.x);
+            const __nv_bfloat162 hi = *reinterpret_cast<const __nv_bfloat162*>(&v4b.y);
+            reinterpret_cast<float4*>(sm.v.vt[rr])[c4] = make_float4(
+                __bfloat162float(lo.x), __bfloat162float(lo.y),
+                __bfloat162float(hi.x), __bfloat162float(hi.y));
+        }
+        if (threadIdx.x < n) sm.v.bt[threadIdx.x] = b_save[(r0 + threadIdx.x) * H + h];
+        __syncthreads();
+        for (int rr = 0; rr < n; ++rr) {
+            const float4 k4 = reinterpret_cast<const float4*>(sm.v.kt[rr])[lane];
+            const float4 q4 = reinterpret_cast<const float4*>(sm.v.qt[rr])[lane];
+            const float4 g4 = reinterpret_cast<const float4*>(sm.v.gt[rr])[lane];
+            const float4 v4 = reinterpret_cast<const float4*>(sm.v.vt[rr])[lw];
+            float kk[4] = {k4.x, k4.y, k4.z, k4.w}, qq[4] = {q4.x, q4.y, q4.z, q4.w};
+            float gg[4] = {g4.x, g4.y, g4.z, g4.w}, vv[4] = {v4.x, v4.y, v4.z, v4.w};
+            update4(s, kk, gg, vv, sm.v.bt[rr], lane);
+            float part_o[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float o = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) o = o + s[j][i] * qq[i];
+                part_o[j] = o;
+            }
+            const float o = warp_sum4(part_o, lane);
+            if ((lane & 7) == 0) sm.v.yt[rr][lw * 4 + (lane >> 3)] = __float2bfloat16_rn(o);
+        }
+        __syncthreads();
+        for (int x = threadIdx.x; x < n * (VR / 4); x += NT) {
+            const int rr = x / (VR / 4), c4 = x % (VR / 4);
+            *reinterpret_cast<uint2*>(y_out + ((size_t)(r0 + rr) * H + h) * DV + v0 + c4 * 4) =
+                reinterpret_cast<const uint2*>(sm.v.yt[rr])[c4];
+        }
+    }
+}
+
 // Block (row, head), 128 threads: the gated RMSNorm of the read-out.
 __device__ __forceinline__ void out_kernel_body(
         int H, const __nv_bfloat16* __restrict__ y_in, const __nv_bfloat16* __restrict__ G, int g_stride,

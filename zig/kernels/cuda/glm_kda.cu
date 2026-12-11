@@ -70,7 +70,7 @@ extern "C" __global__ void __launch_bounds__(512) tf_glm_kda_step_wide(
     step_kernel_body<16, 16, true>(H, state_in, q_in, k_save, v_save, g_save, b_save, rows, y_out, state_out);
 }
 
-extern "C" __global__ void __launch_bounds__(512) tf_glm_kda_step_lazy(
+extern "C" __global__ void __launch_bounds__(256) tf_glm_kda_step_lazy(
         int H, const float* __restrict__ state_in,
         const float* __restrict__ prev_k, const __nv_bfloat16* __restrict__ prev_v,
         const float* __restrict__ prev_g, const float* __restrict__ prev_b, int prev_rows,
@@ -78,7 +78,7 @@ extern "C" __global__ void __launch_bounds__(512) tf_glm_kda_step_lazy(
         const __nv_bfloat16* __restrict__ v_save, const float* __restrict__ g_save, const float* __restrict__ b_save,
         int rows, __nv_bfloat16* __restrict__ y_out, float* __restrict__ state_out) {
     glm_pdl::enter();
-    step_lazy_kernel_body<16, 16, true>(
+    step_lazy_union_body<8, 16, 8>(
         H, state_in, prev_k, prev_v, prev_g, prev_b, prev_rows,
         q_in, k_save, v_save, g_save, b_save, rows, y_out, state_out);
 }
@@ -112,7 +112,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_glm_kda_step_lazy_batched(
     const int seg = blockIdx.z;
     if (seg >= batch.count) return;
     const KdaSegStep d = batch.s[seg];
-    step_lazy_kernel_body<8, 8, true>(
+    step_lazy_union_body<8, 16, 8>(
         H, d.state_in, d.prev_k, d.prev_v, d.prev_g, d.prev_b, d.prev_rows,
         d.q_in, d.k_save, d.v_save, d.g_save, d.b_save, d.rows, d.y_out, d.state_out);
 }

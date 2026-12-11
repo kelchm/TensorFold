@@ -105,8 +105,8 @@ pub const Saves = struct { out: u64, state_out: u64, k: u64, v: u64, g: u64, b: 
 /// The three-kernel chain's scratch: q fp32 and the read-out bf16, [rows][heads][128] each.
 pub const Wide = struct { q: u64, y: u64 };
 
-/// Previous decode round's committed rows awaiting materialization into `s.state_out`.
-pub const Lazy = struct { prev_k: u64, prev_v: u64, prev_g: u64, prev_b: u64, prev_rows: usize };
+/// Previous decode rounds' committed rows awaiting materialization into `s.state_out`.
+pub const Lazy = struct { prev_k: u64, prev_v: u64, prev_g: u64, prev_b: u64, prev_rows: usize, flush: bool = true };
 
 /// Per-segment descriptor for batched multi-segment lazy decode step (matches glm_kda.cu KdaSegStep/KdaSegBatch).
 pub const SegStep = extern struct {
@@ -186,7 +186,7 @@ pub fn stepLazyOnly(ks: *const Kernels, stream: cuda.Stream, heads: usize, d: Se
         b.add(d.rows);
         b.add(d.y_out);
         b.add(d.state_out);
-        return cuda.launch.launch(ks.step_lazy.?, .{ .grid = .{ .x = dv / 4 / 16, .y = @intCast(heads) }, .block = .{ .x = 16 * 32 }, .pdl = ks.pdl }, stream, &b);
+        return cuda.launch.launch(ks.step_lazy.?, .{ .grid = .{ .x = dv / 4 / 8, .y = @intCast(heads) }, .block = .{ .x = 8 * 32 }, .pdl = ks.pdl }, stream, &b);
     }
     var b: cuda.Args = .{};
     b.add(h);
@@ -286,8 +286,8 @@ pub fn chainLazy(ks: *const Kernels, stream: cuda.Stream, c: Chain, rows: usize,
         for ([_]u64{ w.q, s.k, s.v, s.g, s.b }) |v| b.add(v);
         b.add(@as(c_int, @intCast(rows)));
         b.add(w.y);
-        b.add(s.state_out);
-        try cuda.launch.launch(ks.step_lazy.?, .{ .grid = .{ .x = dv / 4 / 16, .y = @intCast(c.heads) }, .block = .{ .x = 16 * 32 }, .pdl = pdl }, stream, &b);
+        b.add(if (lz.flush) s.state_out else @as(u64, 0));
+        try cuda.launch.launch(ks.step_lazy.?, .{ .grid = .{ .x = dv / 4 / 8, .y = @intCast(c.heads) }, .block = .{ .x = 8 * 32 }, .pdl = pdl }, stream, &b);
         var o: cuda.Args = .{};
         o.add(h);
         o.add(w.y);
@@ -296,16 +296,22 @@ pub fn chainLazy(ks: *const Kernels, stream: cuda.Stream, c: Chain, rows: usize,
         o.add(c.norm_w);
         o.add(c.eps);
         o.add(s.out);
-        for ([_]u64{ s.k, s.v, s.g, s.b, lz.prev_k, lz.prev_v, lz.prev_g, lz.prev_b }) |v| o.add(v);
-        return cuda.launch.launch(ks.out_save.?, .{ .grid = grid, .block = .{ .x = dv }, .pdl = pdl }, stream, &o);
+        if (lz.flush) {
+            for ([_]u64{ s.k, s.v, s.g, s.b, lz.prev_k, lz.prev_v, lz.prev_g, lz.prev_b }) |v| o.add(v);
+            return cuda.launch.launch(ks.out_save.?, .{ .grid = grid, .block = .{ .x = dv }, .pdl = pdl }, stream, &o);
+        }
+        return cuda.launch.launch(ks.out, .{ .grid = grid, .block = .{ .x = dv }, .pdl = pdl }, stream, &o);
     }
     var b: cuda.Args = .{};
     b.add(h);
-    for ([_]u64{ c.state_in, w.q, s.k, s.v, s.g, s.b }) |v| b.add(v);
+    b.add(c.state_in);
+    for ([_]u64{ s.k, s.v, s.g, s.b }) |v| b.add(v);
+    b.add(@as(c_int, 0));
+    for ([_]u64{ w.q, s.k, s.v, s.g, s.b }) |v| b.add(v);
     b.add(@as(c_int, @intCast(rows)));
     b.add(w.y);
-    b.add(@as(u64, 0)); // state_out = NULL: defer commit write until next verify or flush
-    try cuda.launch.launch(ks.step_wide.?, .{ .grid = .{ .x = dv / 4 / 16, .y = @intCast(c.heads) }, .block = .{ .x = 16 * 32 }, .pdl = pdl }, stream, &b);
+    b.add(@as(u64, 0)); // state_out = NULL: defer commit write until journal flush
+    try cuda.launch.launch(ks.step_lazy.?, .{ .grid = .{ .x = dv / 4 / 8, .y = @intCast(c.heads) }, .block = .{ .x = 8 * 32 }, .pdl = pdl }, stream, &b);
     var o: cuda.Args = .{};
     o.add(h);
     o.add(w.y);

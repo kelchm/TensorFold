@@ -152,6 +152,19 @@ pub const ImageRows = struct { v: *images_mod.Images, slot: u32 };
 /// One stream's rows of a shared window: rows row0..row0 + rows, on sequence `st` from its position.
 pub const Seg = struct { st: *State, row0: usize, rows: usize };
 
+var kda_jflush_cached: std.atomic.Value(u32) = .init(0); // 0=unset, >0=flush threshold in rows (1..window_rows)
+fn kdaJflush() usize {
+    const v = kda_jflush_cached.load(.monotonic);
+    if (v != 0) return v;
+    const raw: u32 = if (std.c.getenv("TF_GLM_KDA_JFLUSH")) |s|
+        std.fmt.parseInt(u32, std.mem.span(s), 10) catch 8
+    else
+        8;
+    const clamped: u32 = std.math.clamp(raw, 1, @as(u32, window_rows));
+    kda_jflush_cached.store(clamped, .monotonic);
+    return clamped;
+}
+
 var l2pf_rmax_cached: std.atomic.Value(u32) = .init(0); // 0=unset, 1=use path default, >1=env value + 1
 fn l2pfRmax(is_mul1: bool) usize {
     const v = l2pf_rmax_cached.load(.monotonic);
@@ -313,16 +326,19 @@ pub fn exl3AtomicSyOn() bool {
                     const sv = st.save_v + kv * 2;
                     const sg = st.save_g + kv * 4;
                     const sb = st.save_b + li * window_rows * st.heads * 4;
-                    if (st.deferred_keep > 0) {
-                        const lz: kda.Lazy = .{ .prev_k = sk, .prev_v = sv, .prev_g = sg, .prev_b = sb, .prev_rows = st.deferred_keep };
+                    const d = st.deferred_keep;
+                    if (st.deferred_flush) {
+                        const lz: kda.Lazy = .{ .prev_k = sk, .prev_v = sv, .prev_g = sg, .prev_b = sb, .prev_rows = d, .flush = true };
                         try kda_block.bodyProfileLazy(f.set(), &f.m.kda, f.stream, k, s, b.normed, c.hidden, rows, conv, st.recAt(cur, li), lz, f.prof, o_site);
                         st.cur[li] = 1 - cur;
                     } else {
-                        s.saves.k = sk;
-                        s.saves.v = sv;
-                        s.saves.g = sg;
-                        s.saves.b = sb;
-                        try kda_block.bodyProfileLazy(f.set(), &f.m.kda, f.stream, k, s, b.normed, c.hidden, rows, conv, st.recAt(cur, li), null, f.prof, o_site);
+                        const row_off = d * st.heads * kda.dk;
+                        s.saves.k = sk + row_off * 4;
+                        s.saves.v = sv + row_off * 2;
+                        s.saves.g = sg + row_off * 4;
+                        s.saves.b = sb + d * st.heads * 4;
+                        const lz: ?kda.Lazy = if (d > 0) .{ .prev_k = sk, .prev_v = sv, .prev_g = sg, .prev_b = sb, .prev_rows = d, .flush = false } else null;
+                        try kda_block.bodyProfileLazy(f.set(), &f.m.kda, f.stream, k, s, b.normed, c.hidden, rows, conv, st.recAt(cur, li), lz, f.prof, o_site);
                     }
                 } else {
                     if (!b.prefill) { // a window's saved rows stay with the layer until its commit
@@ -491,6 +507,7 @@ pub fn exl3AtomicSyOn() bool {
     pub fn run(f: *const Forward, ids: []const i32) !void {
         const R = ids.len;
         const lazy_decode = f.kda_wide and f.m.kda.lazyReady();
+        const jflush = kdaJflush();
         for (f.ranks) |r| {
             if (R == 0 or R > r.b.rows) return error.BadWindow;
             if (r.segs.len == 0) {
@@ -498,9 +515,13 @@ pub fn exl3AtomicSyOn() bool {
                 try r.st.ready(f.stream, R);
                 r.st.pending = R;
                 r.st.prompt = r.b.prefill;
+                r.st.deferred_flush = lazy_decode and !r.b.prefill and r.st.deferred_keep > 0 and (r.st.deferred_keep >= jflush or r.st.deferred_keep + R > window_rows);
             } else {
                 if (r.b.prefill or !lazy_decode) for (r.segs) |g| try g.st.flushDeferred(&f.m.kda, f.stream);
                 try shared.begin(r, R, f.stream);
+                for (r.segs) |g| {
+                    g.st.deferred_flush = lazy_decode and !r.b.prefill and g.st.deferred_keep > 0 and (g.st.deferred_keep >= jflush or g.st.deferred_keep + g.rows > window_rows);
+                }
             }
             try cuda.copy_source.enqueue(f.d, r.b.ids, std.mem.sliceAsBytes(ids), f.stream);
         }
@@ -516,9 +537,11 @@ pub fn exl3AtomicSyOn() bool {
         if (pieces > 1 or (pieces == 1 and f.splits(R))) try f.pieced(f.pieces.?, R, cut[0..pieces]) else try f.whole(R);
         if (lazy_decode) for (f.ranks) |r| if (!r.b.prefill) {
             if (r.segs.len == 0) {
-                r.st.deferred_keep = 0;
+                if (r.st.deferred_flush) r.st.deferred_keep = 0;
+                r.st.deferred_flush = false;
             } else for (r.segs) |g| {
-                g.st.deferred_keep = 0;
+                if (g.st.deferred_flush) g.st.deferred_keep = 0;
+                g.st.deferred_flush = false;
             }
         };
         if (!f.skip_finish) try f.finish(R);
@@ -704,7 +727,7 @@ pub fn exl3AtomicSyOn() bool {
                 const cur = st.cur[0];
                 for (st.cur) |x| if (x != cur) return error.KdaLayersOutOfStep;
                 if (f.kda_wide and f.m.kda.lazyReady()) {
-                    st.deferred_keep = keep;
+                    st.deferred_keep += keep;
                 } else {
                     if (keep < st.pending) {
                         const h = st.heads;

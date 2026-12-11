@@ -563,7 +563,8 @@ pub const State = struct {
     capacity: usize,
     pos: usize = 0,
     pending: usize = 0, // rows of the last forward, until its commit
-    deferred_keep: usize = 0, // kept KDA rows awaiting lazy materialization on next verify or flush
+    deferred_keep: usize = 0, // kept KDA rows awaiting lazy materialization on next flush
+    deferred_flush: bool = false, // whether the active decode forward flushes deferred_keep into rec
     prompt: bool = false, // whether that forward was a prompt chunk
     pos_dev: u64, // i32
     conv: u64, // bf16 [kda layers][3][3 heads 128]
@@ -691,6 +692,7 @@ pub const State = struct {
         @memset(st.cur, 0);
         st.pending = 0;
         st.deferred_keep = 0;
+        st.deferred_flush = false;
         st.setBases(0, 0);
         try st.setPos(stream, 0);
         try st.setMtpLen(stream, 0);
@@ -702,6 +704,7 @@ pub const State = struct {
         st.setBases(bases[0], bases[1]);
         st.pending = 0;
         st.deferred_keep = 0;
+        st.deferred_flush = false;
         st.prompt = false;
         try st.setPos(stream, pos);
         try st.setMtpLen(stream, mtp_len);
@@ -787,5 +790,6 @@ pub const State = struct {
             for (st.cur) |*x| x.* = 1 - x.*;
         }
         st.deferred_keep = 0;
+        st.deferred_flush = false;
     }
 };

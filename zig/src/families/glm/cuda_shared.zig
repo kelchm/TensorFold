@@ -76,12 +76,14 @@ pub fn mixer(f: *const fw.Forward, r: fw.Rank, l: weights.Layer, li: usize, di: 
                         .g = s.saves.g + g.row0 * n * 4,
                         .b = s.saves.b + g.row0 * k.heads * 4,
                     };
-                    const has_lazy = st.deferred_keep > 0;
-                    if (!has_lazy) {
-                        saves_slice.k = sk;
-                        saves_slice.v = sv;
-                        saves_slice.g = sg;
-                        saves_slice.b = sb;
+                    const d = st.deferred_keep;
+                    const flush = st.deferred_flush;
+                    if (!flush) {
+                        const row_off = d * st.heads * kda.dk;
+                        saves_slice.k = sk + row_off * 4;
+                        saves_slice.v = sv + row_off * 2;
+                        saves_slice.g = sg + row_off * 4;
+                        saves_slice.b = sb + d * st.heads * 4;
                     }
                     max_rows = @max(max_rows, g.rows);
                     prep_b.s[idx] = .{
@@ -100,8 +102,8 @@ pub fn mixer(f: *const fw.Forward, r: fw.Rank, l: weights.Layer, li: usize, di: 
                         .state_in = st.recAt(cur, li),
                         .prev_k = sk, .prev_v = sv, .prev_g = sg, .prev_b = sb,
                         .q_in = w_slice.q, .k_save = saves_slice.k, .v_save = saves_slice.v, .g_save = saves_slice.g, .b_save = saves_slice.b,
-                        .y_out = w_slice.y, .state_out = if (has_lazy) saves_slice.state_out else 0,
-                        .prev_rows = @intCast(st.deferred_keep), .rows = @intCast(g.rows),
+                        .y_out = w_slice.y, .state_out = if (flush) saves_slice.state_out else 0,
+                        .prev_rows = @intCast(d), .rows = @intCast(g.rows),
                     };
                     out_b.s[idx] = .{
                         .y_in = w_slice.y,
@@ -110,9 +112,9 @@ pub fn mixer(f: *const fw.Forward, r: fw.Rank, l: weights.Layer, li: usize, di: 
                         .k_src = saves_slice.k, .v_src = saves_slice.v, .g_src = saves_slice.g, .b_src = saves_slice.b,
                         .k_dst = sk, .v_dst = sv, .g_dst = sg, .b_dst = sb,
                         .rows = @intCast(g.rows),
-                        .has_save = @intFromBool(has_lazy),
+                        .has_save = @intFromBool(flush),
                     };
-                    if (has_lazy) st.cur[li] = 1 - cur;
+                    if (flush) st.cur[li] = 1 - cur;
                 }
                 try kda.prepBatched(&f.m.kda, f.stream, k.heads, w, fa + 2 * kda.dk, n, k.conv_w, k.a_log, k.dt_bias, k.lower, max_rows, prep_b);
                 if (r.segs.len >= 2) {
@@ -145,16 +147,19 @@ pub fn mixer(f: *const fw.Forward, r: fw.Rank, l: weights.Layer, li: usize, di: 
                 const sg = st.save_g + kv * 4;
                 const sb = st.save_b + li * fw.window_rows * st.heads * 4;
                 if (f.kda_wide and f.m.kda.lazyReady()) {
-                    if (st.deferred_keep > 0) {
-                        const lz: kda.Lazy = .{ .prev_k = sk, .prev_v = sv, .prev_g = sg, .prev_b = sb, .prev_rows = st.deferred_keep };
+                    const d = st.deferred_keep;
+                    if (st.deferred_flush) {
+                        const lz: kda.Lazy = .{ .prev_k = sk, .prev_v = sv, .prev_g = sg, .prev_b = sb, .prev_rows = d, .flush = true };
                         try kda_block.chainRowsLazy(&f.m.kda, f.stream, k, v, g.rows, conv, st.recAt(cur, li), lz);
                         st.cur[li] = 1 - cur;
                     } else {
-                        v.saves.k = sk;
-                        v.saves.v = sv;
-                        v.saves.g = sg;
-                        v.saves.b = sb;
-                        try kda_block.chainRowsLazy(&f.m.kda, f.stream, k, v, g.rows, conv, st.recAt(cur, li), null);
+                        const row_off = d * st.heads * kda.dk;
+                        v.saves.k = sk + row_off * 4;
+                        v.saves.v = sv + row_off * 2;
+                        v.saves.g = sg + row_off * 4;
+                        v.saves.b = sb + d * st.heads * 4;
+                        const lz: ?kda.Lazy = if (d > 0) .{ .prev_k = sk, .prev_v = sv, .prev_g = sg, .prev_b = sb, .prev_rows = d, .flush = false } else null;
+                        try kda_block.chainRowsLazy(&f.m.kda, f.stream, k, v, g.rows, conv, st.recAt(cur, li), lz);
                     }
                 } else {
                     v.saves.k = sk;
