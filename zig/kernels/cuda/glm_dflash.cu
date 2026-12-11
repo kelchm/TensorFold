@@ -510,6 +510,48 @@ extern "C" __global__ void __launch_bounds__(256) df_top16_merge(const float* __
     }
 }
 
+// Bitonic merge of existing chunks*16 (608) chunk-top candidates to top-128 for t=2..4 (zero extra logit reads).
+// Grid: S * 3 (b = s * 3 + k -> row r = s * 7 + 1 + k on world==1), Block: 512 threads, 8 KiB SMEM.
+extern "C" __global__ void __launch_bounds__(512) df_top128_merge(const float* __restrict__ pv, const int* __restrict__ pi,
+                                                                  int chunks, int* __restrict__ out128) {
+    glm_pdl::enter();
+    __shared__ float sv[1024];
+    __shared__ int si[1024];
+    const int b = blockIdx.x;
+    const int s = b / 3, k = b % 3;
+    const int r = s * 7 + 1 + k;
+    const int n = chunks * TOP;
+    const int tid = threadIdx.x;
+    const float* pvr = pv + (long long)r * n;
+    const int* pir = pi + (long long)r * n;
+    sv[tid] = (tid < n) ? pvr[tid] : -INFINITY;
+    si[tid] = (tid < n) ? pir[tid] : 0x7fffffff;
+    sv[tid + 512] = (tid + 512 < n) ? pvr[tid + 512] : -INFINITY;
+    si[tid + 512] = (tid + 512 < n) ? pir[tid + 512] : 0x7fffffff;
+    __syncthreads();
+    for (int size = 2; size <= 1024; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const int pos = (tid / stride) * (stride * 2) + (tid % stride);
+            const int partner = pos + stride;
+            const bool desc = ((pos & size) == 0);
+            const float va = sv[pos], vb = sv[partner];
+            const int ia = si[pos], ib = si[partner];
+            const bool a_better = better(va, ia, vb, ib);
+            if (desc ? !a_better : a_better) {
+                sv[pos] = vb;
+                si[pos] = ib;
+                sv[partner] = va;
+                si[partner] = ia;
+            }
+            __syncthreads();
+        }
+    }
+    if (tid < 128) {
+        out128[b * 256 + tid] = si[tid];
+        out128[b * 256 + 128 + tid] = __float_as_int(sv[tid]);
+    }
+}
+
 // A row's sums over each 64-column group (qmm's xs for a 4-bit linear's input), fp32 [rows][k / 64].
 extern "C" __global__ void df_gsum(const __nv_bfloat16* __restrict__ x, int ldx, int k, float* __restrict__ xs) {
     glm_pdl::enter();

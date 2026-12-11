@@ -136,14 +136,14 @@ extern "C" __global__ void __launch_bounds__(256)
                                      int64_t heads, float scale, const __grid_constant__ MlaDenseBatch b) {
   glm_pdl::enter();
   const int r = (int)blockIdx.x;
-  int seg = 0;
+  int seg = -1;
   for (int i = 0; i < b.n_segs; ++i) {
     if (r >= b.row0[i] && r < b.row0[i] + b.rows[i]) {
       seg = i;
       break;
     }
   }
-  if ((int)blockIdx.z >= b.nch[seg]) return;
+  if (seg < 0 || (int)blockIdx.z >= b.nch[seg]) return;
   glm_attn::chunks_wide<16, true, 0, false, true>(
       qa, reinterpret_cast<const __nv_bfloat16*>(b.lc[seg]), reinterpret_cast<const int*>(b.pos[seg]), nullptr, nullptr,
       po, pm, pl, total_rows, heads, 0, scale, 0, reinterpret_cast<const int*>(b.pt[seg]), b.pstep[seg],
@@ -155,14 +155,14 @@ extern "C" __global__ void __launch_bounds__(256)
                                      int64_t heads, float scale, const __grid_constant__ MlaDenseBatch b) {
   glm_pdl::enter();
   const int r = (int)blockIdx.x;
-  int seg = 0;
+  int seg = -1;
   for (int i = 0; i < b.n_segs; ++i) {
     if (r >= b.row0[i] && r < b.row0[i] + b.rows[i]) {
       seg = i;
       break;
     }
   }
-  if ((int)blockIdx.z >= b.nch[seg]) return;
+  if (seg < 0 || (int)blockIdx.z >= b.nch[seg]) return;
   glm_attn::chunks_wide<32, true, 0, false, true>(
       qa, reinterpret_cast<const __nv_bfloat16*>(b.lc[seg]), reinterpret_cast<const int*>(b.pos[seg]), nullptr, nullptr,
       po, pm, pl, total_rows, heads, 0, scale, 0, reinterpret_cast<const int*>(b.pt[seg]), b.pstep[seg],
@@ -175,13 +175,14 @@ extern "C" __global__ void __launch_bounds__(128)
   glm_pdl::enter();
   constexpr int LW = glm_attn::LW;
   const int64_t r = blockIdx.x, h = blockIdx.y;
-  int seg = 0;
+  int seg = -1;
   for (int i = 0; i < b.n_segs; ++i) {
     if ((int)r >= b.row0[i] && (int)r < b.row0[i] + b.rows[i]) {
       seg = i;
       break;
     }
   }
+  if (seg < 0) return;
   const int nch = b.nch[seg];
   const int k0 = threadIdx.x * 4;
   float m = -INFINITY, l = 0.0f, o[4] = {0.0f, 0.0f, 0.0f, 0.0f};

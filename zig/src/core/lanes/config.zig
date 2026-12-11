@@ -64,11 +64,13 @@ pub const Model = struct {
     copy_match: i64 = 8, // matching history tokens a copy needs
     lone_copies: bool = true, // a lone stream proposes copies (false: only streams in shared rounds do)
     global_lambda: bool = false, // allocateDrafts uses global opportunity-cost objective (expected - lambda * round_ms)
+    lambda_ms_seed: ?[8]f64 = null, // optional per-concurrency round_ms seed for Engine.lambda_ms (null: mcg defaults)
 };
 
 pub const Config = struct {
     allocate_shared_drafts: bool = false, // reserve useful shared head rows before a proposal pass
     global_lambda: bool = false, // Model.global_lambda
+    lambda_ms_seed: ?[8]f64 = null, // Model.lambda_ms_seed
     limit_shared_drafts: bool = false, // retain the cost rule's depth cap before reserving shared rows
     root_copies: bool = false,
     family_width: u32,
@@ -161,6 +163,7 @@ pub const Config = struct {
         return .{
             .allocate_shared_drafts = m.allocate_shared_drafts,
             .global_lambda = m.global_lambda,
+            .lambda_ms_seed = m.lambda_ms_seed,
             .limit_shared_drafts = m.limit_shared_drafts,
             .root_copies = m.root_copies and m.copy_drafts,
             .context_copies = m.context_copies and m.copy_drafts,

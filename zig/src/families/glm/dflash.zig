@@ -26,6 +26,9 @@ pub const QH: usize = 32;
 pub const HD: usize = 128;
 pub const CH: usize = 16; // key chunks of the chunked attention (df_attn_part)
 pub const CW: usize = 2 * TOPK; // a row's gathered ints: 16 ids, then 16 values' bits
+pub const RERANK_M: usize = 128; // top-128 chunk-top rerank pool for t=2..4 (world==1)
+pub const RERANK_POS: usize = 3; // positions t=2, 3, 4
+pub const RERANK_CW: usize = 2 * RERANK_M; // 128 ids, then 128 values' bits
 pub const MAX_S: usize = 16; // streams one block pass drafts for
 pub const MAX_M: usize = MAX_S * BLOCK; // block rows at most
 pub const MAX_CTX: usize = 2048; // context rows one ingest takes (a prompt chunk's)
@@ -78,6 +81,7 @@ pub const Kernels = struct {
     sumn: cuda.Function, // the split down's fp32 partials of every rank summed in rank order
     top16_part: cuda.Function,
     top16_merge: cuda.Function,
+    top128_merge: cuda.Function,
     gsum: cuda.Function,
 
     pub fn load(m: cuda.Module) !Kernels {
@@ -177,6 +181,7 @@ pub const Drafter = struct {
     crings: u64 = 0,
     tk: u64 = 0,
     gtk: u64 = 0,
+    gtk128: u64 = 0,
     pv: u64 = 0,
     pi: u64 = 0,
     pm: u64 = 0,
@@ -193,6 +198,7 @@ pub const Drafter = struct {
     h_cpos: []i64 = &.{},
     h_crings: []u64 = &.{},
     cand: []i32 = &.{}, // all ranks' gathered candidates, [world][MAX_M][CW]
+    cand128: []i32 = &.{}, // rank-0 top-128 chunk-top candidates for t=2..4, [MAX_S][RERANK_POS][RERANK_CW]
     gh: []f32 = &.{}, // the selector's hidden projections [MAX_M][RANK]
 
     pub fn deinit(dr: *Drafter) void {
@@ -207,6 +213,7 @@ pub const Drafter = struct {
         g.free(dr.h_cpos);
         g.free(dr.h_crings);
         g.free(dr.cand);
+        g.free(dr.cand128);
         g.free(dr.gh);
         g.destroy(dr);
     }
@@ -368,9 +375,15 @@ pub const Drafter = struct {
                 const hb = dr.hbuf.?;
                 const mo = mappedLayout(dr.world);
                 @memcpy(std.mem.sliceAsBytes(dr.cand[0..cand_len]), hb.bytes[mo.gtk..][0 .. cand_len * 4]);
+                const c128_len = S * RERANK_POS * RERANK_CW;
+                @memcpy(std.mem.sliceAsBytes(dr.cand128[0..c128_len]), hb.bytes[mo.gtk128..][0 .. c128_len * 4]);
                 @memcpy(std.mem.sliceAsBytes(dr.gh[0 .. m_sel * RANK]), hb.bytes[mo.g..][0 .. m_sel * RANK * 4]);
             } else {
                 try cuda.memory.download(e.d, dr.gtk, std.mem.sliceAsBytes(dr.cand[0..cand_len]));
+                if (dr.world == 1) {
+                    const c128_len = S * RERANK_POS * RERANK_CW;
+                    try cuda.memory.download(e.d, dr.gtk128, std.mem.sliceAsBytes(dr.cand128[0..c128_len]));
+                }
                 try cuda.memory.download(e.d, dr.g, std.mem.sliceAsBytes(dr.gh[0 .. m_sel * RANK]));
             }
             for (active, 0..) |q, i| {
@@ -392,7 +405,7 @@ pub const Drafter = struct {
         }
     }
 
-    pub fn mappedLayout(world: usize) struct { ids: usize, bpos: usize, rings: usize, starts: usize, froms: usize, gtk: usize, g: usize, total: usize } {
+    pub fn mappedLayout(world: usize) struct { ids: usize, bpos: usize, rings: usize, starts: usize, froms: usize, gtk: usize, gtk128: usize, g: usize, total: usize } {
         const ids: usize = 0;
         const bpos = std.mem.alignForward(usize, ids + MAX_M * 4, 64);
         const rings = std.mem.alignForward(usize, bpos + MAX_M * 4, 64);
@@ -400,9 +413,11 @@ pub const Drafter = struct {
         const froms = std.mem.alignForward(usize, starts + MAX_S * 8, 64);
         const gtk = std.mem.alignForward(usize, froms + MAX_S * 8, 256);
         const gtk_b = @import("dflash_candidates.zig").Layout.init(world, MAX_M, CW).device * 4;
-        const g = std.mem.alignForward(usize, gtk + gtk_b, 256);
+        const gtk128 = std.mem.alignForward(usize, gtk + gtk_b, 256);
+        const gtk128_b = MAX_S * RERANK_POS * RERANK_CW * 4;
+        const g = std.mem.alignForward(usize, gtk128 + gtk128_b, 256);
         const total = std.mem.alignForward(usize, g + MAX_M * RANK * 4, 256);
-        return .{ .ids = ids, .bpos = bpos, .rings = rings, .starts = starts, .froms = froms, .gtk = gtk, .g = g, .total = total };
+        return .{ .ids = ids, .bpos = bpos, .rings = rings, .starts = starts, .froms = froms, .gtk = gtk, .gtk128 = gtk128, .g = g, .total = total };
     }
 };
 

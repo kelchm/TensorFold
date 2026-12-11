@@ -138,6 +138,42 @@ fn wbScale2() f32 {
     return val;
 }
 
+var rerank_m_val: std.atomic.Value(u32) = .init(0xFFFF_FFFF);
+fn rerankPoolM() usize {
+    const raw = rerank_m_val.load(.monotonic);
+    if (raw != 0xFFFF_FFFF) return raw;
+    const val: u32 = if (std.c.getenv("TF_GLM_DFLASH2_RERANK")) |s|
+        @min(std.fmt.parseInt(u32, std.mem.span(s), 10) catch df.RERANK_M, @as(u32, df.RERANK_M))
+    else
+        df.RERANK_M;
+    rerank_m_val.store(val, .monotonic);
+    return val;
+}
+
+var mc_uk_bits: std.atomic.Value(u32) = .init(0xFFFF_FFFF);
+fn mcUK() f64 {
+    const raw = mc_uk_bits.load(.monotonic);
+    if (raw != 0xFFFF_FFFF) return @as(f64, @as(f32, @bitCast(raw)));
+    const val: f32 = if (std.c.getenv("TF_GLM_MC_UK")) |s|
+        std.math.clamp(std.fmt.parseFloat(f32, std.mem.span(s)) catch 0.50, 0.0, 1.0)
+    else
+        0.50;
+    mc_uk_bits.store(@bitCast(val), .monotonic);
+    return @as(f64, val);
+}
+
+var mc_upost_mode: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=off, 2=on
+fn mcUPostOn() bool {
+    const v = mc_upost_mode.load(.monotonic);
+    if (v != 0) return v == 2;
+    const mode: u8 = if (std.c.getenv("TF_GLM_MC_UPOST")) |s|
+        (if (s[0] == '0') 1 else 2)
+    else
+        1;
+    mc_upost_mode.store(mode, .monotonic);
+    return mode == 2;
+}
+
 /// Stream `i`'s 7 drafts: Exact Maximal Coupling at S==1 (optimal TV overlap) and coupled Gumbel-Max at S>=2 (cross-stream oracle).
 pub fn select(dr: *const df.Drafter, i: usize, M: usize, S: usize, q: df.Req) void {
     const out = q.out.?;
@@ -179,11 +215,82 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, S: usize, q: df.Req) vo
         var best: usize = 0;
         var sc: [TOPK]f32 = undefined;
         var cb_del: [TOPK]f32 = @splat(0.0);
+        const rr_m = rerankPoolM();
         if (wb == 0.0) {
             for (0..n) |m| {
                 sc[m] = c[m].v;
                 if (sc[m] > sc[best]) best = m;
             }
+        } else if (dr.world == 1 and t >= 2 and t <= 4 and rr_m > TOPK and dr.cand128.len >= (i * df.RERANK_POS + (t - 2) + 1) * df.RERANK_CW) {
+            // Rank #1: rerank top-M (up to 128) chunk-top candidates already materialized by df_top16_part with pretrained
+            // candidate_selector, keeping the top-16 by sc = v + wb * dot for Exact MC & survival (zero extra logit reads).
+            const g = dr.gh[r * RANK ..][0..RANK];
+            const P = dr.pred[prev * RANK ..][0..RANK];
+            var pg: [RANK]f32 = undefined;
+            for (&pg, P, g) |*o, p, x| o.* = bf(p) * x;
+            const blk128 = dr.cand128[(i * df.RERANK_POS + (t - 2)) * df.RERANK_CW ..][0..df.RERANK_CW];
+            const lim = @min(rr_m, df.RERANK_M);
+            n = 0;
+            var lo_idx: usize = 0;
+            var lo_sc: f32 = std.math.inf(f32);
+            for (0..lim) |j| {
+                const raw_id = blk128[j];
+                if (raw_id < 0 or raw_id >= df.VOCAB) continue;
+                const cid: u32 = @intCast(raw_id);
+                if (j + 1 < lim) {
+                    const nxt_id = blk128[j + 1];
+                    if (nxt_id >= 0 and nxt_id < df.VOCAB) {
+                        @prefetch(dr.succ.ptr + @as(usize, @intCast(nxt_id)) * RANK, .{ .rw = .read, .locality = 1 });
+                    }
+                }
+                const v_j: f32 = @bitCast(blk128[df.RERANK_M + j]);
+                const Sc = dr.succ[@as(usize, cid) * RANK ..][0..RANK];
+                var vsum: @Vector(8, f32) = @splat(0.0);
+                var k: usize = 0;
+                while (k < RANK) : (k += 8) {
+                    const a: @Vector(8, f32) = pg[k..][0..8].*;
+                    const b: @Vector(8, f32) = .{
+                        bf(Sc[k + 0]), bf(Sc[k + 1]), bf(Sc[k + 2]), bf(Sc[k + 3]),
+                        bf(Sc[k + 4]), bf(Sc[k + 5]), bf(Sc[k + 6]), bf(Sc[k + 7]),
+                    };
+                    vsum += a * b;
+                }
+                const dot = @reduce(.Add, vsum);
+                const s_j = v_j + wb * dot;
+                if (n < TOPK) {
+                    c[n] = .{ .v = v_j, .id = cid };
+                    sc[n] = s_j;
+                    cb_del[n] = dot;
+                    if (s_j < lo_sc) {
+                        lo_sc = s_j;
+                        lo_idx = n;
+                    }
+                    n += 1;
+                } else if (s_j > lo_sc or (s_j == lo_sc and cid < c[lo_idx].id)) {
+                    c[lo_idx] = .{ .v = v_j, .id = cid };
+                    sc[lo_idx] = s_j;
+                    cb_del[lo_idx] = dot;
+                    lo_idx = 0;
+                    lo_sc = sc[0];
+                    for (1..TOPK) |m| {
+                        if (sc[m] < lo_sc or (sc[m] == lo_sc and c[m].id > c[lo_idx].id)) {
+                            lo_sc = sc[m];
+                            lo_idx = m;
+                        }
+                    }
+                }
+            }
+            if (n == 0) {
+                for (t - 1..df.BLOCK - 1) |k| {
+                    out[k] = @intCast(prev);
+                    if (q.probs) |p| p[k] = 0;
+                }
+                return;
+            }
+            best = 0;
+            for (1..n) |m| if (sc[m] > sc[best]) {
+                best = m;
+            };
         } else {
             const g = dr.gh[r * RANK ..][0..RANK];
             const P = dr.pred[prev * RANK ..][0..RANK];
@@ -307,10 +414,6 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, S: usize, q: df.Req) vo
                 var z_pre: f64 = 0.0;
                 for (0..n) |m| z_pre += @exp(@as(f64, sv[m] - sv_max) / cal_pre);
                 const p_pre: f64 = if (z_pre > 0.0) 1.0 / z_pre else 0.0;
-                const s_t: f64 = mc_post_surv * p_pre;
-                out[t - 1] = c[best_m].id;
-                if (q.probs) |p| p[t - 1] = if (mc_prev_s > 1e-12) (s_t / mc_prev_s) else 0.0;
-                mc_prev_s = s_t;
                 const p_post: f64 = if (t == 1)
                     (if (z_pre > 0.0) @exp(@as(f64, sv[best_m] - sv_max) / cal_pre) / z_pre else 0.0)
                 else blk: {
@@ -319,6 +422,21 @@ pub fn select(dr: *const df.Drafter, i: usize, M: usize, S: usize, q: df.Req) vo
                     for (0..n) |m| z_post += @exp(@as(f64, sv[m] - sv_max) / cal_post);
                     break :blk if (z_post > 0.0) @exp(@as(f64, sv[best_m] - sv_max) / cal_post) / z_post else 0.0;
                 };
+                out[t - 1] = c[best_m].id;
+                const u_k = mcUK();
+                const s_t: f64 = mc_post_surv * (if (mcUPostOn()) p_post else p_pre);
+                const p_base: f64 = if (mc_prev_s > 1e-12) (s_t / mc_prev_s) else 0.0;
+                if (u_k > 0.0 and p_base > 0.0) {
+                    // Exact mean-preserving Layer-0 u_acc modulation: E_u[(1 - u)^((1 - p) / p)] == p identically.
+                    // 100% lossless with exact bonus-row & W=1 coupling in cuda_engine.zig + causal_stop in allocate.zig.
+                    const p_cl = std.math.clamp(p_base, 1e-4, 1.0 - 1e-4);
+                    const u_acc: f64 = @as(f64, raceUniform(rl.seed, pos32, 0xA66E9701));
+                    const p_u: f64 = std.math.pow(f64, 1.0 - u_acc, (1.0 - p_cl) / p_cl);
+                    if (q.probs) |p| p[t - 1] = (1.0 - u_k) * p_base + u_k * p_u;
+                } else {
+                    if (q.probs) |p| p[t - 1] = p_base;
+                }
+                mc_prev_s = s_t;
                 mc_post_surv *= p_post;
                 prev = c[best_m].id;
             } else {

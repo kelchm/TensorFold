@@ -1,6 +1,6 @@
 //! The loader owns each tail allocation until all books, scratch and tables are ready.
 const std = @import("std");
-pub const Sizes = struct { book: usize, ctx: usize, cand: usize, hidden: usize };
+pub const Sizes = struct { book: usize, ctx: usize, cand: usize, cand128: usize, hidden: usize };
 
 pub fn acquire(g: std.mem.Allocator, dr: anytype, ctx: anytype, comptime Ops: type, n: Sizes) !void {
     dr.pred = try g.alloc(u16, n.book);
@@ -17,5 +17,7 @@ pub fn acquire(g: std.mem.Allocator, dr: anytype, ctx: anytype, comptime Ops: ty
     errdefer g.free(dr.h_crings);
     dr.cand = try g.alloc(i32, n.cand);
     errdefer g.free(dr.cand);
+    dr.cand128 = try g.alloc(i32, n.cand128);
+    errdefer g.free(dr.cand128);
     dr.gh = try g.alloc(f32, n.hidden);
 }

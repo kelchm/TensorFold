@@ -394,13 +394,14 @@ extern "C" __global__ void __launch_bounds__(512)
                                      const __grid_constant__ LatWriteBatch b) {
   glm_pdl::enter();
   const int r = (int)blockIdx.x;
-  int seg = 0;
+  int seg = -1;
   for (int i = 0; i < b.n_segs; ++i) {
     if (r >= b.row0[i] && r < b.row0[i] + b.rows[i]) {
       seg = i;
       break;
     }
   }
+  if (seg < 0) return;
   const int64_t local_r = (int64_t)(r - b.row0[seg]);
   const int* pos = reinterpret_cast<const int*>(b.pos[seg]);
   const int* pt = reinterpret_cast<const int*>(b.pt[seg]);

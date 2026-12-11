@@ -126,8 +126,14 @@ pub fn project(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, x: u64,
                 if (!one) try columns(set, stream, s.tmp, fa, s.p, w, rows);
             }
             // the bf16 rest (2 * dk + heads wide) tiles with the stack, or stays row-major with it when uneven
-            try b16.matmul(selected, stream, x, x_stride, sp.rest, if (one) s.p + fa * 2 else s.tmp, s.mm_part, rows, w - fa, l.dims, false);
-            if (!one) try columns(set, stream, s.tmp, w - fa, s.p + fa * 2, w, rows);
+            if (one) {
+                try b16.matmul(selected, stream, x, x_stride, sp.rest, s.p + fa * 2, s.mm_part, rows, w - fa, l.dims, false);
+            } else if (b16.canMatmulStrided(selected, sp.rest, rows, w - fa, l.dims)) {
+                try b16.matmulStrided(selected, stream, x, x_stride, sp.rest, s.p + fa * 2, w, s.mm_part, rows, w - fa, l.dims, false);
+            } else {
+                try b16.matmul(selected, stream, x, x_stride, sp.rest, s.tmp, s.mm_part, rows, w - fa, l.dims, false);
+                try columns(set, stream, s.tmp, w - fa, s.p + fa * 2, w, rows);
+            }
         },
     }
     try b16.matmul(selected, stream, s.p + fa * 2, w, l.fb, s.ka, s.mm_part, rows, n, kda.dk, false);

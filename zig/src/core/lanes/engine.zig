@@ -88,7 +88,7 @@ pub const Engine = struct {
         if (n < 1000) e.lambda_cnt[m][b][idx] = n + 1;
     }
     pub fn init(gpa: Allocator, cfg: *const Config, backend: be.Backend, clock: be.Clock) Engine {
-        return .{
+        var e: Engine = .{
             .gpa = gpa,
             .cfg = cfg,
             .backend = backend,
@@ -113,6 +113,11 @@ pub const Engine = struct {
                 .batched_heads = cfg.draft_streams,
             },
         };
+        if (cfg.lambda_ms_seed) |seed| {
+            e.lambda_ms[0] = @splat(seed);
+            e.lambda_ms[1] = @splat(seed);
+        }
+        return e;
     }
 
     pub fn deinit(e: *Engine) void {

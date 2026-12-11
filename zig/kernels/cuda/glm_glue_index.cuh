@@ -62,6 +62,93 @@ extern "C" __global__ void __launch_bounds__(32)
   }
 }
 
+struct IndexUpdateBatch {
+  int n_segs;
+  int pad;
+  int row0[4];
+  int rows[4];
+  uint64_t ik[4];
+  uint64_t ig[4];
+  uint64_t pk[4];
+  uint64_t pos[4];
+  uint64_t pt[4];
+  int64_t ps[4];
+};
+
+// Batched multi-stream index_write across up to 4 segments (bit-identical to per-segment tf_glm_index_write).
+extern "C" __global__ void __launch_bounds__(32)
+    tf_glm_index_write_batch(const __nv_bfloat16* kr, int64_t k_stride, const float* gr, const __nv_bfloat16* lnw,
+                             const __nv_bfloat16* lnb, float eps, const __grid_constant__ IndexUpdateBatch b) {
+  glm_pdl::enter();
+  constexpr int D = 128;
+  const int r = (int)blockIdx.x;
+  int seg = -1;
+  for (int i = 0; i < b.n_segs; ++i) {
+    if (r >= b.row0[i] && r < b.row0[i] + b.rows[i]) {
+      seg = i;
+      break;
+    }
+  }
+  if (seg < 0) return;
+  const int64_t local_r = (int64_t)(r - b.row0[seg]);
+  const int* pos = reinterpret_cast<const int*>(b.pos[seg]);
+  const int64_t at = (int64_t)pos[0] + local_r;
+  __nv_bfloat16* ik = reinterpret_cast<__nv_bfloat16*>(b.ik[seg]);
+  __nv_bfloat16* ig = reinterpret_cast<__nv_bfloat16*>(b.ig[seg]);
+  const int d0 = threadIdx.x * 4;
+  float x[4];
+  for (int j = 0; j < 4; ++j) x[j] = bf(kr[(int64_t)r * k_stride + d0 + j]);
+  float s = x[0] + x[1];
+  s = x[2] + s;
+  s = x[3] + s;
+  for (int o = 16; o > 0; o >>= 1) s = s + __shfl_xor_sync(0xffffffffu, s, o);
+  const float mean = div_full(s, (float)D);
+  float xc[4];
+  for (int j = 0; j < 4; ++j) xc[j] = __fsub_rn(x[j], mean);
+  float v = fmul(xc[1], xc[1]);
+  v = __fmaf_rn(xc[0], xc[0], v);
+  v = __fmaf_rn(xc[2], xc[2], v);
+  v = __fmaf_rn(xc[3], xc[3], v);
+  for (int o = 16; o > 0; o >>= 1) v = v + __shfl_xor_sync(0xffffffffu, v, o);
+  const float sd = sqrt_approx(fadd(eps, div_full(v, (float)D)));
+  for (int j = 0; j < 4; ++j) {
+    const int d = d0 + j;
+    ik[at * D + d] = __float2bfloat16_rn(__fmaf_rn(div_full(xc[j], sd), bf(lnw[d]), bf(lnb[d])));
+    ig[at * D + d] = __float2bfloat16_rn(gr[(int64_t)r * D + d]);
+  }
+}
+
+// Batched multi-stream pool_keys across up to 4 segments (grid.x = max_pools, grid.y = n_segs, bit-identical).
+extern "C" __global__ void __launch_bounds__(32)
+    tf_glm_pool_keys_batch(const __nv_bfloat16* ape, const __grid_constant__ IndexUpdateBatch b) {
+  glm_pdl::enter();
+  constexpr int D = 128;
+  const int seg = (int)blockIdx.y;
+  if (seg >= b.n_segs) return;
+  const int* pos = reinterpret_cast<const int*>(b.pos[seg]);
+  const int64_t P = pos[0], p = P / 4 + blockIdx.x;
+  if (4 * p + 3 > P + (int64_t)b.rows[seg] - 1) return;
+  const __nv_bfloat16* ik = reinterpret_cast<const __nv_bfloat16*>(b.ik[seg]);
+  const __nv_bfloat16* ig = reinterpret_cast<const __nv_bfloat16*>(b.ig[seg]);
+  __nv_bfloat16* pk = reinterpret_cast<__nv_bfloat16*>(b.pk[seg]);
+  const int* pt = reinterpret_cast<const int*>(b.pt[seg]);
+  __nv_bfloat16* out = pk + glm_pages::at<128>(pt, b.ps[seg] / 2, p, D);
+  for (int j = 0; j < 4; ++j) {
+    const int d = threadIdx.x * 4 + j;
+    float l[4], e[4];
+    for (int q = 0; q < 4; ++q) l[q] = bf(ig[(4 * p + q) * D + d]) + bf(ape[q * D + d]);
+    const float m = fmaxf(fmaxf(l[0], l[1]), fmaxf(l[2], l[3]));
+    for (int q = 0; q < 4; ++q) e[q] = exp_approx(l[q] - m);
+    const float s = ((e[0] + e[1]) + e[2]) + e[3];
+    float t = 0.0f;
+    for (int q = 0; q < 4; ++q) {
+      const float tq = rbf(__fmul_rn(rbf(div_full(e[q], s)), bf(ik[(4 * p + q) * D + d])));
+      t = q == 0 ? tq : t + tq;
+    }
+    out[d] = __float2bfloat16_rn(t);
+  }
+}
+
 namespace glm_index {
 
 // sparse._order_key: a score's bits as a uint32 whose unsigned order is the scores' (-0 counted as +0).

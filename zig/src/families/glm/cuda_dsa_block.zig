@@ -168,9 +168,11 @@ pub fn attendBatch(k: Kernels, stream: cuda.Stream, l: Layer, segs: []const Batc
     const kw_rows = ix.d + ix.heads;
     var wb: latent.LatWriteBatch = .{ .n_segs = @intCast(segs.len) };
     var mb: latent.MlaDenseBatch = .{ .n_segs = @intCast(segs.len) };
+    var ib: sparse.IndexUpdateBatch = .{ .n_segs = @intCast(segs.len) };
     var max_nch: usize = 0;
+    var max_rows: usize = 0;
     for (segs, 0..) |g, i| {
-        const lt = latTable(l, g.c);
+        const lt, const tk = try tables(l, g.c);
         wb.row0[i] = @intCast(g.row0);
         wb.rows[i] = @intCast(g.rows);
         wb.cache[i] = g.c.lc;
@@ -186,14 +188,19 @@ pub fn attendBatch(k: Kernels, stream: cuda.Stream, l: Layer, segs: []const Batc
         mb.pos[i] = g.pos;
         mb.pt[i] = lt.pt;
         mb.pstep[i] = @intCast(lt.ps);
+        ib.row0[i] = @intCast(g.row0);
+        ib.rows[i] = @intCast(g.rows);
+        ib.ik[i] = g.c.ik;
+        ib.ig[i] = g.c.ig;
+        ib.pk[i] = g.c.pk;
+        ib.pos[i] = g.pos;
+        ib.pt[i] = tk.pt;
+        ib.ps[i] = @intCast(tk.ps);
         max_nch = @max(max_nch, g.nch);
+        max_rows = @max(max_rows, g.rows);
     }
     try latent.latentWriteFormatBatch(set, stream, s.lat, l.lw, total_rows, wb);
-    for (segs) |g| {
-        _, const tk = try tables(l, g.c);
-        const v = attendScratch(l, s, g.row0);
-        try sparse.indexUpdate(set, stream, v.ikr, kw_rows, v.igr, ix.ln_w, ix.ln_b, ix.ape, g.c.ik, g.c.ig, g.c.pk, tk, g.pos, g.rows);
-    }
+    try sparse.indexUpdateBatch(set, stream, s.ikr, kw_rows, s.igr, ix.ln_w, ix.ln_b, ix.ape, total_rows, max_rows, ib);
     const scale: f32 = @floatCast(std.math.pow(f64, @floatFromInt(l.qk), -0.5));
     try latent.attentionDenseBatch(set, stream, s.qa, s.partials, s.ol, total_rows, l.heads, max_nch, scale, mb);
 }

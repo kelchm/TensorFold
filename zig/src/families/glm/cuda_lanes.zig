@@ -109,6 +109,7 @@ fn allocLambdaOn() bool {
         return .{
             .fixed_draft_block = block,
             .global_lambda = block and tp1 and allocLambdaOn(),
+            .lambda_ms_seed = if (block and tp1 and mul1_native) .{ 1.0, 60.2, 84.0, 103.0, 121.5, 134.0, 146.0, 158.0 } else null,
             .allocate_shared_drafts = drafting and !block, // cut chances would price a block's stream at none
             .exact_width = if (drafting) max_rows else 1,
             .first_copy_rows = 4, // a first copy starts narrow; it grows as its tokens land

@@ -69,6 +69,21 @@ pub fn matmulQ16(set: glue.Set, stream: cuda.Stream, x: u64, x_stride: usize, w:
     return mm.matmulQ16(mk, stream, x, x_stride, p.tiled(w, n, k), out, part, m);
 }
 
+/// Whether `matmulStrided` can store directly with row stride `ldo` without a temp buffer copy.
+pub fn canMatmulStrided(set: glue.Set, w: u64, m: usize, n: usize, k: usize) bool {
+    const mk = set.mm orelse return false;
+    if (k % bk != 0) return false;
+    const t: mm.Tiled = if (set.packs) |p| p.tiled(w, n, k) else .{ .w = w, .n = n, .k = k };
+    return mm.canMatmulStrided(mk, t, m, set.prompt);
+}
+
+/// BF16 matmul with direct output row stride `ldo`.
+pub fn matmulStrided(set: glue.Set, stream: cuda.Stream, x: u64, x_stride: usize, w: u64, out: u64, ldo: usize, part: u64, m: usize, n: usize, k: usize, wide: bool) !void {
+    const mk = set.mm orelse return error.BadShape;
+    const t: mm.Tiled = if (set.packs) |p| p.tiled(w, n, k) else .{ .w = w, .n = n, .k = k };
+    return mm.matmulStrided(mk, stream, x, x_stride, t, out, ldo, part, m, wide, set.prompt);
+}
+
 /// qmm.matmul for a B16 weight: out [m][n] bf16 (fp32 with `wide`) = x . w; 128+ rows sum in registers, else `part`.
 pub fn matmul(set: glue.Set, stream: cuda.Stream, x: u64, x_stride: usize, w: u64, out: u64, part: u64, m: usize, n: usize, k: usize, wide: bool) !void {
     if (k % bk != 0) return error.KNotMultipleOf64;

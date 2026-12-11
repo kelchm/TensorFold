@@ -44,7 +44,9 @@ pub const Kernels = struct {
     packed_prompt: [3]cuda.Function, // 4, 6 and 8 bits, 128-row blocks, row blocks fastest for L2 weight reuse
     prompt8_64x128: cuda.Function, // 8-bit prefill: BM=64, BN=128, STAGES=3 (49,920 B -> 2 CTAs/SM, bit-identical)
     prompt: cuda.Function, // 128-row blocks, row blocks fastest: a prompt's blocks share each weight tile in L2
+    prompt_strided: cuda.Function, // strided bf16 prompt GEMM (ldo output row stride)
     reduce: cuda.Function,
+    reduce_strided: cuda.Function, // strided K-slice reduction (ldo output row stride)
     tile: cuda.Function,
     qpack: cuda.Function, // glm_mm_qpack: GPU bit-exact bf16 -> packed 4/6/8-bit codes and fp16 scales
     tile_packed: [3]cuda.Function, // glm_mm_tile4/6/8: packed rows and their scales into the tiles
@@ -52,7 +54,7 @@ pub const Kernels = struct {
     pdl: bool, // dependent launches: a matmul's weights stream in while the kernel before it finishes
 
     pub fn load(m: cuda.Module) !Kernels {
-        var k: Kernels = .{ .by_rows = undefined, .packed_rows = undefined, .packed_prompt = undefined, .tile_packed = undefined, .prompt8_64x128 = try m.function("glm_mm8_rows_64x128"), .prompt = try m.function("glm_mm16_rows"), .reduce = try m.function("glm_mm_reduce"), .tile = try m.function("glm_mm_tile16"), .qpack = try m.function("glm_mm_qpack"), .pdl = true };
+        var k: Kernels = .{ .by_rows = undefined, .packed_rows = undefined, .packed_prompt = undefined, .tile_packed = undefined, .prompt8_64x128 = try m.function("glm_mm8_rows_64x128"), .prompt = try m.function("glm_mm16_rows"), .prompt_strided = try m.function("glm_mm16_rows_strided"), .reduce = try m.function("glm_mm_reduce"), .reduce_strided = try m.function("glm_mm_reduce_strided"), .tile = try m.function("glm_mm_tile16"), .qpack = try m.function("glm_mm_qpack"), .pdl = true };
         try k.prompt8_64x128.allowDynamicShared(prompt8_64x128_smem);
         inline for (.{ "glm_mm16_16", "glm_mm16_32", "glm_mm16_64", "glm_mm16_128" }, 0..) |name, i| {
             k.by_rows[i] = try m.function(name);
@@ -68,6 +70,7 @@ pub const Kernels = struct {
             k.tile_packed[wi] = try m.function(std.fmt.comptimePrint("glm_mm_tile{d}", .{b}));
         }
         try k.prompt.allowDynamicShared(smem(128));
+        try k.prompt_strided.allowDynamicShared(smem(128));
         k.pdl = cuda_pdl.on();
         return k;
     }
@@ -179,6 +182,74 @@ pub fn matmul(k: *const Kernels, s: cuda.Stream, x: u64, ldx: usize, w: Tiled, o
             r.add(@as(c_int, @intCast(sk)));
             r.add(@as(c_int, @intFromBool(wide)));
             try cuda.launch.launch(k.reduce, .{ .grid = .{ .x = @intCast((items + 255) / 256) }, .block = .{ .x = 256 }, .pdl = k.pdl }, s, &r);
+        }
+        done += rows;
+    }
+}
+
+/// Whether `matmulStrided` can directly store to `ldo` without a temporary buffer + copy.
+pub fn canMatmulStrided(k: *const Kernels, w: Tiled, m: usize, one: bool) bool {
+    if (w.bits != 16 or w.k % 64 != 0 or w.n % 8 != 0) return false;
+    const big = if (one) !k.prompt_fixed_k else m >= 128;
+    return big or splitK(w.n, w.k) > 1;
+}
+
+/// BF16 matmul with direct output row stride `ldo` (eliminates KDA sp.rest columns() copies in decode & prefill).
+pub fn matmulStrided(k: *const Kernels, s: cuda.Stream, x: u64, ldx: usize, w: Tiled, out: u64, ldo: usize, part: u64, m: usize, wide: bool, one: bool) !void {
+    if (w.bits != 16 or w.k % 64 != 0 or w.n % 8 != 0 or x % 16 != 0 or ldx % 8 != 0 or ldo < w.n) return error.BadShape;
+    var done: usize = 0;
+    const elem_b: usize = if (wide) 4 else 2;
+    while (done < m) {
+        const big = if (one) !k.prompt_fixed_k else m - done >= 128;
+        const rows = if (big) m - done else @min(m - done, 64);
+        const i: usize = if (big) 3 else if (rows <= 16) 0 else if (rows <= 32) 1 else 2;
+        const bm = bucket(i);
+        const sk = if (big) 1 else splitK(w.n, w.k);
+        const o = out + done * ldo * elem_b;
+        const cols: u32 = @intCast((w.n + 63) / 64);
+        const row_blocks: u32 = @intCast((rows + bm - 1) / bm);
+        if (big) {
+            var a: cuda.Args = .{};
+            a.add(x + done * ldx * 2);
+            a.add(@as(c_longlong, @intCast(ldx)));
+            a.add(w.w);
+            a.add(w.s);
+            a.add(o);
+            a.add(part);
+            a.add(@as(c_int, @intFromBool(wide)));
+            a.add(@as(c_int, @intCast(rows)));
+            a.add(@as(c_int, @intCast(w.n)));
+            a.add(@as(c_int, @intCast(w.k)));
+            a.add(@as(c_int, 1));
+            a.add(@as(c_longlong, @intCast(ldo)));
+            try cuda.launch.launch(k.prompt_strided, .{ .grid = .{ .x = row_blocks, .y = cols }, .block = .{ .x = 256 }, .shared = smem(128), .pdl = k.pdl }, s, &a);
+        } else {
+            if (sk <= 1) return error.BadShape;
+            var a: cuda.Args = .{};
+            a.add(x + done * ldx * 2);
+            a.add(@as(c_longlong, @intCast(ldx)));
+            a.add(w.w);
+            a.add(w.s);
+            a.add(o);
+            a.add(part);
+            a.add(@as(c_int, @intFromBool(wide)));
+            a.add(@as(c_int, @intCast(rows)));
+            a.add(@as(c_int, @intCast(w.n)));
+            a.add(@as(c_int, @intCast(w.k)));
+            a.add(@as(c_int, @intCast(sk)));
+            try cuda.launch.launch(k.by_rows[i], .{ .grid = .{ .x = cols, .y = row_blocks, .z = @intCast(sk) }, .block = .{ .x = if (bm <= 32) 128 else 256 }, .shared = sharedBytes(16, bm), .pdl = k.pdl }, s, &a);
+            const total = rows * w.n;
+            const vec4 = (w.n % 4 == 0) and (ldo % 4 == 0) and (part % 16 == 0) and (o % (if (wide) @as(usize, 16) else @as(usize, 8)) == 0);
+            const items = if (vec4) total / 4 else total;
+            var r: cuda.Args = .{};
+            r.add(part);
+            r.add(o);
+            r.add(@as(c_int, @intCast(rows)));
+            r.add(@as(c_int, @intCast(w.n)));
+            r.add(@as(c_longlong, @intCast(ldo)));
+            r.add(@as(c_int, @intCast(sk)));
+            r.add(@as(c_int, @intFromBool(wide)));
+            try cuda.launch.launch(k.reduce_strided, .{ .grid = .{ .x = @intCast((items + 255) / 256) }, .block = .{ .x = 256 }, .pdl = k.pdl }, s, &r);
         }
         done += rows;
     }

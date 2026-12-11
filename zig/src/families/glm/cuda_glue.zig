@@ -74,7 +74,9 @@ pub const Kernels = struct {
     lat_write_fp8_paged: cuda.Function,
     lat_write_fp8_paged_batch: cuda.Function,
     index_write: cuda.Function,
+    index_write_batch: cuda.Function,
     pool_keys: cuda.Function,
+    pool_keys_batch: cuda.Function,
     select_rows: cuda.Function,
     select_rows_wide: cuda.Function,
     dsel_scan: cuda.Function, // glm_index_decode.cuh: a decode window's rows marked on many CTAs

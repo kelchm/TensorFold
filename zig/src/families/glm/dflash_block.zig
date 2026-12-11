@@ -222,6 +222,14 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool, nch: usize) !void {
         b.add(@as(i32, @intCast(chunks)));
         b.add(dr.gtk + (e.share.rank * nw) * 4);
         try go(dr.k.top16_merge, .{ .x = @intCast(m_out) }, 256, e, &b);
+        if (compact and rank0) {
+            var c128: cuda.Args = .{};
+            c128.add(dr.pv);
+            c128.add(dr.pi);
+            c128.add(@as(i32, @intCast(chunks)));
+            c128.add(dr.gtk128);
+            try go(dr.k.top128_merge, .{ .x = @intCast(S * df.RERANK_POS) }, 512, e, &c128);
+        }
     }
     try gather(e, dr.gtk, nw * 4);
 }

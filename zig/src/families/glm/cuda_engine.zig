@@ -517,16 +517,29 @@ pub const Engine = struct {
         try f.run(@ptrCast(ids));
         if (e.drafter) |dr| try dr.noteVerify(e.slot, 0, ids.len, at, true);
         e.cur.rows_at = e.bd.fnormed;
-        if (@import("dflash_select.zig").maxCoupleOn() and !e.structured and e.spans.len == 1 and e.cur.sampling != null and e.drafter != null and bits == 0 and ids.len > 1) {
+        if (@import("dflash_select.zig").maxCoupleOn() and !e.structured and e.spans.len == 1 and e.cur.sampling != null and e.drafter != null and bits == 0) {
             const dr = e.drafter.?;
             var dists: [fw.window_rows]sampler.DraftDist = @splat(.{});
             var any_mc = false;
+            var all_matched = true;
             for (0..ids.len - 1) |r| {
                 const d = dr.draftDistFor(e.slot, @intCast(at), ids[0], r);
                 if (d.n > 0 and d.draft_id == ids[r + 1]) {
                     dists[r] = d;
                     any_mc = true;
-                } else break;
+                } else {
+                    all_matched = false;
+                    break;
+                }
+            }
+            // Exact bonus-row & W=1 coupling: couple row ids.len - 1 with pending draft d_{ids.len - 1}
+            // so Layer-0 u_acc width decisions execute the identical coupled test on stopped and continued branches.
+            if (all_matched and ids.len - 1 < dflash.BLOCK - 1) {
+                const d_bonus = dr.draftDistFor(e.slot, @intCast(at), ids[0], ids.len - 1);
+                if (d_bonus.n > 0) {
+                    dists[ids.len - 1] = d_bonus;
+                    any_mc = true;
+                }
             }
             if (any_mc) {
                 try e.smp.drawAtMc(e.stream, e.bd.logits, ids.len, at + 1, sampler.rule(e.cur.sampling.?), dists[0..ids.len], out);
@@ -587,12 +600,23 @@ pub const Engine = struct {
                 var dists: [shared_rows]sampler.DraftDist = @splat(.{});
                 var any_mc = false;
                 for (parts, segs[0..parts.len]) |p, g| {
+                    var all_matched = true;
                     for (0..p.ids.len - 1) |r| {
                         const d = dr.draftDistFor(p.slot, @intCast(g.st.pos), p.ids[0], r);
                         if (d.n > 0 and d.draft_id == p.ids[r + 1]) {
                             dists[g.row0 + r] = d;
                             any_mc = true;
-                        } else break;
+                        } else {
+                            all_matched = false;
+                            break;
+                        }
+                    }
+                    if (all_matched and p.ids.len - 1 < dflash.BLOCK - 1) {
+                        const d_bonus = dr.draftDistFor(p.slot, @intCast(g.st.pos), p.ids[0], p.ids.len - 1);
+                        if (d_bonus.n > 0) {
+                            dists[g.row0 + p.ids.len - 1] = d_bonus;
+                            any_mc = true;
+                        }
                     }
                 }
                 if (any_mc) {
@@ -613,7 +637,38 @@ pub const Engine = struct {
             for (parts, segs[0..parts.len]) |p, g| {
                 try e.bind(p.slot);
                 e.cur.rows_at = b.fnormed + g.row0 * e.c.hidden * 2;
-                try e.draw(b.logits + g.row0 * e.share.vocab.len() * 2, g.rows, g.st.pos + 1, p.bits, p.out);
+                const row_logits = b.logits + g.row0 * e.share.vocab.len() * 2;
+                if (@import("dflash_select.zig").maxCoupleOn() and !e.structured and e.spans.len == 1 and e.cur.sampling != null and e.drafter != null and p.bits == 0) {
+                    const dr = e.drafter.?;
+                    var dists: [fw.window_rows]sampler.DraftDist = @splat(.{});
+                    var any_mc = false;
+                    var all_matched = true;
+                    for (0..p.ids.len - 1) |r| {
+                        const d = dr.draftDistFor(p.slot, @intCast(g.st.pos), p.ids[0], r);
+                        if (d.n > 0 and d.draft_id == p.ids[r + 1]) {
+                            dists[r] = d;
+                            any_mc = true;
+                        } else {
+                            all_matched = false;
+                            break;
+                        }
+                    }
+                    if (all_matched and p.ids.len - 1 < dflash.BLOCK - 1) {
+                        const d_bonus = dr.draftDistFor(p.slot, @intCast(g.st.pos), p.ids[0], p.ids.len - 1);
+                        if (d_bonus.n > 0) {
+                            dists[p.ids.len - 1] = d_bonus;
+                            any_mc = true;
+                        }
+                    }
+                    if (any_mc) {
+                        try e.smp.drawAtMc(e.stream, row_logits, g.rows, g.st.pos + 1, sampler.rule(e.cur.sampling.?), dists[0..g.rows], p.out);
+                        try e.checkGathers();
+                    } else {
+                        try e.draw(row_logits, g.rows, g.st.pos + 1, p.bits, p.out);
+                    }
+                } else {
+                    try e.draw(row_logits, g.rows, g.st.pos + 1, p.bits, p.out);
+                }
             }
         }
     }

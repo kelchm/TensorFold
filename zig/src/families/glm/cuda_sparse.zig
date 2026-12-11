@@ -74,6 +74,29 @@ pub fn decodeSelect(
     try cuda_pdl.launch(set.glue.dsel_merge, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = dsel_merge_threads } }, stream, &ma);
 }
 
+pub const IndexUpdateBatch = extern struct {
+    n_segs: c_int = 0,
+    pad: c_int = 0,
+    row0: [4]c_int = @splat(0),
+    rows: [4]c_int = @splat(0),
+    ik: [4]u64 = @splat(0),
+    ig: [4]u64 = @splat(0),
+    pk: [4]u64 = @splat(0),
+    pos: [4]u64 = @splat(0),
+    pt: [4]u64 = @splat(0),
+    ps: [4]i64 = @splat(0),
+};
+
+/// Batched sparse.indexUpdate across up to 4 segments (eliminates 66 launches/round at C=4, bit-exact).
+pub fn indexUpdateBatch(set: glue.Set, stream: cuda.Stream, k_raw: u64, k_stride: usize, gate: u64, ln_w: u64, ln_b: u64, ape: u64, total_rows: usize, max_rows: usize, batch: IndexUpdateBatch) !void {
+    var a: cuda.Args = .{};
+    inline for (.{ k_raw, @as(i64, @intCast(k_stride)), gate, ln_w, ln_b, @as(f32, 1e-6), batch }) |v| a.add(v);
+    try cuda_pdl.launch(set.glue.index_write_batch, .{ .grid = .{ .x = @intCast(total_rows) }, .block = .{ .x = 32 } }, stream, &a);
+    var b: cuda.Args = .{};
+    inline for (.{ ape, batch }) |v| b.add(v);
+    try cuda_pdl.launch(set.glue.pool_keys_batch, .{ .grid = .{ .x = @intCast(max_rows / 4 + 2), .y = @intCast(batch.n_segs) }, .block = .{ .x = 32 } }, stream, &b);
+}
+
 /// sparse.index_update: the window's LayerNormed index keys and gates into ik and ig at pos, completed pools into pk.
 pub fn indexUpdate(set: glue.Set, stream: cuda.Stream, k_raw: u64, k_stride: usize, gate: u64, ln_w: u64, ln_b: u64, ape: u64, ik: u64, ig: u64, pk: u64, t: latent.Table, pos: u64, rows: usize) !void {
     var a: cuda.Args = .{};

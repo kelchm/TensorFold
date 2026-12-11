@@ -141,7 +141,7 @@ struct Tile {
 template <int BITS, int BM, int WM, int STAGES, bool ROWS_FIRST = false>
 __device__ __forceinline__ void mm_kernel(const __nv_bfloat16* __restrict__ x, long long ldx,
         const uint32_t* __restrict__ w, const __half* __restrict__ s, void* __restrict__ out, float* __restrict__ part,
-        int f32, int M, int N, int K, int SK) {
+        int f32, int M, int N, int K, int SK, long long ldo = 0) {
     using T = Tile<BITS, BM, WM, STAGES>;
     extern __shared__ __align__(128) unsigned char buf[];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -319,11 +319,13 @@ __device__ __forceinline__ void mm_kernel(const __nv_bfloat16* __restrict__ x, l
                     dst[0] = v0;
                     dst[1] = v1;
                 } else if (f32) {
-                    float* dst = reinterpret_cast<float*>(out) + (long long)row * N + col;
+                    const long long os = ldo > 0 ? ldo : (long long)N;
+                    float* dst = reinterpret_cast<float*>(out) + (long long)row * os + col;
                     dst[0] = v0;
                     dst[1] = v1;
                 } else {
-                    *reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<__nv_bfloat16*>(out) + (long long)row * N + col) =
+                    const long long os = ldo > 0 ? ldo : (long long)N;
+                    *reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<__nv_bfloat16*>(out) + (long long)row * os + col) =
                         __floats2bfloat162_rn(v0, v1);
                 }
             }
@@ -335,7 +337,7 @@ template <int BITS, int BM, int BN, int WM, int WN, int STAGES>
 __device__ __forceinline__ void mm_kernel(
         const __nv_bfloat16* __restrict__ x, long long ldx, const uint32_t* __restrict__ w,
         const __half* __restrict__ s, void* __restrict__ out, float* __restrict__ part,
-        int f32, int M, int N, int K, int SK) {
+        int f32, int M, int N, int K, int SK, long long ldo = 0) {
     (void)part; (void)SK;
     static_assert(BITS == 8 && BM == 64 && BN == 128 && WM == 2 && WN == 4 && STAGES == 3);
     constexpr int MT = 2, NT = 4, THREADS = 256;
@@ -474,11 +476,13 @@ __device__ __forceinline__ void mm_kernel(
                     dst[0] = __float2int_rn(fminf(fmaxf(v0 * 65536.0f, -2.0e8f), 2.0e8f));
                     dst[1] = __float2int_rn(fminf(fmaxf(v1 * 65536.0f, -2.0e8f), 2.0e8f));
                 } else if (f32) {
-                    float* dst = reinterpret_cast<float*>(out) + (long long)row * N + col;
+                    const long long os = ldo > 0 ? ldo : (long long)N;
+                    float* dst = reinterpret_cast<float*>(out) + (long long)row * os + col;
                     dst[0] = v0;
                     dst[1] = v1;
                 } else {
-                    *reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<__nv_bfloat16*>(out) + (long long)row * N + col) =
+                    const long long os = ldo > 0 ? ldo : (long long)N;
+                    *reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<__nv_bfloat16*>(out) + (long long)row * os + col) =
                         __floats2bfloat162_rn(v0, v1);
                 }
             }
@@ -528,6 +532,59 @@ extern "C" __global__ void glm_mm_reduce(const float* __restrict__ part, void* _
     for (int sl = 1; sl < SK; ++sl) acc = acc + part[sl * total + i];
     if (f32) reinterpret_cast<float*>(out)[i] = acc;
     else reinterpret_cast<__nv_bfloat16*>(out)[i] = __float2bfloat16_rn(acc);
+}
+
+// Strided K-slice reduction: writes row r, col c directly into out[r * ldo + c] (eliminates columns() copies).
+extern "C" __global__ void glm_mm_reduce_strided(const float* __restrict__ part, void* __restrict__ out,
+                                                 int M, int N, long long ldo, int SK, int f32) {
+    glm_pdl::enter();
+    const long long total = (long long)M * N;
+    const bool vec4 = ((N & 3) == 0) && ((ldo & 3) == 0) && ((reinterpret_cast<uintptr_t>(part) & 15u) == 0u) &&
+                      ((reinterpret_cast<uintptr_t>(out) & (f32 ? 15u : 7u)) == 0u);
+    if (vec4) {
+        const long long idx4 = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+        const long long total4 = total >> 2;
+        if (idx4 >= total4) return;
+        const int n4 = N >> 2;
+        const int row = (int)(idx4 / n4);
+        const int col4 = (int)(idx4 % n4);
+        const long long dst4 = (long long)row * (ldo >> 2) + col4;
+        float4 acc = reinterpret_cast<const float4*>(part)[idx4];
+        for (int sl = 1; sl < SK; ++sl) {
+            const float4 p = reinterpret_cast<const float4*>(part)[sl * total4 + idx4];
+            acc.x = acc.x + p.x;
+            acc.y = acc.y + p.y;
+            acc.z = acc.z + p.z;
+            acc.w = acc.w + p.w;
+        }
+        if (f32) {
+            reinterpret_cast<float4*>(out)[dst4] = acc;
+        } else {
+            uint2 v;
+            __nv_bfloat162* b2 = reinterpret_cast<__nv_bfloat162*>(&v);
+            b2[0] = __floats2bfloat162_rn(acc.x, acc.y);
+            b2[1] = __floats2bfloat162_rn(acc.z, acc.w);
+            reinterpret_cast<uint2*>(out)[dst4] = v;
+        }
+        return;
+    }
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int row = (int)(i / N);
+    const int col = (int)(i % N);
+    const long long dst = (long long)row * ldo + col;
+    float acc = part[i];
+    for (int sl = 1; sl < SK; ++sl) acc = acc + part[sl * total + i];
+    if (f32) reinterpret_cast<float*>(out)[dst] = acc;
+    else reinterpret_cast<__nv_bfloat16*>(out)[dst] = __float2bfloat16_rn(acc);
+}
+
+// Strided BF16 prompt GEMM (SK=1): writes directly into out[row * ldo + col] (eliminates prefill columns() copy).
+extern "C" __global__ void __launch_bounds__(256, 1) glm_mm16_rows_strided(
+        const __nv_bfloat16* __restrict__ x, long long ldx, const uint32_t* __restrict__ w,
+        const __half* __restrict__ s, void* __restrict__ out, float* __restrict__ part,
+        int f32, int M, int N, int K, int SK, long long ldo) {
+    mm_kernel<16, 128, 2, 3, true>(x, ldx, w, s, out, part, f32, M, N, K, SK, ldo);
 }
 
 // one instance a (bits, row bucket): (16, 1 warp row), (32, 1), (64, 2), (128, 2);
