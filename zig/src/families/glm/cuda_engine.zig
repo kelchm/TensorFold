@@ -83,7 +83,7 @@ pub const Engine = struct {
     bp: fw.Buffers, // prompt chunks
     pair: ?prompt_pair.Pair = null, // TF_GLM_PROMPT_PAIR: a paired prompt step's second chunk
     bd: fw.Buffers, // verify windows
-    bm: fw.Buffers, // the MTP head's rows
+    bm: ?fw.Buffers = null, // the MTP head's rows (allocated only when the checkpoint carries an MTP layer)
     bs: ?fw.Buffers = null, // shared verify windows (with the MTP head, as the lane core shares only then)
     pairs: cuda.DeviceBuffer, // every rank's (value, id) of a greedy draw
     smp: sampler.Sampler,
@@ -172,7 +172,7 @@ pub const Engine = struct {
         if (o.settings.layers > c.layers) return error.BadLayers;
         const layers = try a.alloc(u32, if (o.settings.layers > 0) o.settings.layers else c.layers);
         for (layers, 0..) |*l, i| l.* = @intCast(i);
-        e.* = .{ .gpa = gpa, .io = io, .heat_gate = .{ .bands = o.settings.heat, .root = @import("cuda_engine_prof.zig").heatRoot() }, .shared_buf = undefined, .d = d, .c = c, .share = share, .spans = spans, .lib = lib, .comm = comm, .mesh = place, .backend = backend, .collective = backend.collective(), .checkpoint_digest = checkpoint_digest, .settings = o.settings, .m = m, .stream = stream, .pieces = pieces, .w = undefined, .capacity = o.capacity, .bp = undefined, .bd = undefined, .bm = undefined, .pairs = undefined, .smp = undefined, .prompt_out = undefined, .mtp = o.mtp };
+        e.* = .{ .gpa = gpa, .io = io, .heat_gate = .{ .bands = o.settings.heat, .root = @import("cuda_engine_prof.zig").heatRoot() }, .shared_buf = undefined, .d = d, .c = c, .share = share, .spans = spans, .lib = lib, .comm = comm, .mesh = place, .backend = backend, .collective = backend.collective(), .checkpoint_digest = checkpoint_digest, .settings = o.settings, .m = m, .stream = stream, .pieces = pieces, .w = undefined, .capacity = o.capacity, .bp = undefined, .bd = undefined, .bm = null, .pairs = undefined, .smp = undefined, .prompt_out = undefined, .mtp = o.mtp };
         const has_packs = o.settings.dense_bits != 16 or o.settings.head_bits != 16;
         if (has_packs and !o.settings.tiled) return error.PackedNeedsGlmMm;
         const Tile = struct {
@@ -214,8 +214,8 @@ pub const Engine = struct {
         errdefer if (e.pair) |*p| p.deinit();
         e.bd = try fw.Buffers.init(d, &e.w, fw.window_rows, false, o.capacity);
         errdefer e.bd.deinit();
-        e.bm = try fw.Buffers.init(d, &e.w, fw.window_rows, false, o.capacity);
-        errdefer e.bm.deinit();
+        if (e.w.mtp != null) e.bm = try fw.Buffers.init(d, &e.w, fw.window_rows, false, o.capacity);
+        errdefer if (e.bm) |*b| b.deinit();
         if (o.mtp) e.bs = try fw.Buffers.initShared(d, &e.w, shared_rows, o.capacity);
         errdefer if (e.bs) |*b| b.deinit();
         if (o.settings.kv_shard.on) try e.initKvShard(); // before the room is read: its bytes are the rank's own
@@ -260,7 +260,7 @@ pub const Engine = struct {
         e.smp.deinit();
         e.pairs.free();
         if (e.bs) |*b| b.deinit();
-        e.bm.deinit();
+        if (e.bm) |*b| b.deinit();
         e.bd.deinit();
         if (e.pair) |*p| p.deinit();
         e.bp.deinit();
@@ -638,7 +638,8 @@ pub const Engine = struct {
         if (!e.mtp) return error.NoDraftHead;
         if (depth > max_drafts) return error.TooDeep;
         var one: [1]fw.Rank = undefined;
-        const f = e.view(&e.bm, &one);
+        const bm = &(e.bm orelse return error.NoDraftHead);
+        const f = e.view(bm, &one);
         const D = e.c.hidden;
         const hidden = if (from_prompt) @import("cuda_prompt_hold.zig").input(e) else e.cur.rows_at;
         try e.cur.st.setMtpLen(e.stream, e.cur.st.mtp_len - e.cur.in_head);
@@ -652,15 +653,15 @@ pub const Engine = struct {
         }
         for (0..depth) |j| {
             if (chances != null and !e.structured and e.cur.sampling == null) {
-                const p = try e.greedyChance(e.bm.logits);
+                const p = try e.greedyChance(bm.logits);
                 out[j] = p.token;
                 chances.?[j] = p.chance;
             } else {
-                try e.draw(e.bm.logits, 1, e.cur.st.pos + 1 + j, 0, out[j..][0..1]);
+                try e.draw(bm.logits, 1, e.cur.st.pos + 1 + j, 0, out[j..][0..1]);
                 if (chances) |c| c[j] = 1; // a sampled or structured draft keeps chance 1: its window runs whole
             }
             if (j + 1 < depth) {
-                try f.mtp(@ptrCast(out[j..][0..1]), &.{e.bm.fnormed});
+                try f.mtp(@ptrCast(out[j..][0..1]), &.{bm.fnormed});
                 try e.cur.st.setMtpLen(e.stream, e.cur.st.mtp_len + 1);
                 e.cur.in_head += 1;
             }

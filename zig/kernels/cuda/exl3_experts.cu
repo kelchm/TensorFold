@@ -286,27 +286,47 @@ struct RotInStridedArgs {
 extern "C" __global__ void tf_exl3_experts_rot_in_strided(const RotInStridedArgs a) {
     qmm_frag::grid_launch();
     qmm_frag::grid_wait();
-    const int p = blockIdx.x, blk = blockIdx.y, mat = blockIdx.z;
+    const int p = blockIdx.x, blk = blockIdx.y;
     const int row = p / a.slots, sl = p % a.slots;
     const int e = a.pick[row * a.pick_stride + sl];
     if (e < 0 || e >= a.experts) return;
     const int lane = threadIdx.x;
-    const half* suh = (mat ? a.suh1 : a.suh0) + (size_t)e * a.k + blk * 128 + 4 * lane;
-    const uint16_t* xr = reinterpret_cast<const uint16_t*>(a.x) + (size_t)row * a.x_stride + blk * 128 + 4 * lane;
-    float v[4];
+    const int col = blk * 128 + 4 * lane;
+    const uint2 s0_2 = *reinterpret_cast<const uint2*>(a.suh0 + (size_t)e * a.k + col);
+    const uint2 s1_2 = *reinterpret_cast<const uint2*>(a.suh1 + (size_t)e * a.k + col);
+    const uint2 xr2 = *reinterpret_cast<const uint2*>(reinterpret_cast<const uint16_t*>(a.x) + (size_t)row * a.x_stride + col);
+    const half* hs0 = reinterpret_cast<const half*>(&s0_2);
+    const half* hs1 = reinterpret_cast<const half*>(&s1_2);
+    float vg[4], vu[4];
     if (a.x_dtype == 1) {
-        const __nv_bfloat16* xv = reinterpret_cast<const __nv_bfloat16*>(xr);
+        const __nv_bfloat16* xv = reinterpret_cast<const __nv_bfloat16*>(&xr2);
 #pragma unroll
-        for (int j = 0; j < 4; ++j) v[j] = __bfloat162float(xv[j]) * __half2float(suh[j]);
+        for (int j = 0; j < 4; ++j) {
+            const float v = __bfloat162float(xv[j]);
+            vg[j] = v * __half2float(hs0[j]);
+            vu[j] = v * __half2float(hs1[j]);
+        }
     } else {
-        const half* xv = reinterpret_cast<const half*>(xr);
+        const half* xv = reinterpret_cast<const half*>(&xr2);
 #pragma unroll
-        for (int j = 0; j < 4; ++j) v[j] = __half2float(xv[j]) * __half2float(suh[j]);
+        for (int j = 0; j < 4; ++j) {
+            const float v = __half2float(xv[j]);
+            vg[j] = v * __half2float(hs0[j]);
+            vu[j] = v * __half2float(hs1[j]);
+        }
     }
-    fwht128(v, lane);
-    half* o = (mat ? a.out1 : a.out0) + (size_t)p * a.k + blk * 128 + 4 * lane;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) o[j] = __float2half_rn(v[j] * HAD_SCALE);
+    fwht128(vg, lane);
+    fwht128(vu, lane);
+    uint2 pg, pu;
+    __half2* h2g = reinterpret_cast<__half2*>(&pg);
+    __half2* h2u = reinterpret_cast<__half2*>(&pu);
+    h2g[0] = __floats2half2_rn(vg[0] * HAD_SCALE, vg[1] * HAD_SCALE);
+    h2g[1] = __floats2half2_rn(vg[2] * HAD_SCALE, vg[3] * HAD_SCALE);
+    h2u[0] = __floats2half2_rn(vu[0] * HAD_SCALE, vu[1] * HAD_SCALE);
+    h2u[1] = __floats2half2_rn(vu[2] * HAD_SCALE, vu[3] * HAD_SCALE);
+    const size_t off = (size_t)p * a.k + col;
+    *reinterpret_cast<uint2*>(a.out0 + off) = pg;
+    *reinterpret_cast<uint2*>(a.out1 + off) = pu;
 }
 
 // Program (slot, 128-block of the width): splits summed in order, rotated, * svh, SwiGLU (0: bf16, 1: fp32), then Xd.
@@ -1005,6 +1025,312 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k4_m1_a
                 const float qv = fminf(fmaxf(v[j] * fsv[j] * sc, -2.0e8f), 2.0e8f);
                 atomicAdd(dst + j, __float2int_rn(qv));
             }
+        }
+    }
+}
+
+extern "C" __global__ void tf_exl3_prompt_invert_members(
+        const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, int* __restrict__ pos) {
+    qmm_frag::grid_launch();
+    qmm_frag::grid_wait();
+    const int it = blockIdx.x;
+    if (it >= counts[0]) return;
+    const int first = items[3 * it + 1], cnt = items[3 * it + 2];
+    const int i = threadIdx.x;
+    if (i < cnt) pos[members[first + i]] = first + i;
+}
+
+__device__ __forceinline__ void st_global_cs_u2(void* dst, uint2 v) {
+    asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};\n" :: "l"(dst), "r"(v.x), "r"(v.y));
+}
+
+// Row-grouped interleaved prompt rotation for non-shared-suh routed experts (top_k <= 8):
+// reads x[row] once into SMEM across all routed slots, writes interleaved Xgu[pos[p_src], 2, K] via streaming stores.
+extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_prompt_rot_in_interleaved(
+        const __nv_bfloat16* __restrict__ x, int x_stride,
+        const int* __restrict__ pick, int pick_stride,
+        const int* __restrict__ out_pos,
+        const half* __restrict__ suh0, const half* __restrict__ suh1,
+        half* __restrict__ xgu, int K, int top_k, int experts) {
+    qmm_frag::grid_launch();
+    qmm_frag::grid_wait();
+    const int blk = blockIdx.x, row = blockIdx.y;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int col = blk * 128 + 4 * lane;
+    __shared__ uint2 x_sh[32];
+    if (warp == 0) x_sh[lane] = *reinterpret_cast<const uint2*>(x + (size_t)row * x_stride + col);
+    __syncthreads();
+    if (warp >= top_k) return;
+    const int p_src = row * pick_stride + warp;
+    const int e = pick[p_src];
+    if (e < 0 || e >= experts) return;
+    const uint2 xr2 = x_sh[lane];
+    const __nv_bfloat16* xr = reinterpret_cast<const __nv_bfloat16*>(&xr2);
+    float xv[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) xv[j] = __bfloat162float(xr[j]);
+    const uint2 s0_2 = *reinterpret_cast<const uint2*>(suh0 + (size_t)e * K + col);
+    const uint2 s1_2 = *reinterpret_cast<const uint2*>(suh1 + (size_t)e * K + col);
+    const half* hs0 = reinterpret_cast<const half*>(&s0_2);
+    const half* hs1 = reinterpret_cast<const half*>(&s1_2);
+    float vg[4], vu[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        vg[j] = xv[j] * __half2float(hs0[j]);
+        vu[j] = xv[j] * __half2float(hs1[j]);
+    }
+    fwht128(vg, lane);
+    fwht128(vu, lane);
+    uint2 pg, pu;
+    __half2* h2g = reinterpret_cast<__half2*>(&pg);
+    __half2* h2u = reinterpret_cast<__half2*>(&pu);
+    h2g[0] = __floats2half2_rn(vg[0] * HAD_SCALE, vg[1] * HAD_SCALE);
+    h2g[1] = __floats2half2_rn(vg[2] * HAD_SCALE, vg[3] * HAD_SCALE);
+    h2u[0] = __floats2half2_rn(vu[0] * HAD_SCALE, vu[1] * HAD_SCALE);
+    h2u[1] = __floats2half2_rn(vu[2] * HAD_SCALE, vu[3] * HAD_SCALE);
+    const int dst_idx = out_pos[p_src];
+    const size_t base = (size_t)dst_idx * 2 * K + col;
+    st_global_cs_u2(xgu + base, pg);
+    st_global_cs_u2(xgu + base + K, pu);
+}
+
+// Specialized single-instantiation 2.5-bit mul1 non-shared-X gate/up:
+// TBK=32, ST=4, OCC=2 (43,008 B SMEM, 0 spills), XOR-swizzled TXS=32, L2::256B on interleaved Xgu & weights,
+// double-buffered dec_tile overlapped across kk=0..1, optional contiguous Xd[first + i].
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k5_mul1_nsx(
+        const half* __restrict__ Xgu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu,
+        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
+        const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, float limit, int skip, int contig_xd) {
+    qmm_frag::grid_launch();
+    qmm_frag::grid_wait();
+    const int cb = blockIdx.x, item = blockIdx.y;
+    if (item >= counts[0]) return;
+    const int e = items[3 * item];
+    if (e == skip) return;
+    const int first = items[3 * item + 1], cnt = items[3 * item + 2];
+
+    constexpr int TBK_ = 32, TKT_ = 2, ST_ = 4, TW = tile_words<5>(), PIECES = TW / 4, XR = 2 * TPM, TXS_ = 32;
+    constexpr int SH = XR * TXS_ + 2 * 16 * TKT_ * TW; // 5,376 halves = 10,752 B/stage, 4 stages = 43,008 B
+    constexpr int EP_BYTES = 2 * TPH * GU_ES * 4;      // 33,792 B
+    __shared__ __align__(16) unsigned char smem_raw[(ST_ * SH * 2) > EP_BYTES ? (ST_ * SH * 2) : EP_BYTES];
+    __shared__ int rows_sh[TPM];
+    if (!contig_xd && threadIdx.x < TPM) rows_sh[threadIdx.x] = (int)threadIdx.x < cnt ? members[first + threadIdx.x] : -1;
+    __syncthreads();
+
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, mat = warp >> 2;
+    const int NTILES = N >> 4, chunks = K / TBK_;
+    const uint32_t* T0 = reinterpret_cast<const uint32_t*>(Tg[e]);
+    const uint32_t* T1 = reinterpret_cast<const uint32_t*>(Tu[e]);
+    const int nblocks = (cnt + 15) >> 4;
+    const bool full = (nblocks == TPM / 16);
+
+    float acc[TMT][TNB][4];
+#pragma unroll
+    for (int i = 0; i < TMT; ++i)
+#pragma unroll
+        for (int j = 0; j < TNB; ++j)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) acc[i][j][c] = 0.f;
+
+    constexpr int X_ITERS = 2;
+    const half* x_src_base[X_ITERS];
+    uint32_t x_dst_off[X_ITERS];
+    bool x_valid[X_ITERS], x_live[X_ITERS];
+#pragma unroll
+    for (int u = 0; u < X_ITERS; ++u) {
+        const int idx = threadIdx.x + u * TT;
+        const int m = idx >> 8, rem = idx & 255, i = rem >> 2, j = rem & 3;
+        x_live[u] = (i < nblocks * 16);
+        if (x_live[u]) {
+            const int r = (i < cnt) ? (first + i) : -1;
+            x_valid[u] = r >= 0;
+            x_src_base[u] = Xgu + ((size_t)(r < 0 ? 0 : r) * 2 + m) * K + j * 8;
+            x_dst_off[u] = (uint32_t)(((size_t)m * TPM + i) * TXS_ + (j ^ ((i >> 1) & 3)) * 8);
+        } else {
+            x_valid[u] = false;
+            x_src_base[u] = Xgu;
+            x_dst_off[u] = 0;
+        }
+    }
+    constexpr int W_TOTAL = 16 * TKT_ * PIECES; // 160
+    const bool w_live = threadIdx.x < W_TOTAL;
+    const uint32_t* w_src_base = T0;
+    uint32_t w_dst_off = 0;
+    if (w_live) {
+        const int kk = threadIdx.x / (16 * PIECES), rem = threadIdx.x % (16 * PIECES);
+        const int q = rem / PIECES, part = rem % PIECES;
+        const int wm = q >> 3, nt = cb * 8 + (q & 7);
+        w_src_base = (wm ? T1 : T0) + ((size_t)kk * NTILES + nt) * TW + part * 4;
+        w_dst_off = (uint32_t)(((size_t)kk * 16 + q) * TW + part * 4);
+    }
+    const size_t w_chunk_stride = (size_t)TKT_ * NTILES * TW;
+    half* stage = reinterpret_cast<half*>(smem_raw);
+    auto load = [&](int chunk) {
+        half* dst = stage + (size_t)(chunk % ST_) * SH;
+        const int k0 = chunk * TBK_;
+#pragma unroll
+        for (int u = 0; u < X_ITERS; ++u) {
+            if (x_live[u]) {
+                if (x_valid[u]) cp_async16_l2(dst + x_dst_off[u], x_src_base[u] + k0);
+                else cp_async16(dst + x_dst_off[u], x_src_base[u] + k0, false);
+            }
+        }
+        uint32_t* wdst = reinterpret_cast<uint32_t*>(dst + (size_t)XR * TXS_);
+        if (w_live) cp_async16_l2(wdst + w_dst_off, w_src_base + (size_t)chunk * w_chunk_stride);
+    };
+    int lword, loff;
+    lane_start<5>(lane, lword, loff);
+    auto dec_tile = [&](const uint32_t* tile, uint32_t (&ai)[4]) {
+        uint32_t w[2];
+        w[0] = tile[lword];
+        w[1] = tile[lword + 1 >= TW ? 0 : lword + 1];
+        uint32_t b0[2], b1[2];
+        decode_lane<5, CB_MUL1>(w, lane, b0, b1);
+        ai[0] = b0[0]; ai[1] = b1[0]; ai[2] = b0[1]; ai[3] = b1[1];
+    };
+#pragma unroll
+    for (int c = 0; c < ST_ - 1; ++c) {
+        if (c < chunks) load(c);
+        cp_commit();
+    }
+    for (int c = 0; c < chunks; ++c) {
+        cp_wait<ST_ - 2>();
+        __syncthreads();
+        if (c + ST_ - 1 < chunks) load(c + ST_ - 1);
+        cp_commit();
+        const half* base = stage + (size_t)(c % ST_) * SH;
+        const half* xs = base + (size_t)mat * TPM * TXS_;
+        const uint32_t* ws = reinterpret_cast<const uint32_t*>(base + (size_t)XR * TXS_);
+        if (full) {
+            uint32_t rx[4][4], ai0[4], ai1[4];
+#pragma unroll
+            for (int jb = 0; jb < 4; ++jb) {
+                const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
+                const int ch = ((lane >> 3) & 1);
+                ldmatrix4(rx[jb], xs + (size_t)row * TXS_ + (ch ^ ((row >> 1) & 3)) * 8);
+            }
+            dec_tile(ws + (size_t)(warp * 2) * TW, ai0);
+#pragma unroll
+            for (int jb = 0; jb < 2; ++jb) {
+                qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
+                qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
+            }
+            dec_tile(ws + (size_t)(warp * 2 + 1) * TW, ai1);
+#pragma unroll
+            for (int jb = 2; jb < 4; ++jb) {
+                qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
+                qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
+            }
+#pragma unroll
+            for (int jb = 0; jb < 2; ++jb) {
+                qmm_frag::mma_f16(acc[1][2 * jb], ai1, rx[jb][0], rx[jb][1]);
+                qmm_frag::mma_f16(acc[1][2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
+            }
+            dec_tile(ws + (size_t)(16 + warp * 2) * TW, ai0);
+#pragma unroll
+            for (int jb = 2; jb < 4; ++jb) {
+                qmm_frag::mma_f16(acc[1][2 * jb], ai1, rx[jb][0], rx[jb][1]);
+                qmm_frag::mma_f16(acc[1][2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
+            }
+#pragma unroll
+            for (int jb = 0; jb < 4; ++jb) {
+                const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
+                const int ch = 2 + ((lane >> 3) & 1);
+                ldmatrix4(rx[jb], xs + (size_t)row * TXS_ + (ch ^ ((row >> 1) & 3)) * 8);
+            }
+#pragma unroll
+            for (int jb = 0; jb < 2; ++jb) {
+                qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
+                qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
+            }
+            dec_tile(ws + (size_t)(16 + warp * 2 + 1) * TW, ai1);
+#pragma unroll
+            for (int jb = 2; jb < 4; ++jb) {
+                qmm_frag::mma_f16(acc[0][2 * jb], ai0, rx[jb][0], rx[jb][1]);
+                qmm_frag::mma_f16(acc[0][2 * jb + 1], ai0, rx[jb][2], rx[jb][3]);
+            }
+#pragma unroll
+            for (int jb = 0; jb < 4; ++jb) {
+                qmm_frag::mma_f16(acc[1][2 * jb], ai1, rx[jb][0], rx[jb][1]);
+                qmm_frag::mma_f16(acc[1][2 * jb + 1], ai1, rx[jb][2], rx[jb][3]);
+            }
+        } else {
+#pragma unroll
+            for (int kk = 0; kk < TKT_; ++kk) {
+                uint32_t rx[4][4];
+#pragma unroll
+                for (int jb = 0; jb < 4; ++jb) {
+                    if (jb < nblocks) {
+                        const int row = jb * 16 + (lane & 7) + ((lane >> 4) & 1) * 8;
+                        const int ch = kk * 2 + ((lane >> 3) & 1);
+                        ldmatrix4(rx[jb], xs + (size_t)row * TXS_ + (ch ^ ((row >> 1) & 3)) * 8);
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < TMT; ++i) {
+                    uint32_t ai[4];
+                    dec_tile(ws + ((size_t)kk * 16 + warp * TMT + i) * TW, ai);
+#pragma unroll
+                    for (int jb = 0; jb < 4; ++jb) {
+                        if (jb < nblocks) {
+                            qmm_frag::mma_f16(acc[i][2 * jb], ai, rx[jb][0], rx[jb][1]);
+                            qmm_frag::mma_f16(acc[i][2 * jb + 1], ai, rx[jb][2], rx[jb][3]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cp_wait<0>();
+    __syncthreads();
+    float* Eg = reinterpret_cast<float*>(smem_raw);
+    const int col0 = (warp & 3) * 32;
+    const int n = cb * 128 + 4 * lane;
+    const uint2 sg2 = *reinterpret_cast<const uint2*>(svh_g + (size_t)e * N + n);
+    const uint2 su2 = *reinterpret_cast<const uint2*>(svh_u + (size_t)e * N + n);
+    const uint2 sd2 = *reinterpret_cast<const uint2*>(suh_d + (size_t)e * N + n);
+    const half* hsg = reinterpret_cast<const half*>(&sg2);
+    const half* hsu = reinterpret_cast<const half*>(&su2);
+    const half* hsd = reinterpret_cast<const half*>(&sd2);
+    float fsg[4], fsu[4], fsd[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        fsg[j] = __half2float(hsg[j]);
+        fsu[j] = __half2float(hsu[j]);
+        fsd[j] = __half2float(hsd[j]);
+    }
+    for (int hf = 0; hf < 2 && hf * TPH < cnt; ++hf) {
+        if (hf) __syncthreads();
+        tspill(Eg + (size_t)mat * TPH * GU_ES, GU_ES, col0, acc, hf);
+        __syncthreads();
+        for (int i = warp; i < TPH && hf * TPH + i < cnt; i += TNW) {
+            const int idx_out = contig_xd ? (first + hf * TPH + i) : rows_sh[hf * TPH + i];
+            const float4 g4 = *reinterpret_cast<const float4*>(Eg + (size_t)i * GU_ES + 4 * lane);
+            const float4 u4 = *reinterpret_cast<const float4*>(Eg + (size_t)(TPH + i) * GU_ES + 4 * lane);
+            float gv[4] = {g4.x, g4.y, g4.z, g4.w};
+            float uv[4] = {u4.x, u4.y, u4.z, u4.w};
+            fwht128(gv, lane);
+            fwht128(uv, lane);
+            float v[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float gg = bf16r(gv[j] * HAD_SCALE * fsg[j]);
+                float uu = bf16r(uv[j] * HAD_SCALE * fsu[j]);
+                if (limit > 0) { gg = upTo(gg, limit); uu = within(uu, limit); }
+                float act = bf16r(gg / (1.f + expf(-gg)));
+                act = bf16r(act * uu);
+                v[j] = act * fsd[j];
+            }
+            fwht128(v, lane);
+            half* o = xd + (size_t)idx_out * N + n;
+            uint2 packed;
+            __half2* h2 = reinterpret_cast<__half2*>(&packed);
+            h2[0] = __floats2half2_rn(v[0] * HAD_SCALE, v[1] * HAD_SCALE);
+            h2[1] = __floats2half2_rn(v[2] * HAD_SCALE, v[3] * HAD_SCALE);
+            *reinterpret_cast<uint2*>(o) = packed;
         }
     }
 }

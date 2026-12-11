@@ -83,6 +83,9 @@ const Loader = struct {
     name_buf: [192]u8 = undefined,
     last: []const u8 = "", // the tensor `get` read last, named when its values are refused
     staging: @import("cuda_load_pack.zig").Staging = .{}, // the packed experts' mapped pinned memory, piece to piece
+    exl3_t: ?cuda.DeviceBuffer = null, // reusable staging for non-expert EXL3 BF16 dequant
+    exl3_suh: ?cuda.DeviceBuffer = null,
+    exl3_svh: ?cuda.DeviceBuffer = null,
     recipes: ?*const core.modelopt.Recipes = null, // MIXED_PRECISION's table; null: the tensors decide (NVFP4)
 
     pub fn get(L: *Loader, comptime fmt: []const u8, args: anytype) !Tensor {
@@ -228,10 +231,14 @@ const Loader = struct {
             const total_rows = qkv_rows + fa.dim(0) + ga.dim(0) + h.len();
             var buf = try cuda.DeviceBuffer.alloc(L.d, total_rows * c.hidden * 2);
             errdefer buf.free();
-            for (0..3) |part| {
-                const r0 = part * all + hr[0];
-                const r1 = part * all + hr[1];
-                try exl3.dequantInto(L, L.ck, qkv_mod, r0, r1, 0, c.hidden, buf.ptr + part * h.len() * dk * c.hidden * 2, c.hidden);
+            if (h.lo == 0 and h.hi == c.kda_heads) {
+                try exl3.dequantInto(L, L.ck, qkv_mod, 0, qkv_rows, 0, c.hidden, buf.ptr, c.hidden);
+            } else {
+                for (0..3) |part| {
+                    const r0 = part * all + hr[0];
+                    const r1 = part * all + hr[1];
+                    try exl3.dequantInto(L, L.ck, qkv_mod, r0, r1, 0, c.hidden, buf.ptr + part * h.len() * dk * c.hidden * 2, c.hidden);
+                }
             }
             try L.whole(fa, .bf16);
             try L.whole(ga, .bf16);
@@ -590,6 +597,9 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: c
     var L: Loader = .{ .gpa = gpa, .d = d, .stream = stream, .pack_dense = tools.pack_dense, .tools = tools, .w = &w, .ck = &ck };
     defer L.host.deinit(gpa);
     defer L.staging.deinit();
+    defer if (L.exl3_t) |*b| b.free();
+    defer if (L.exl3_suh) |*b| b.free();
+    defer if (L.exl3_svh) |*b| b.free();
     var recipes = try formats.readRecipes(gpa, io, dir);
     defer if (recipes) |*r| r.deinit();
     if (recipes) |*r| L.recipes = recipeTable(r);

@@ -43,24 +43,42 @@ fn add(a: usize, b: usize) !usize {
 fn aligned(n: usize) !usize {
     return (try add(n, 255)) / 256 * 256;
 }
-fn sizes(l: ex.Layer, rows: usize, slots: usize) ![3]usize {
+/// Whether the specialized 2.5-bit mul1 non-shared-X interleaved prompt path applies.
+pub fn useNsx(l: ex.Layer, slots: usize, has_skip: bool) bool {
+    const w = widths(l);
+    return l.codebook == .mul1 and w.gu == 5 and (w.d == 4 or w.d == 5) and !l.shared_input and has_skip and
+        slots >= 2 and slots - 1 <= 8 and (l.dims & 127) == 0 and (l.width & 63) == 0 and l.act_mode == 0;
+}
+fn sizesFor(l: ex.Layer, rows: usize, slots: usize, has_skip: bool) ![3]usize {
     if (!eligible(l) or rows == 0 or slots == 0 or slots > 32 or l.experts == 0 or l.experts > grouped.max_experts) return error.Exl3Shape;
     const pairs = try mul(rows, slots);
     if (pairs > std.math.maxInt(i32) or l.dims > std.math.maxInt(i32) or l.width > std.math.maxInt(i32)) return error.Exl3Shape;
+    if (useNsx(l, slots, has_skip)) {
+        const routed_pairs = try mul(rows, slots - 1);
+        const xgu = try aligned(try mul(try mul(routed_pairs, try mul(2, l.dims)), 2));
+        const xd = try aligned(try mul(try mul(routed_pairs, l.width), 2));
+        return .{ xgu, 0, xd };
+    }
     const rotated = try aligned(try mul(try mul(if (l.shared_input) rows else pairs, l.dims), 2));
     return .{ rotated, if (l.shared_input) 0 else rotated, try aligned(try mul(try mul(pairs, l.width), 2)) };
 }
-pub fn bytes(l: ex.Layer, rows: usize, slots: usize) !usize {
-    const ns = try sizes(l, rows, slots);
+pub fn bytesFor(l: ex.Layer, rows: usize, slots: usize, has_skip: bool) !usize {
+    const ns = try sizesFor(l, rows, slots, has_skip);
     var sum: usize = 0;
     for (ns) |n| sum = try add(sum, n);
     return sum;
 }
-pub fn scratch(base: u64, l: ex.Layer, rows: usize, slots: usize) !Scratch {
-    const ns = try sizes(l, rows, slots);
-    const total = try bytes(l, rows, slots);
+pub fn bytes(l: ex.Layer, rows: usize, slots: usize) !usize {
+    return bytesFor(l, rows, slots, false);
+}
+pub fn scratchFor(base: u64, l: ex.Layer, rows: usize, slots: usize, has_skip: bool) !Scratch {
+    const ns = try sizesFor(l, rows, slots, has_skip);
+    const total = try bytesFor(l, rows, slots, has_skip);
     _ = std.math.add(u64, base, total) catch return error.Exl3Shape;
-    return .{ .xg = base, .xu = if (l.shared_input) base else base + ns[0], .xd = base + ns[0] + ns[1], .rows = rows, .slots = slots };
+    return .{ .xg = base, .xu = if (ns[1] == 0) base else base + ns[0], .xd = base + ns[0] + ns[1], .rows = rows, .slots = slots };
+}
+pub fn scratch(base: u64, l: ex.Layer, rows: usize, slots: usize) !Scratch {
+    return scratchFor(base, l, rows, slots, false);
 }
 fn goSmem(f: Function, s: Stream, grid: [3]usize, threads: u32, shared: u32, pdl: bool, values: anytype) !void {
     var args: launch.Args = .{};
@@ -89,6 +107,9 @@ pub const Kernels = struct {
     down_k4_m1_mul1: Function, // 2-bit mul1 down (128 cols/CTA, MT_W=1, TBK=64)
     down_k4_m1_atomic_mul1: Function, // 2-bit mul1 down column-grouped atomicAdd directly into sy
     gateup_k5_mul1: Function, // 2.5-bit mul1 gate and up (49.2 KiB dynamic SMEM)
+    gateup_k5_mul1_nsx: Function, // specialized 2.5-bit mul1 non-shared-X interleaved gate/up (TBK=32, ST=4, contig Xd)
+    invert_members: Function, // pos[members[first + i]] = first + i for interleaved Xgu scatter
+    rot_in_interleaved: Function, // row-grouped interleaved Xgu[pos[p], 2, K] rotation
     down_k5_mul1: Function, // 2.5-bit mul1 down
     down_k5_m1_mul1: Function, // 2.5-bit mul1 down (128 cols/CTA, MT_W=1, TBK=64)
     down_k5_m1_atomic_mul1: Function, // 2.5-bit mul1 down column-grouped atomicAdd directly into sy
@@ -117,6 +138,9 @@ pub const Kernels = struct {
             .down_k4_m1_mul1 = try mod.function("tf_exl3_prompt_down_k4_m1_mul1"),
             .down_k4_m1_atomic_mul1 = try mod.function("tf_exl3_prompt_down_k4_m1_atomic_mul1"),
             .gateup_k5_mul1 = gu_k5_mul1,
+            .gateup_k5_mul1_nsx = try mod.function("tf_exl3_prompt_gu_k5_mul1_nsx"),
+            .invert_members = try mod.function("tf_exl3_prompt_invert_members"),
+            .rot_in_interleaved = try mod.function("tf_exl3_prompt_rot_in_interleaved"),
             .down_k5_mul1 = try mod.function("tf_exl3_prompt_down_k5_mul1"),
             .down_k5_m1_mul1 = try mod.function("tf_exl3_prompt_down_k5_m1_mul1"),
             .down_k5_m1_atomic_mul1 = try mod.function("tf_exl3_prompt_down_k5_m1_atomic_mul1"),
@@ -125,29 +149,35 @@ pub const Kernels = struct {
     /// `skip` is the shared expert's id, equal to the routed count; its output slot stays owned by the caller.
     pub fn run(k: Kernels, e: *const ex.Experts, router: grouped.Router, s: Stream, l: ex.Layer, x: u64, stride: usize, picks: u64, rows: usize, sc: Scratch, p: grouped.Plan, y: u64, skip: ?usize) !void {
         if (!eligible(l) or rows == 0 or rows > sc.rows or stride < l.dims or stride > std.math.maxInt(i32)) return error.Exl3Shape;
-        _ = try bytes(l, rows, sc.slots);
         if (skip) |id| if (id != l.experts or l.experts == grouped.max_experts) return error.Exl3Shape;
         // Skip routing dummy shared-expert pairs (e == l.experts): plan_rank/scatter ignore e >= E, saving 64K+ dummy CTAs/chunk.
         const skip_shared = skip != null and skip.? == l.experts;
+        _ = try bytesFor(l, rows, sc.slots, skip_shared);
         const route_count = if (skip_shared) l.experts else (l.experts + @intFromBool(skip != null));
         const skip_id: i32 = if (skip) |id| i(id) else -1;
         const pairs = rows * sc.slots;
         const routed_pairs = if (skip_shared) rows * (sc.slots - 1) else pairs;
         const w = widths(l);
         try router.route(s, picks, pairs, route_count, tile, p);
-        if (l.shared_input) {
+        const items = grouped.maxItems(routed_pairs, route_count, tile);
+        const use_nsx = useNsx(l, sc.slots, skip_shared);
+        if (use_nsx) {
+            try go(k.invert_members, s, .{ items, 1, 1 }, 64, e.pdl, .{ p.items, p.counts, p.members, p.rank });
+            try go(k.rot_in_interleaved, s, .{ l.dims / 128, rows, 1 }, 256, e.pdl, .{ x, i(stride), picks, i(sc.slots), p.rank, l.suh_g, l.suh_u, sc.xg, i(l.dims), i(sc.slots - 1), i(l.experts) });
+        } else if (l.shared_input) {
             try go(k.rotate, s, .{ rows, l.dims / 128, 1 }, 32, e.pdl, .{ x, i(stride), l.suh_g, sc.xg, i(l.dims) });
         } else {
             var args: launch.Args = .{};
             inline for (.{ x, i(stride), @as(i32, @backingInt(ex.DType.bf16)), picks, l.suh_g, l.suh_u, sc.xg, sc.xu, i(l.dims), i(sc.slots), i(l.experts) }) |v| args.add(v);
             try launch.launch(e.rot_in, .{ .grid = .{ .x = @intCast(pairs), .y = @intCast(l.dims / 128), .z = 2 }, .block = .{ .x = 32 } }, s, &args);
         }
-        const items = grouped.maxItems(routed_pairs, route_count, tile);
         const gu_smem: u32 = if (w.gu == 4 or (l.codebook == .mul1 and w.gu == 5)) 49152 else 0;
         const use_shx = l.codebook == .mcg and w.gu == 4 and l.shared_input and (l.dims & 63) == 0 and l.limit == 0.0 and l.act_mode == 0;
         const use_m1 = ((l.codebook == .mcg and w.d == 6) or (l.codebook == .mul1 and (w.d == 4 or w.d == 5))) and (l.width & 63) == 0;
-        const contig_xd: i32 = if (use_shx and use_m1) 1 else 0;
-        if (use_shx) {
+        const contig_xd: i32 = if ((use_shx or use_nsx) and use_m1) 1 else 0;
+        if (use_nsx) {
+            try go(k.gateup_k5_mul1_nsx, s, .{ l.width / 128, items, 1 }, 256, e.pdl, .{ sc.xg, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), l.limit, skip_id, contig_xd });
+        } else if (use_shx) {
             try goSmem(k.gateup_k4_shx, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(sc.slots), skip_id, contig_xd });
         } else {
             const gu_fn = if (l.codebook == .mul1) (if (w.gu == 5) k.gateup_k5_mul1 else k.gateup_k4_mul1) else if (w.gu == 4) k.gateup_k4 else if (w.gu == 6) k.gateup_k6 else k.gateup;
@@ -164,33 +194,39 @@ pub const Kernels = struct {
 
     pub fn runAtomicSy(k: Kernels, e: *const ex.Experts, router: grouped.Router, s: Stream, l: ex.Layer, x: u64, stride: usize, picks: u64, wts: u64, rows: usize, sc: Scratch, p: grouped.Plan, sy: u64, skip: ?usize, zero_sy: bool) !void {
         if (!canAtomicSy(l) or rows == 0 or rows > sc.rows or stride < l.dims or stride > std.math.maxInt(i32)) return error.Exl3Shape;
-        _ = try bytes(l, rows, sc.slots);
         if (skip) |id| if (id != l.experts or l.experts == grouped.max_experts) return error.Exl3Shape;
         const skip_shared = skip != null and skip.? == l.experts;
+        _ = try bytesFor(l, rows, sc.slots, skip_shared);
         const route_count = if (skip_shared) l.experts else (l.experts + @intFromBool(skip != null));
         const skip_id: i32 = if (skip) |id| i(id) else -1;
         const pairs = rows * sc.slots;
         const routed_pairs = if (skip_shared) rows * (sc.slots - 1) else pairs;
         const w = widths(l);
         try router.route(s, picks, pairs, route_count, tile, p);
-        if (l.shared_input) {
+        const items = grouped.maxItems(routed_pairs, route_count, tile);
+        const use_nsx = useNsx(l, sc.slots, skip_shared);
+        if (use_nsx) {
+            try go(k.invert_members, s, .{ items, 1, 1 }, 64, e.pdl, .{ p.items, p.counts, p.members, p.rank });
+            try go(k.rot_in_interleaved, s, .{ l.dims / 128, rows, 1 }, 256, e.pdl, .{ x, i(stride), picks, i(sc.slots), p.rank, l.suh_g, l.suh_u, sc.xg, i(l.dims), i(sc.slots - 1), i(l.experts) });
+        } else if (l.shared_input) {
             try go(k.rotate, s, .{ rows, l.dims / 128, 1 }, 32, e.pdl, .{ x, i(stride), l.suh_g, sc.xg, i(l.dims) });
         } else {
             var args: launch.Args = .{};
             inline for (.{ x, i(stride), @as(i32, @backingInt(ex.DType.bf16)), picks, l.suh_g, l.suh_u, sc.xg, sc.xu, i(l.dims), i(sc.slots), i(l.experts) }) |v| args.add(v);
             try launch.launch(e.rot_in, .{ .grid = .{ .x = @intCast(pairs), .y = @intCast(l.dims / 128), .z = 2 }, .block = .{ .x = 32 } }, s, &args);
         }
-        const items = grouped.maxItems(routed_pairs, route_count, tile);
         const gu_smem: u32 = if (w.gu == 4 or (l.codebook == .mul1 and w.gu == 5)) 49152 else 0;
         const use_shx = l.codebook == .mcg and w.gu == 4 and l.shared_input and (l.dims & 63) == 0 and l.limit == 0.0 and l.act_mode == 0;
-        const contig_xd: i32 = if (use_shx) 1 else 0;
-        if (use_shx) {
+        const contig_xd: i32 = if (use_shx or use_nsx) 1 else 0;
+        if (use_nsx) {
+            try go(k.gateup_k5_mul1_nsx, s, .{ l.width / 128, items, 1 }, 256, e.pdl, .{ sc.xg, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), l.limit, skip_id, contig_xd });
+        } else if (use_shx) {
             try goSmem(k.gateup_k4_shx, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(sc.slots), skip_id, contig_xd });
         } else {
             const gu_fn = if (l.codebook == .mul1) (if (w.gu == 5) k.gateup_k5_mul1 else k.gateup_k4_mul1) else if (w.gu == 4) k.gateup_k4 else if (w.gu == 6) k.gateup_k6 else k.gateup;
             try goSmem(gu_fn, s, .{ l.width / 128, items, 1 }, 256, gu_smem, e.pdl, .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id });
         }
-        const groups: usize = if (rows > 2048) 4 else if (rows > 1024) 2 else 1;
+        const groups: usize = if (l.codebook == .mul1) (if (rows > 1024) 2 else 1) else if (rows > 2048) 4 else if (rows > 1024) 2 else 1;
         const cb_per_g: usize = (l.dims / 128) / groups;
         if (zero_sy) try s.d.check(s.d.api.cuMemsetD32Async(sy, 0, rows * l.dims, s.handle), "cuMemsetD32Async");
         const dn_atomic_fn = if (l.codebook == .mul1) (if (w.d == 5) k.down_k5_m1_atomic_mul1 else k.down_k4_m1_atomic_mul1) else k.down_k6_m1_atomic;

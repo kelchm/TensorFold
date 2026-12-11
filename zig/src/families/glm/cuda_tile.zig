@@ -3,7 +3,6 @@ const std = @import("std");
 const cuda = @import("cuda");
 const weights = @import("cuda_weights.zig");
 const mm_mod = @import("cuda_mm.zig");
-const qpack = @import("cuda_qpack.zig");
 const projection = @import("cuda_proj.zig");
 const Weights = weights.Weights;
 const Layer = weights.Layer;
@@ -125,20 +124,6 @@ fn replace(w: *Weights, at: usize, nb: cuda.DeviceBuffer) void {
     };
 }
 
-/// A packed linear moved into a buffer its own size, its bf16 one freed; the bytes freed (0: it shares a buffer).
-fn compact(w: *Weights, d: *const cuda.Driver, s: cuda.Stream, field: *u64, bytes: usize) !usize {
-    const old = field.*;
-    const at = bufferAt(w, old) orelse return 0;
-    const was = w.buffers.items[at].len;
-    var nb = try cuda.DeviceBuffer.alloc(d, bytes);
-    errdefer nb.free(); // the weights own it only once it replaces the old buffer
-    try d.check(d.api.cuMemcpyDtoDAsync_v2(nb.ptr, old, bytes, s.handle), "cuMemcpyDtoDAsync");
-    try s.synchronize();
-    replace(w, at, nb);
-    field.* = nb.ptr;
-    return was -| nb.len;
-}
-
 /// Eligible linears tiled in place; uneven KDA inputs and their views stay bf16 for the row-major kernels.
 pub fn tileLinears(gpa: std.mem.Allocator, w: *Weights, mk: *const mm_mod.Kernels, s: cuda.Stream, d: *const cuda.Driver, dense_bits: u8, head_bits: u8) !mm_mod.Packed {
     try padKdaInputs(w, d, s); // pad_to was set at load (Engine.open), so a stack pads only with TF_GLM_KDA_PAD=1
@@ -150,12 +135,6 @@ pub fn tileLinears(gpa: std.mem.Allocator, w: *Weights, mk: *const mm_mod.Kernel
     var tmp = try cuda.DeviceBuffer.alloc(d, most);
     defer tmp.free();
     errdefer @import("cuda_load_owner.zig").drain(s, d);
-    var host: std.ArrayList(u16) = .empty; // a packed linear's bf16 rows, then its codes and scales, on the host
-    defer host.deinit(gpa);
-    var words: std.ArrayList(u32) = .empty;
-    defer words.deinit(gpa);
-    var scales: std.ArrayList(u16) = .empty;
-    defer scales.deinit(gpa);
     var packed_ptrs: std.ArrayList(u64) = .empty;
     errdefer packed_ptrs.deinit(gpa);
     var packed_bits: std.ArrayList(u8) = .empty;
@@ -171,18 +150,21 @@ pub fn tileLinears(gpa: std.mem.Allocator, w: *Weights, mk: *const mm_mod.Kernel
             try d.check(d.api.cuMemcpyDtoDAsync_v2(ptr, tmp.ptr, n * k * 2, s.handle), "cuMemcpyDtoDAsync");
             continue;
         }
-        try host.resize(gpa, n * k);
-        try s.synchronize();
-        try cuda.memory.download(d, ptr, std.mem.sliceAsBytes(host.items)[0 .. n * k * 2]);
-        try words.resize(gpa, n * k * bits / 32);
-        try scales.resize(gpa, n * (k / 64));
-        qpack.quantize(bits, host.items, n, k, words.items, scales.items);
         const sizes = mm_mod.packedBytes(n, k, bits); // codes then scales, inside the bf16 tiles' bytes
-        try tmp.upload(0, std.mem.sliceAsBytes(words.items));
-        try tmp.upload(sizes[0], std.mem.sliceAsBytes(scales.items));
-        try mm_mod.tilePacked(mk, s, bits, tmp.ptr, tmp.ptr + sizes[0], ptr, ptr + sizes[0], n, k);
-        try s.synchronize(); // tmp is the next linear's
-        freed += try compact(w, d, s, e.field, sizes[0] + sizes[1]); // its bf16 bytes back to the device
+        try mm_mod.qpack(mk, s, bits, ptr, tmp.ptr, tmp.ptr + sizes[0], n, k);
+        if (bufferAt(w, ptr)) |at| {
+            const was = w.buffers.items[at].len;
+            var nb = try cuda.DeviceBuffer.alloc(d, sizes[0] + sizes[1]);
+            errdefer nb.free();
+            try mm_mod.tilePacked(mk, s, bits, tmp.ptr, tmp.ptr + sizes[0], nb.ptr, nb.ptr + sizes[0], n, k);
+            try s.synchronize(); // drain before freeing old bf16 buffer and reusing tmp
+            replace(w, at, nb);
+            e.field.* = nb.ptr;
+            freed += was -| nb.len;
+        } else {
+            try mm_mod.tilePacked(mk, s, bits, tmp.ptr, tmp.ptr + sizes[0], ptr, ptr + sizes[0], n, k);
+            try s.synchronize();
+        }
         try packed_ptrs.append(gpa, e.field.*);
         try packed_bits.append(gpa, bits);
     }

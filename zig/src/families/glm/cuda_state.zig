@@ -254,12 +254,12 @@ pub const Buffers = struct {
         return false;
     }
 
-    /// Disjoint site-group tag for TP=1 prefill aliasing: 0=persistent, 1=KDA, 2=DSA, 3=Dense, 4=MoE.
+    /// Disjoint site-group tag for TP=1 aliasing: 0=persistent, 1=KDA, 2=DSA, 3=Dense (+ post-layer hidden/fnormed/fxs), 4=MoE.
     fn siteGroup(i: usize) u8 {
         return switch (i) {
             8...17, 75 => 1,
             18...25, 27...33, 35...38, 40...41 => 2,
-            44...47 => 3,
+            44...47, 62...64 => 3,
             48...61, 71...74 => 4,
             else => 0,
         };
@@ -322,12 +322,14 @@ pub const Buffers = struct {
         for (b16Shapes(w)) |sh_| mm = @max(mm, b16.partBytes(@min(rows, b16.rows_from - 1), sh_[0], sh_[1]));
         var x3: [4]usize = @splat(4); // EXL3 experts: each layer's path (the prompt kernels', or the grouped one) sizes it
         var all_exl3 = true;
+        var all_atomic_sy = true;
         for (w.layers) |l| if (l.ffn == .moe) {
             if (l.ffn.moe.exl3) |x| {
                 exl3.mostScratch(&x3, rows, D, ew, prefill, x);
             } else {
                 all_exl3 = false;
             }
+            if (!moe.canAtomicSy(l.ffn.moe)) all_atomic_sy = false;
         };
         if (w.mtp) |m| if (m.layer.ffn == .moe) {
             if (m.layer.ffn.moe.exl3) |x| {
@@ -335,22 +337,29 @@ pub const Buffers = struct {
             } else {
                 all_exl3 = false;
             }
+            if (!moe.canAtomicSy(m.layer.ffn.moe)) all_atomic_sy = false;
         };
         const eact_bytes: usize = if (all_exl3) 4 else pairs * ew * 2;
-        const ey_bytes: usize = pairs * D * 4;
+        const small_ey = prefill and s.world == 1 and D == 4096 and S == 4 and all_atomic_sy and @import("cuda_forward.zig").Forward.exl3AtomicSyOn();
+        const ey_bytes: usize = if (small_ey) @max(rows * D * 4, @min(rows, 127) * slots * D * 4) else pairs * D * 4;
+        const small_gathered = prefill and s.world == 1 and D == 4096 and S == 4 and glue.hcMmaOn();
+        const gathered_bytes: usize = if (small_gathered) @max(rows * D * 2, @min(rows, prefill_rows) * D * 4) else s.world * rows * D * 4;
+        const alias_q_vn = s.world == 1 and twin == null and c.nope <= lw and c.v_dim <= lw;
+        const has_mtp = w.mtp != null;
+        const need_part = s.world > 1;
         var split = false; // a KDA stack in two parts moves each part's rows through one more buffer
         for (w.layers) |l| split = split or (l.mixer == .kda and l.mixer.kda.proj == .split);
         const hist_len = if (pairs > cuda.grouped.small) (pairs + cuda.grouped.small - 1) / cuda.grouped.small * (count + 1) else 1;
         const sizes: [twin_checked]usize = .{
             rows * 4,     rows * S * D * 2, rows * D * 2,           rows * (D / 64) * 4,
-            rows * S * 4, rows * S * S * 4, glue.hcPartBytes(rows), s.world * rows * D * 4,
+            rows * S * 4, rows * S * S * 4, glue.hcPartBytes(rows), gathered_bytes,
             if (own_proj) rows * kw * 2 else 4, rows * n * 2, rows * n * 2, // kproj, ka, kg
             rows * n * 2, rows * n * 4, rows * n * 2, rows * n * 4, // saves out, k, v, g
             rows * LL * 4,                    rows * n * 4,               rows * n * 2, // saves b, wide q, y
             rows * (c.q_lora + lw) * 2,       rows * c.q_lora * 2,        rows * (c.q_lora / 64) * 4,
-            rows * lw * 2,                    rows * (lw / 64) * 4,       rows * HL * c.nope * 2,
-            rows * (c.i_dim + c.i_heads) * 2, rows * c.i_dim * 4,         glue.router_ks * rows * @max(count, c.i_dim) * 4,
-            rows * HL * lw * 2,               rows * HL * lw * 2,         rows * HL * c.v_dim * 2,
+            rows * lw * 2,                    rows * (lw / 64) * 4,       if (alias_q_vn) 4 else rows * HL * c.nope * 2,
+            rows * (c.i_dim + c.i_heads) * 2, rows * c.i_dim * 4,         glue.router_ks * @min(rows, 63) * @max(count, c.i_dim) * 4,
+            rows * HL * lw * 2,               rows * HL * lw * 2,         if (alias_q_vn) 4 else rows * HL * c.v_dim * 2,
             rows * c.i_heads * c.i_dim * 2,   partial_rows * HL * lw * 4, partial_rows * HL * 4,
             partial_rows * HL * 4,
             4, // dummy
@@ -375,8 +384,8 @@ pub const Buffers = struct {
             rows * (sh / 64) * 4, rows * D * 4, // sxs, sy
             rows * D * 2,         rows * D * 2,
             rows * (D / 64) * 4,  (if (prefill) prompt_heads else rows) * s.vocab.len() * 2,
-            rows * D * 2, rows * D * 2, rows * 2 * D * 2, rows * D * 2, // hin, me, mcat, mx
-            rows * D * 4, // part: this rank's fp32 partial rows a split exchange sends from
+            if (has_mtp) rows * D * 2 else 4, if (has_mtp) rows * D * 2 else 4, if (has_mtp) rows * 2 * D * 2 else 4, if (has_mtp) rows * D * 2 else 4, // hin, me, mcat, mx
+            if (need_part) rows * D * 4 else 4, // part: this rank's fp32 partial rows a split exchange sends from
             x3[0], x3[1], x3[2], x3[3], // EXL3 experts: prompt rotations and activations, or compact decode picks and partials
             if (split) rows * @max(3 * n, kw - 3 * n) * 2 else 4, // a split KDA stack's part rows
         };
@@ -385,7 +394,7 @@ pub const Buffers = struct {
             if (!twinHolds(i)) bytes.* = 0;
         };
         var p: [sizes.len]u64 = undefined;
-        const a = if (prefill and twin == null and s.world == 1) try arenaAliased(d, &held, &p) else try arena(d, &held, &p);
+        const a = if (twin == null and s.world == 1) try arenaAliased(d, &held, &p) else try arena(d, &held, &p);
         var out: Buffers = .{
             .arena = a,
             .rows = rows,
@@ -408,13 +417,13 @@ pub const Buffers = struct {
                 .xs_qr = p[20],
                 .lat = p[21],
                 .xs_lat = p[22],
-                .q = p[23],
+                .q = if (alias_q_vn) p[28] else p[23],
                 .ikr = p[24],
                 .igr = p[25],
                 .router_part = p[26],
                 .qa = p[27],
                 .ol = p[28],
-                .vn = p[29],
+                .vn = if (alias_q_vn) p[27] else p[29],
                 .qi = p[30],
                 .partials = .{ .po = p[31], .pm = p[32], .pl = p[33] },
                 .dummy = p[34],

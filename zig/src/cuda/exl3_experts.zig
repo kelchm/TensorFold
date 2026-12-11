@@ -344,7 +344,7 @@ pub const Experts = struct {
             r.add(i32d(slots));
             r.add(i32d(pick_stride));
             r.add(i32d(l.experts));
-            try launch_.launch(e.rot_in_strided, .{ .grid = .{ .x = @intCast(p), .y = @intCast(d / 128), .z = 2 }, .block = .{ .x = 32, .y = 1, .z = 1 }, .pdl = e.pdl }, s, &r);
+            try launch_.launch(e.rot_in_strided, .{ .grid = .{ .x = @intCast(p), .y = @intCast(d / 128), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 }, .pdl = e.pdl }, s, &r);
         }
 
         var g: launch_.Args = .{};

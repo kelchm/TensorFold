@@ -122,14 +122,6 @@ pub const sites = [_]Site{
         .out = "std.mem.asBytes(&pick)[0..8]",
     },
     .{
-        .path = "zig/src/families/glm/cuda_tile.zig",
-        .source = @embedFile("../src/families/glm/cuda_tile.zig"),
-        .ordinal = 1,
-        .setup = "const d = &rig.d; const n: usize = 3; const k: usize = 7; const host = .{ .items = rig.dest(u16, n * k) }; const ptr = rig.src;",
-        .at = "ptr",
-        .out = "std.mem.sliceAsBytes(host.items)[0..n * k * 2]",
-    },
-    .{
         .path = "zig/src/families/glm/cuda_vision.zig",
         .source = @embedFile("../src/families/glm/cuda_vision.zig"),
         .ordinal = 1,

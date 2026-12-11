@@ -46,12 +46,13 @@ pub const Kernels = struct {
     prompt: cuda.Function, // 128-row blocks, row blocks fastest: a prompt's blocks share each weight tile in L2
     reduce: cuda.Function,
     tile: cuda.Function,
+    qpack: cuda.Function, // glm_mm_qpack: GPU bit-exact bf16 -> packed 4/6/8-bit codes and fp16 scales
     tile_packed: [3]cuda.Function, // glm_mm_tile4/6/8: packed rows and their scales into the tiles
     prompt_fixed_k: bool = false, // opt-in prompt experiment; never selected from the number of batched rows
     pdl: bool, // dependent launches: a matmul's weights stream in while the kernel before it finishes
 
     pub fn load(m: cuda.Module) !Kernels {
-        var k: Kernels = .{ .by_rows = undefined, .packed_rows = undefined, .packed_prompt = undefined, .tile_packed = undefined, .prompt8_64x128 = try m.function("glm_mm8_rows_64x128"), .prompt = try m.function("glm_mm16_rows"), .reduce = try m.function("glm_mm_reduce"), .tile = try m.function("glm_mm_tile16"), .pdl = true };
+        var k: Kernels = .{ .by_rows = undefined, .packed_rows = undefined, .packed_prompt = undefined, .tile_packed = undefined, .prompt8_64x128 = try m.function("glm_mm8_rows_64x128"), .prompt = try m.function("glm_mm16_rows"), .reduce = try m.function("glm_mm_reduce"), .tile = try m.function("glm_mm_tile16"), .qpack = try m.function("glm_mm_qpack"), .pdl = true };
         try k.prompt8_64x128.allowDynamicShared(prompt8_64x128_smem);
         inline for (.{ "glm_mm16_16", "glm_mm16_32", "glm_mm16_64", "glm_mm16_128" }, 0..) |name, i| {
             k.by_rows[i] = try m.function(name);
@@ -206,6 +207,21 @@ pub fn matmulQ16(k: *const Kernels, s: cuda.Stream, x: u64, ldx: usize, w: Tiled
         sa.add(@as(c_int, 1));
         try cuda.launch.launch(k.prompt8_64x128, .{ .grid = .{ .x = rb64, .y = cb128 }, .block = .{ .x = 256 }, .shared = prompt8_64x128_smem, .pdl = k.pdl }, s, &sa);
     }
+}
+
+/// Row-major bf16 [n][k] at `src` quantized on GPU to packed 4/6/8-bit codes at `words` and fp16 scales at `scales`.
+pub fn qpack(k: *const Kernels, s: cuda.Stream, bits: u8, src: u64, words: u64, scales: u64, n: usize, kk: usize) !void {
+    const wi = try widthIndex(bits);
+    if (wi == 0 or kk % 64 != 0) return error.BadBits;
+    const total_groups = n * (kk / 64);
+    var a: cuda.Args = .{};
+    a.add(src);
+    a.add(words);
+    a.add(scales);
+    a.add(@as(c_int, @intCast(n)));
+    a.add(@as(c_int, @intCast(kk)));
+    a.add(@as(c_int, @intCast(bits)));
+    try cuda.launch.launch(k.qpack, .{ .grid = .{ .x = @intCast((total_groups + 3) / 4) }, .block = .{ .x = 128 }, .pdl = k.pdl }, s, &a);
 }
 
 /// Packed rows (cuda_qpack's) and fp16 scales [n][k / 64] at `src`, `ss` tiled into `dst`, `ds` (`bits` 4/6/8).

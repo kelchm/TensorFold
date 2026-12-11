@@ -222,6 +222,29 @@ pub fn dequantInto(
     const suh = try ck.get(try std.fmt.bufPrint(&buf, "{s}.suh", .{module}));
     const svh = try ck.get(try std.fmt.bufPrint(&buf, "{s}.svh", .{module}));
     if (suh.dtype != .f16 or suh.numel() != info.k or svh.dtype != .f16 or svh.numel() != info.n) return error.UnreadableExl3;
+    if (comptime @hasField(@TypeOf(L.*), "exl3_t")) {
+        const upload = struct {
+            fn f(d: *const cuda.Driver, slot: *?cuda.DeviceBuffer, data: []const u8) !u64 {
+                if (slot.*) |*b| {
+                    if (b.len >= data.len) {
+                        try b.upload(0, data);
+                        return b.ptr;
+                    }
+                    b.free();
+                    slot.* = null;
+                }
+                const b = try cuda.DeviceBuffer.fromHost(d, data);
+                slot.* = b;
+                return b.ptr;
+            }
+        }.f;
+        const pt = try upload(L.d, &L.exl3_t, t.bytes);
+        const psuh = try upload(L.d, &L.exl3_suh, suh.bytes);
+        const psvh = try upload(L.d, &L.exl3_svh, svh.bytes);
+        try xk.dequantBf16(L.stream, pt, psuh, psvh, dst_ptr, info.k, info.n, info.k2, info.cb, row_lo, row_hi, col_lo, col_hi, out_stride);
+        try L.stream.synchronize();
+        return;
+    }
     var d_t = try cuda.DeviceBuffer.fromHost(L.d, t.bytes);
     defer d_t.free();
     var d_suh = try cuda.DeviceBuffer.fromHost(L.d, suh.bytes);
@@ -266,8 +289,12 @@ pub fn load(L: anytype, i: u32, count: usize, dims: usize, inter: usize, cut: Sp
             const h = halvesFor(t.dim(2), cb).?;
             const tile = tileBytes(h);
             if (m.by_cols) { // every tile row, the rank's tile columns
-                const row = (m.n / 16) * tile;
-                for (0..kt) |r| try L.host.appendSlice(L.gpa, t.bytes[r * row + (cut.lo / 16) * tile ..][0 .. nt * tile]);
+                if (cut.lo == 0 and width == m.n) {
+                    try L.host.appendSlice(L.gpa, t.bytes);
+                } else {
+                    const row = (m.n / 16) * tile;
+                    for (0..kt) |r| try L.host.appendSlice(L.gpa, t.bytes[r * row + (cut.lo / 16) * tile ..][0 .. nt * tile]);
+                }
             } else try L.host.appendSlice(L.gpa, t.bytes[(cut.lo / 16) * nt * tile ..][0 .. kt * nt * tile]); // its tile rows
             k2.* = @intCast(h);
         }
@@ -368,7 +395,7 @@ pub fn picksBytes(rows: usize) usize {
 /// grouped path's (a layer the prompt kernels refuse runs its prompt chunks there, in the same arena).
 pub fn scratchFor(rows: usize, dims: usize, width: usize, prefill: bool, w: Experts) [4]usize {
     const l = layer(w, cuda.grouped.max_experts, dims, width, 0);
-    if (prefill and common.prompt.eligible(l)) return .{ common.prompt.bytes(l, @min(rows, prompt_rows), top_k + 1) catch unreachable, 4, 4, 4 };
+    if (prefill and common.prompt.eligible(l)) return .{ common.prompt.bytesFor(l, @min(rows, prompt_rows), top_k + 1, true) catch unreachable, 4, 4, 4 };
     const n: usize = @min(rows, chunk_rows);
     return .{ picksBytes(rows) + (common.scratchBytes(l, n, top_k) catch unreachable), 4, 4, 4 };
 }
@@ -392,7 +419,7 @@ pub fn canAtomicSy(w: Experts, count: usize, dims: usize, width: usize, limit: f
 pub fn runAtomicSy(k: *const Kernels, ek: *const experts.Kernels, stream: cuda.Stream, w: Experts, sc: Scratch, plan_buf: cuda.grouped.Plan, x: u64, x_stride: usize, picks: u64, wts: u64, slots: usize, rows: usize, count: usize, dims: usize, width: usize, limit: f32, sy: u64, zero_sy: bool) !void {
     if (slots != top_k + 1) return error.UnsupportedTopK;
     const l = layer(w, count, dims, width, limit);
-    const scratch = try common.prompt.scratch(sc.picks, l, @min(rows, prompt_rows), slots);
+    const scratch = try common.prompt.scratchFor(sc.picks, l, @min(rows, prompt_rows), slots, true);
     var at: usize = 0;
     while (at < rows) : (at += prompt_rows) {
         const n: usize = @min(prompt_rows, rows - at);
@@ -406,7 +433,7 @@ pub fn run(k: *const Kernels, ek: *const experts.Kernels, stream: cuda.Stream, w
     if (dims % 256 != 0 or width % 128 != 0) return error.UnreadableExl3;
     const l = layer(w, count, dims, width, limit);
     if (prompt and common.prompt.eligible(l)) {
-        const scratch = try common.prompt.scratch(sc.picks, l, @min(rows, prompt_rows), slots);
+        const scratch = try common.prompt.scratchFor(sc.picks, l, @min(rows, prompt_rows), slots, true);
         var at: usize = 0;
         while (at < rows) : (at += prompt_rows) {
             const n: usize = @min(prompt_rows, rows - at);

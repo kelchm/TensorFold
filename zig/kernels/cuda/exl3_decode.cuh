@@ -66,6 +66,7 @@ __device__ __forceinline__ void ldg_lane_words(const uint32_t* tile, int lane, u
 
 // Bits [d, d + 16) of the 96-bit big-endian stream hi:mid:lo (d a compile-time constant after unrolling).
 __device__ __forceinline__ uint32_t window16(uint32_t hi, uint32_t mid, uint32_t lo, int d) {
+    if (d == 8) return __byte_perm(hi, 0u, 0x4421);
     if (d <= 16) return (hi >> (16 - d)) & 0xffffu;
     if (d < 32) return __funnelshift_l(mid, hi, d) >> 16;
     if (d <= 48) return (mid >> (48 - d)) & 0xffffu;
@@ -92,7 +93,7 @@ __device__ __forceinline__ uint32_t decode2(uint32_t s0, uint32_t s1) {
         const uint32_t x0 = s0 * 0x83DCD12Du, x1 = s1 * 0x83DCD12Du;
         const uint32_t h0 = __dp4a(x0, 0x01010101u, 0x6400u);    // fp16 bits of 1024 + the byte sum
         const uint32_t h1 = __dp4a(x1, 0x01010101u, 0x6400u);
-        const uint32_t hh = (h0 & 0xffffu) | (h1 << 16);
+        const uint32_t hh = __byte_perm(h0, h1, 0x5410);
         const half2 r = __hfma2(*reinterpret_cast<const half2*>(&hh), __half2half2(__ushort_as_half(0x1eee)),
                                 __half2half2(__ushort_as_half(0xc931)));
         return *reinterpret_cast<const uint32_t*>(&r);

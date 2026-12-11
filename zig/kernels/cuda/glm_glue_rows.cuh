@@ -184,25 +184,40 @@ extern "C" __global__ void __launch_bounds__(128) tf_glm_combine_hc_post(
   if (c >= d) return;
   const int64_t r = blockIdx.x;
   float branch[8] = {};
-  for (int k = 0; k < slots - 1; ++k) {
-    const int64_t i = (r * slots + k) * d + c;
-    float v[8];
-    if (y_f32)
-      glm_glue::ld8(static_cast<const float*>(ey) + i, v);
-    else
-      glm_glue::ld8(static_cast<const __nv_bfloat16*>(ey) + i, v);
-    const float w = wts[r * slots + k];
+  if (slots == 0) {
+    if (sy != nullptr) glm_glue::ld8(sy + r * d + c, branch);
+    const int4 a0 = *reinterpret_cast<const int4*>(static_cast<const int*>(ey) + r * d + c);
+    const int4 a1 = *reinterpret_cast<const int4*>(static_cast<const int*>(ey) + r * d + c + 4);
+    constexpr float INV_SCALE = 1.0f / 65536.0f;
+    branch[0] += static_cast<float>(a0.x) * INV_SCALE;
+    branch[1] += static_cast<float>(a0.y) * INV_SCALE;
+    branch[2] += static_cast<float>(a0.z) * INV_SCALE;
+    branch[3] += static_cast<float>(a0.w) * INV_SCALE;
+    branch[4] += static_cast<float>(a1.x) * INV_SCALE;
+    branch[5] += static_cast<float>(a1.y) * INV_SCALE;
+    branch[6] += static_cast<float>(a1.z) * INV_SCALE;
+    branch[7] += static_cast<float>(a1.w) * INV_SCALE;
+  } else {
+    for (int k = 0; k < slots - 1; ++k) {
+      const int64_t i = (r * slots + k) * d + c;
+      float v[8];
+      if (y_f32)
+        glm_glue::ld8(static_cast<const float*>(ey) + i, v);
+      else
+        glm_glue::ld8(static_cast<const __nv_bfloat16*>(ey) + i, v);
+      const float w = wts[r * slots + k];
 #pragma unroll
-    for (int j = 0; j < 8; ++j) branch[j] = __fmaf_rn(v[j], w, branch[j]);
-  }
-  {
-    float v[8];
-    glm_glue::ld8(sy + r * d + c, v);
-    const float w = wts[r * slots + (slots - 1)];
+      for (int j = 0; j < 8; ++j) branch[j] = __fmaf_rn(v[j], w, branch[j]);
+    }
+    {
+      float v[8];
+      glm_glue::ld8(sy + r * d + c, v);
+      const float w = wts[r * slots + (slots - 1)];
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      const float sv = y_f32 ? v[j] : rbf(v[j]);
-      branch[j] = __fmaf_rn(sv, w, branch[j]);
+      for (int j = 0; j < 8; ++j) {
+        const float sv = y_f32 ? v[j] : rbf(v[j]);
+        branch[j] = __fmaf_rn(sv, w, branch[j]);
+      }
     }
   }
   float xv[4][8];

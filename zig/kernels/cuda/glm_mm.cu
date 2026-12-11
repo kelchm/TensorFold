@@ -621,3 +621,69 @@ extern "C" __global__ void glm_mm_tile16(const __nv_bfloat16* __restrict__ src, 
 #pragma unroll
     for (int v = 0; v < 16; ++v) dst[c * 16 + v] = src[(long long)n * K + g * 64 + frag_k(lane, v)];
 }
+
+// GPU bit-exact equivalent of cuda_qpack.zig:quantize(bits, src, N, K, words, scales) for bits in {4, 6, 8}.
+// 1 warp = 1 group of 64 BF16 elements (2 elements/lane), 128 threads (4 warps) per CTA.
+extern "C" __global__ void glm_mm_qpack(const uint16_t* __restrict__ src, uint32_t* __restrict__ words,
+                                        uint16_t* __restrict__ scales, int N, int K, int bits) {
+    glm_pdl::enter();
+    const int groups = K >> 6;
+    const size_t gid = (size_t)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (gid >= (size_t)N * groups) return;
+    const int lane = threadIdx.x & 31;
+    const int half_off = 1 << (bits - 1);
+    const float qmax = (float)(half_off - 1);
+    const uint16_t* gp = src + gid * 64;
+    const float v0 = __uint_as_float((uint32_t)gp[2 * lane] << 16);
+    const float v1 = __uint_as_float((uint32_t)gp[2 * lane + 1] << 16);
+    float amax = fmaxf(fabsf(v0), fabsf(v1));
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    const __half s16 = __float2half_rn(__fdiv_rn(amax, qmax));
+    if (lane == 0) scales[gid] = __half_as_ushort(s16);
+    const float sc = __half2float(s16);
+    auto quant_one = [&](float v) -> uint32_t {
+        if (sc == 0.f) return (uint32_t)half_off;
+        float r = rintf(__fdiv_rn(v, sc));
+        r = fmaxf(-qmax, fminf(qmax, r));
+        return (uint32_t)((int)r + half_off);
+    };
+    const uint32_t q0 = quant_one(v0);
+    const uint32_t q1 = quant_one(v1);
+    const int wpc = bits >> 1;
+    uint32_t* wout = words + gid * 4 * wpc;
+    if (bits == 8) {
+        const uint32_t pair_lo = q0 | (q1 << 8);
+        const uint32_t pair_hi = __shfl_down_sync(0xffffffffu, pair_lo, 1);
+        if ((lane & 1) == 0) wout[lane >> 1] = pair_lo | (pair_hi << 16);
+    } else if (bits == 4) {
+        const uint32_t p0 = q0 | (q1 << 4);
+        const uint32_t p1 = __shfl_down_sync(0xffffffffu, p0, 1);
+        const uint32_t p2 = __shfl_down_sync(0xffffffffu, p0, 2);
+        const uint32_t p3 = __shfl_down_sync(0xffffffffu, p0, 3);
+        if ((lane & 3) == 0) wout[lane >> 2] = p0 | (p1 << 8) | (p2 << 16) | (p3 << 24);
+    } else {
+        const int c = lane >> 3, sub = lane & 7;
+        uint32_t vals[16];
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            vals[2 * s] = __shfl_sync(0xffffffffu, q0, c * 8 + s);
+            vals[2 * s + 1] = __shfl_sync(0xffffffffu, q1, c * 8 + s);
+        }
+        if (sub == 0) {
+            uint32_t o0 = 0, o1 = 0, o2 = 0;
+#pragma unroll
+            for (int i = 0; i < 5; ++i) o0 |= vals[i] << (6 * i);
+#pragma unroll
+            for (int i = 5; i < 10; ++i) o1 |= vals[i] << (6 * (i - 5));
+#pragma unroll
+            for (int i = 10; i < 15; ++i) o2 |= vals[i] << (6 * (i - 10));
+            o0 |= (vals[15] & 3u) << 30;
+            o1 |= ((vals[15] >> 2) & 3u) << 30;
+            o2 |= ((vals[15] >> 4) & 3u) << 30;
+            wout[c * 3 + 0] = o0;
+            wout[c * 3 + 1] = o1;
+            wout[c * 3 + 2] = o2;
+        }
+    }
+}

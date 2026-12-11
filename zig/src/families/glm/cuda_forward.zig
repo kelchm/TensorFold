@@ -202,7 +202,7 @@ pub const Forward = struct {
     }
 
 var atomic_sy_state: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=off, 2=on
-fn exl3AtomicSyOn() bool {
+pub fn exl3AtomicSyOn() bool {
     const v = atomic_sy_state.load(.monotonic);
     if (v != 0) return v == 2;
     const on = if (std.c.getenv("TF_GLM_EXL3_ATOMIC_SY")) |s| s[0] != '0' else true;
@@ -228,6 +228,15 @@ fn exl3AtomicSyOn() bool {
         const c = &r.w.config;
         const b = r.b;
         try glue.hcPostPreBf16(f.set(), f.stream, b.x, b.gathered, b.post, b.comb, hc.fn_w, hc.base, hc.scale, norm, b.normed, b.xs, b.post, b.comb, b.hcpart, c.eps, c.hc_eps, c.sinkhorn, rows, c.hidden, c.hc);
+    }
+
+    fn postCombineAtomic(f: *const Forward, r: Rank, rows: usize, read_sy: bool) !void {
+        const stamp = prof_mod.span(f.prof, f.stream, .glue);
+        defer stamp.end();
+        const c = &r.w.config;
+        const b = r.b;
+        const sy: u64 = if (read_sy) b.moe.sy else 0;
+        try glue.combineHcPost(f.set(), f.stream, b.moe.ey, true, sy, b.moe.wts, b.x, b.x, b.post, b.comb, rows, c.hidden, 0);
     }
 
     fn postPreCombineAtomic(f: *const Forward, r: Rank, hc: weights.Hc, norm: glue.Norm, rows: usize, read_sy: bool) !void {
@@ -533,7 +542,7 @@ fn exl3AtomicSyOn() bool {
             if (f.prof) |p| p.mark(f.stream, .gather_a);
             prof_mod.context(f.prof, j, null, .ffn);
             const fuse_moe_hc = fuse_hc and j + 1 < layers.len and layers[j].ffn == .moe;
-            const atomic_moe_sy = fuse_moe_hc and R >= 128 and moe.canAtomicSy(layers[j].ffn.moe) and exl3AtomicSyOn();
+            const atomic_moe_sy = fuse_hc and layers[j].ffn == .moe and R >= 128 and moe.canAtomicSy(layers[j].ffn.moe) and exl3AtomicSyOn();
             const shared_to_ey = atomic_moe_sy and moe.canSharedToEyI32(f.moeKernels(), layers[j].ffn.moe, R);
             const dense_bf16_g = bf16_g and j + 1 < layers.len and layers[j].ffn == .dense;
             const fuse_dec_combine = !fuse_hc and f.ranks.len == 1 and f.ranks[0].w.share.world == 1 and layers[j].ffn == .moe and c.hc == 4;
@@ -573,7 +582,11 @@ fn exl3AtomicSyOn() bool {
             if (pf) |p| try p.fork(f.stream, j, .n);
             try f.resolve(R);
             if (atomic_moe_sy) {
-                try f.postPreCombineAtomic(f.ranks[0], layers[j + 1].attn_hc, layers[j + 1].in_norm, R, !shared_to_ey);
+                if (j + 1 < layers.len) {
+                    try f.postPreCombineAtomic(f.ranks[0], layers[j + 1].attn_hc, layers[j + 1].in_norm, R, !shared_to_ey);
+                } else {
+                    try f.postCombineAtomic(f.ranks[0], R, !shared_to_ey);
+                }
             } else if (fuse_moe_hc) {
                 try f.postPreCombine(f.ranks[0], layers[j].ffn.moe, layers[j + 1].attn_hc, layers[j + 1].in_norm, R);
             } else if (fuse_dec_combine) {
