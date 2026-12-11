@@ -194,6 +194,7 @@ pub const Linear = struct {
     rot_in: Function,
     mpg: [mpg_variants.len]Function = undefined,
     group: [6]Function = undefined, // tf_exl3_group_{8,10,12}_2_{4,8}: projection groups of 4/5/6-bit mul1 layers
+    group_10_pair: Function = undefined, // tf_exl3_group_10_2_4_pair: 2-step paired L2::256B for sk=1 K2=10 groups (TP=2 KDA.QKV)
     rot_group: Function = undefined,
     rot_in_fp8: Function = undefined,
     rot_group_fp8: Function = undefined,
@@ -231,6 +232,7 @@ pub const Linear = struct {
             try l.mod.function("tf_exl3_group_12_2_4"),
             try l.mod.function("tf_exl3_group_12_2_8"),
         };
+        l.group_10_pair = try l.mod.function("tf_exl3_group_10_2_4_pair");
         l.rot_group = try l.mod.function("tf_exl3_rot_group");
         l.rot_in_fp8 = try l.mod.function("tf_exl3_rot_in_fp8");
         l.rot_group_fp8 = try l.mod.function("tf_exl3_rot_group_fp8");
@@ -391,7 +393,10 @@ pub const Linear = struct {
             12 => 4,
             else => return error.Exl3Group,
         };
-        try launch_.launch(l.group[hidx + @as(usize, if (wk == 4) 0 else 1)], .{ .grid = .{ .x = @intCast(end), .y = 1, .z = 1 }, .block = .{ .x = wk * 32, .y = 1, .z = 1 }, .shared = sharedBytes(ws[0], m), .pdl = l.pdl }, s, &ga);
+        const use_pair = group_sk1 and ws[0].halves == 10 and wk == 4;
+        const grp_fn = if (use_pair) l.group_10_pair else l.group[hidx + @as(usize, if (wk == 4) 0 else 1)];
+        const grp_smem: u32 = if (use_pair) @max(sharedBytes(ws[0], m), @as(u32, 10240)) else sharedBytes(ws[0], m);
+        try launch_.launch(grp_fn, .{ .grid = .{ .x = @intCast(end), .y = 1, .z = 1 }, .block = .{ .x = wk * 32, .y = 1, .z = 1 }, .shared = grp_smem, .pdl = l.pdl }, s, &ga);
     }
 
     /// Single-weight FP16 rotation of `x` [m, k] into `xh` (`m * k` fp16).

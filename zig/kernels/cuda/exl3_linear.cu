@@ -93,6 +93,17 @@ __device__ __forceinline__ uint4 ld_cs_u4(const uint4* p) {
     return v;
 }
 
+__device__ __forceinline__ uint4 ld_l2_256_u4(const uint4* p) {
+#if __CUDA_ARCH__ >= 800
+    uint4 v;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+#else
+    return ld_cs_u4(p);
+#endif
+}
+
 template <int K2>
 __device__ __forceinline__ void decode_lane_mul1_hoisted(const uint32_t (&w)[3], int offset, uint32_t (&b0)[2], uint32_t (&b1)[2]) {
     const uint32_t hi = __funnelshift_l(w[1], w[0], offset);
@@ -343,7 +354,7 @@ extern "C" __global__ void __launch_bounds__(128) tf_exl3_rot_group(RotGroupArgs
 
 
 // One program: (N / 128) * SK blocks, split-major like a (N / 128, SK) grid, WK warps each.
-template <int K2, int CB, int WK>
+template <int K2, int CB, int WK, bool PAIR_K10 = false>
 __device__ __forceinline__ void linear_body(const LinearArgs& a, int bid) {
     constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
     constexpr bool VEC_MUL1 = (CB == CB_MUL1 && (K2 == 10 || K2 == 12));
@@ -393,7 +404,82 @@ __device__ __forceinline__ void linear_body(const LinearArgs& a, int bid) {
         const half* x1 = static_cast<const half*>(a.xh) + (size_t)r1 * K;
         const uint32_t* tile = tiles + (size_t)kt0 * a.stride_k;
 
-        if constexpr (VEC_MUL1) {
+        if constexpr (PAIR_K10 && VEC_MUL1 && K2 == 10) {
+            // 2 k-steps = 160 uint4 = 5 x 32 full-warp L2::256B bursts (0 divergence, 2x prefetch).
+            uint32_t* wsh = reinterpret_cast<uint32_t*>(smem_raw) + warp * (2 * 8 * TW);
+            const int pairs = per_warp & ~1;
+            uint4 p0 = make_uint4(0u, 0u, 0u, 0u), p1 = p0, p2 = p0, p3 = p0, p4 = p0;
+            auto load_pair = [&](int i) {
+                const uint4* s0 = reinterpret_cast<const uint4*>(tile + (size_t)i * a.stride_k);
+                const uint4* s1 = reinterpret_cast<const uint4*>(tile + (size_t)(i + 1) * a.stride_k);
+                p0 = ld_l2_256_u4(s0 + lane);
+                p1 = ld_l2_256_u4(s0 + 32 + lane);
+                p2 = ld_l2_256_u4(s1 + lane);
+                p3 = ld_l2_256_u4(s1 + 32 + lane);
+                p4 = ld_l2_256_u4((lane < 16) ? (s0 + 64 + lane) : (s1 + 64 + (lane - 16)));
+            };
+            if (pairs > 0) load_pair(0);
+            if (pass == 0) pdl_wait();
+#pragma unroll 1
+            for (int i = 0; i < pairs; i += 2) {
+                uint4* d0 = reinterpret_cast<uint4*>(wsh);
+                uint4* d1 = d0 + 80;
+                d0[lane] = p0;
+                d0[32 + lane] = p1;
+                d1[lane] = p2;
+                d1[32 + lane] = p3;
+                if (lane < 16) d0[64 + lane] = p4;
+                else d1[64 + (lane - 16)] = p4;
+                if (i + 2 < pairs) load_pair(i + 2);
+                __syncwarp();
+#pragma unroll 1
+                for (int s = 0; s < 2; ++s) {
+                    const uint32_t* ws = wsh + s * (8 * TW);
+                    const int k = (kt0 + i + s) * 16 + 2 * t;
+                    const uint32_t u[4] = {
+                        __ldg(reinterpret_cast<const uint32_t*>(x0 + k)),
+                        has_hi ? __ldg(reinterpret_cast<const uint32_t*>(x1 + k)) : 0u,
+                        __ldg(reinterpret_cast<const uint32_t*>(x0 + k + 8)),
+                        has_hi ? __ldg(reinterpret_cast<const uint32_t*>(x1 + k + 8)) : 0u,
+                    };
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const uint32_t* tj = ws + j * TW;
+                        const uint32_t w[3] = {tj[lword], tj[w1_idx], tj[w2_idx]};
+                        uint32_t b0[2], b1[2];
+                        decode_lane_mul1_hoisted<10>(w, loff, b0, b1);
+                        mma16816(acc[j][0], u, b0);
+                        mma16816(acc[j][1], u, b1);
+                    }
+                }
+                __syncwarp();
+            }
+            if (pairs < per_warp) {
+                const uint4* s0 = reinterpret_cast<const uint4*>(tile + (size_t)pairs * a.stride_k);
+                uint4* dst = reinterpret_cast<uint4*>(wsh);
+                dst[lane] = ld_l2_256_u4(s0 + lane);
+                dst[32 + lane] = ld_l2_256_u4(s0 + 32 + lane);
+                if (lane < 16) dst[64 + lane] = ld_l2_256_u4(s0 + 64 + lane);
+                __syncwarp();
+                const int k = (kt0 + pairs) * 16 + 2 * t;
+                const uint32_t u[4] = {
+                    __ldg(reinterpret_cast<const uint32_t*>(x0 + k)),
+                    has_hi ? __ldg(reinterpret_cast<const uint32_t*>(x1 + k)) : 0u,
+                    __ldg(reinterpret_cast<const uint32_t*>(x0 + k + 8)),
+                    has_hi ? __ldg(reinterpret_cast<const uint32_t*>(x1 + k + 8)) : 0u,
+                };
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const uint32_t* tj = wsh + j * TW;
+                    const uint32_t w[3] = {tj[lword], tj[w1_idx], tj[w2_idx]};
+                    uint32_t b0[2], b1[2];
+                    decode_lane_mul1_hoisted<10>(w, loff, b0, b1);
+                    mma16816(acc[j][0], u, b0);
+                    mma16816(acc[j][1], u, b1);
+                }
+                __syncwarp();
+            }
+        } else if constexpr (VEC_MUL1) {
             constexpr int STEP_U4 = 8 * TW / 4; // 80 for K2=10, 96 for K2=12
             uint32_t* wsh = reinterpret_cast<uint32_t*>(smem_raw) + warp * (8 * TW);
             uint4 nx0 = make_uint4(0u, 0u, 0u, 0u), nx1 = make_uint4(0u, 0u, 0u, 0u), nx2 = make_uint4(0u, 0u, 0u, 0u);
@@ -741,6 +827,10 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_group_8_2_8(tf_exl3::G
 extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_group_10_2_4(tf_exl3::GroupArgs g) {
     const int b = blockIdx.x, i = group_member(g, b);
     tf_exl3::linear_body<10, 2, 4>(g.l[i], b - (i ? g.ends[i - 1] : 0));
+}
+extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_group_10_2_4_pair(tf_exl3::GroupArgs g) {
+    const int b = blockIdx.x, i = group_member(g, b);
+    tf_exl3::linear_body<10, 2, 4, true>(g.l[i], b - (i ? g.ends[i - 1] : 0));
 }
 extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_group_10_2_8(tf_exl3::GroupArgs g) {
     const int b = blockIdx.x, i = group_member(g, b);

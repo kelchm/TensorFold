@@ -246,6 +246,14 @@ pub fn exl3AtomicSyOn() bool {
         return f.postPreFrom(r, r.b.gathered, hc, norm, rows);
     }
 
+    fn postPreDecTp(f: *const Forward, r: Rank, hc: weights.Hc, norm: glue.Norm, rows: usize) !void {
+        const stamp = prof_mod.span(f.prof, f.stream, .glue);
+        defer stamp.end();
+        const c = &r.w.config;
+        const b = r.b;
+        try glue.hcPostPreDecTp(f.set(), f.stream, b.x, b.gathered, b.post, b.comb, hc.fn_w, hc.base, hc.scale, norm, b.normed, b.xs, b.post, b.comb, b.hcpart, c.eps, c.hc_eps, c.sinkhorn, rows, c.hidden, c.hc, r.w.share.world);
+    }
+
     fn postPreBf16(f: *const Forward, r: Rank, hc: weights.Hc, norm: glue.Norm, rows: usize) !void {
         const stamp = prof_mod.span(f.prof, f.stream, .glue);
         defer stamp.end();
@@ -734,11 +742,12 @@ pub fn exl3AtomicSyOn() bool {
         const c = &f.ranks[0].w.config;
         const pf = f.prefetch();
         const fuse_hc = f.ranks.len == 1 and f.ranks[0].w.share.world == 1 and R >= 64 and c.hidden == 4096 and c.hc == 4;
+        const fuse_hc_dec_tp = !fuse_hc and f.ranks.len == 1 and !f.ranks[0].b.prefill and f.ranks[0].w.share.world > 1 and R >= 1 and R <= 32 and c.hidden == 4096 and c.hc == 4 and glue.hcDecFuseOn();
         const bf16_g = fuse_hc and R >= 128 and f.ranks[0].segs.len == 0 and glue.hcMmaOn();
         var li: usize = 0;
         var di: usize = 0;
         const layers = f.ranks[0].w.layers;
-        if (fuse_hc and layers.len > 0) {
+        if ((fuse_hc or fuse_hc_dec_tp) and layers.len > 0) {
             prof_mod.context(f.prof, 0, null, .mixer);
             try f.pre(f.ranks[0], layers[0].attn_hc, layers[0].in_norm, R);
         }
@@ -746,7 +755,7 @@ pub fn exl3AtomicSyOn() bool {
             prof_mod.context(f.prof, j, null, .mixer);
             for (f.ranks) |r| {
                 const l = r.w.layers[j];
-                if (!fuse_hc) try f.pre(r, l.attn_hc, l.in_norm, R);
+                if (!fuse_hc and !fuse_hc_dec_tp) try f.pre(r, l.attn_hc, l.in_norm, R);
                 if (r.segs.len > 0) try shared.mixer(f, r, l, li, di, R, slot(r, R)) else try f.mixerOut(r, l, li, di, R, @min(latent.chunksFor(r.st.pos + R), r.b.nch), slot(r, R), !bf16_g);
             }
             if (f.prof) |p| p.mark(f.stream, if (layers[j].mixer == .kda) .kda else .mla);
@@ -765,6 +774,8 @@ pub fn exl3AtomicSyOn() bool {
                     try f.postPreBf16(r, l.ffn_hc, l.post_norm, R);
                 } else if (fuse_hc) {
                     try f.postPre(r, l.ffn_hc, l.post_norm, R);
+                } else if (fuse_hc_dec_tp) {
+                    try f.postPreDecTp(r, l.ffn_hc, l.post_norm, R);
                 } else {
                     try f.post(r, R);
                     try f.pre(r, l.ffn_hc, l.post_norm, R);
@@ -817,6 +828,8 @@ pub fn exl3AtomicSyOn() bool {
                 try f.postPreBf16(f.ranks[0], layers[j + 1].attn_hc, layers[j + 1].in_norm, R);
             } else if (fuse_hc and j + 1 < layers.len) {
                 try f.postPre(f.ranks[0], layers[j + 1].attn_hc, layers[j + 1].in_norm, R);
+            } else if (fuse_hc_dec_tp and j + 1 < layers.len) {
+                try f.postPreDecTp(f.ranks[0], layers[j + 1].attn_hc, layers[j + 1].in_norm, R);
             } else {
                 for (f.ranks) |r| try f.post(r, R);
             }

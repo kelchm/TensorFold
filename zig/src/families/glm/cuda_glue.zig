@@ -44,6 +44,7 @@ pub const Kernels = struct {
     hc_post_partial_mma_tp_bf16: cuda.Function,
     hc_post_partial_mma_bf16: cuda.Function,
     hc_post_partial_combine_mma: cuda.Function,
+    hc_post_partial_dec32: cuda.Function,
     combine: cuda.Function,
     combine_shared: cuda.Function,
     combine_shared_bf16: cuda.Function,
@@ -291,9 +292,11 @@ pub fn combineSharedBf16(set: Set, stream: cuda.Stream, y: u64, sy: u64, wts: u6
 /// K blocks of the hyper-connection mixing dots (glue.HC_BLOCKS): fixed by the shape, like the router's slices.
 pub const hc_blocks = 16;
 
-/// The mixing kernels' scratch: rows x hc_blocks x 32 fp32 (24 dots and the sum of squares of each K block).
+/// The mixing kernels' scratch: rows x blocks x 32 fp32 (24 dots and the sum of squares of each K block).
+/// Decode windows (rows <= 64) allocate 32 blocks for fused TP>=2 `hc_post_partial_dec32`.
 pub fn hcPartBytes(rows: usize) usize {
-    return rows * hc_blocks * 32 * 4;
+    const blocks: usize = if (rows <= 64) 32 else hc_blocks;
+    return rows * blocks * 32 * 4;
 }
 
 /// glue.hc_pre: streams [rows][s d] -> the collapsed RMS-normed row and its 64-sums `xs`; `post`, `comb` (Sinkhorn).
@@ -327,6 +330,30 @@ pub fn hcMmaOn() bool {
     const on = if (std.c.getenv("TF_GLM_HC_MMA")) |s| s[0] != '0' else true;
     hc_mma_state.store(if (on) 2 else 1, .monotonic);
     return on;
+}
+
+var hc_dec_fuse_state: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=off, 2=on
+pub fn hcDecFuseOn() bool {
+    const v = hc_dec_fuse_state.load(.monotonic);
+    if (v != 0) return v == 2;
+    const on = if (std.c.getenv("TF_GLM_HC_DEC_FUSE")) |s| s[0] != '0' else true;
+    hc_dec_fuse_state.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+/// Fused hc_post + hc_pre for TP>=2 decode (rows in 1..32, S=4, D=4096): 2-kernel PDL chain (hc_post_partial_dec32 + hc_finish).
+pub fn hcPostPreDecTp(set: Set, stream: cuda.Stream, x: u64, g: u64, prev_post: u64, prev_comb: u64, fn_w: u64, base: u64, scale: u64, norm: Norm, out: u64, xs: u64, post: u64, comb: u64, part: u64, eps: f32, hc_eps: f32, iters: usize, rows: usize, d: usize, s: usize, world: usize) !void {
+    if (d != 4096 or s != 4 or rows == 0 or rows > 32) return error.HcShape;
+    var a: cuda.Args = .{};
+    inline for (.{ x, g, prev_post, prev_comb, fn_w, part, cint(rows), cint(world) }) |v| a.add(v);
+    try cuda_pdl.launch(set.glue.hc_post_partial_dec32, .{ .grid = .{ .x = 32 }, .block = .{ .x = 256 } }, stream, &a);
+    const f, const w = switch (norm) {
+        .bf16 => |p| .{ set.glue.hc_finish, p },
+        .f32 => |p| .{ set.glue.hc_finish_f32w, p },
+    };
+    var b: cuda.Args = .{};
+    inline for (.{ x, part, base, scale, w, out, xs, post, comb, eps, hc_eps, @as(c_int, 32), cint(iters) }) |v| b.add(v);
+    try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, stream, &b);
 }
 
 /// Fused hc_post + hc_pre for TP=1 prefill (world==1, S=4, D=4096): 384-row strips keep 12 MiB xout hot in GB10 L2 for hc_finish.

@@ -785,3 +785,111 @@ extern "C" __global__ void __launch_bounds__(256, 2)
   glm_pdl::enter();
   hc_post_partial_r16_mma_body<true>(x, xout, ey, y_f32, sy, wts, slots, post, comb, fn, part, d, rows);
 }
+
+// Fused TP>=2 decode hc_post + hc_partial for rows in [1..32], D=4096, S=4:
+// 32 CTAs (128 disjoint cols each) x 256 threads (8 warps); updates x in-place with bit-identical hc_post,
+// preloads fn once per CTA (2x3 uint4), and writes 32 column-block partials into part[rows][32][32].
+// Row-count invariant: every row's reduction depends only on its own 32 column blocks.
+extern "C" __global__ void __launch_bounds__(256)
+    tf_glm_hc_post_partial_dec32(
+        __nv_bfloat16* __restrict__ x,
+        const float* __restrict__ g,
+        const float* __restrict__ prev_post,
+        const float* __restrict__ prev_comb,
+        const __nv_bfloat16* __restrict__ fn,
+        float* __restrict__ part,
+        int rows, int world) {
+  glm_pdl::enter();
+  constexpr int D = 4096, S = 4, CB = 128, NCB = 32;
+  const int cb = blockIdx.x;
+  const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+  const int64_t wide = S * D;
+  const int64_t g_rs = (int64_t)rows * D;
+
+  __shared__ __align__(16) __nv_bfloat16 x_sh[16][S][CB];
+  __shared__ float ss_sh[16];
+
+  const int r_in = t >> 4, c8 = t & 15;
+  const int64_t col = (int64_t)cb * CB + c8 * 8;
+  const int n_batches = (rows + 15) >> 4;
+
+  const int s_l = lane >> 3;
+  const int c16_l = (lane & 7) * 16;
+  const int64_t fn_col0 = (int64_t)s_l * D + (int64_t)cb * CB + c16_l;
+  uint4 fw0[3], fw1[3];
+#pragma unroll
+  for (int i = 0; i < 3; ++i) {
+    const int m = warp + 8 * i;
+    fw0[i] = __ldg(reinterpret_cast<const uint4*>(fn + (int64_t)m * wide + fn_col0));
+    fw1[i] = __ldg(reinterpret_cast<const uint4*>(fn + (int64_t)m * wide + fn_col0 + 8));
+  }
+
+  for (int bi = 0; bi < n_batches; ++bi) {
+    const int r0 = bi * 16;
+    const int nr = (rows - r0) < 16 ? (rows - r0) : 16;
+    if (r_in < nr) {
+      const int r = r0 + r_in;
+      float branch[8];
+      glm_glue::ranks8(g, g_rs, (int64_t)r * D + col, world, branch);
+      float xv[S][8];
+#pragma unroll
+      for (int s = 0; s < S; ++s) glm_glue::ld8(x + (int64_t)r * wide + s * D + col, xv[s]);
+      float r_ss = 0.0f;
+#pragma unroll
+      for (int s = 0; s < S; ++s) {
+        const float* cm = prev_comb + (int64_t)r * 16 + s;
+        const float c0 = cm[0], c1 = cm[4], c2 = cm[8], c3 = cm[12], p = prev_post[(int64_t)r * 4 + s];
+        uint4 ou;
+        __nv_bfloat16* oh = reinterpret_cast<__nv_bfloat16*>(&ou);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          float m = __fmul_rn(xv[1][j], c1);
+          m = __fmaf_rn(xv[0][j], c0, m);
+          m = __fmaf_rn(xv[2][j], c2, m);
+          m = __fmaf_rn(xv[3][j], c3, m);
+          const __nv_bfloat16 ov = __float2bfloat16_rn(__fmaf_rn(rbf(branch[j]), p, m));
+          oh[j] = ov;
+          const float fv = bf(ov);
+          r_ss = __fmaf_rn(fv, fv, r_ss);
+        }
+        *reinterpret_cast<uint4*>(x + (int64_t)r * wide + s * D + col) = ou;
+        *reinterpret_cast<uint4*>(x_sh[r_in][s] + c8 * 8) = ou;
+      }
+      const unsigned m16 = (lane < 16) ? 0x0000ffffu : 0xffff0000u;
+      r_ss += __shfl_xor_sync(m16, r_ss, 8);
+      r_ss += __shfl_xor_sync(m16, r_ss, 4);
+      r_ss += __shfl_xor_sync(m16, r_ss, 2);
+      r_ss += __shfl_xor_sync(m16, r_ss, 1);
+      if (c8 == 0) ss_sh[r_in] = r_ss;
+    }
+    __syncthreads();
+    for (int q = 0; q < nr; ++q) {
+      const int r = r0 + q;
+      const uint4 ux0 = *reinterpret_cast<const uint4*>(x_sh[q][s_l] + c16_l);
+      const uint4 ux1 = *reinterpret_cast<const uint4*>(x_sh[q][s_l] + c16_l + 8);
+      const __nv_bfloat16* hx0 = reinterpret_cast<const __nv_bfloat16*>(&ux0);
+      const __nv_bfloat16* hx1 = reinterpret_cast<const __nv_bfloat16*>(&ux1);
+      float xv0[8], xv1[8];
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        xv0[j] = bf(hx0[j]);
+        xv1[j] = bf(hx1[j]);
+      }
+#pragma unroll
+      for (int i = 0; i < 3; ++i) {
+        const __nv_bfloat16* hw0 = reinterpret_cast<const __nv_bfloat16*>(&fw0[i]);
+        const __nv_bfloat16* hw1 = reinterpret_cast<const __nv_bfloat16*>(&fw1[i]);
+        float d0 = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) d0 = __fmaf_rn(xv0[j], bf(hw0[j]), d0);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) d0 = __fmaf_rn(xv1[j], bf(hw1[j]), d0);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) d0 += __shfl_xor_sync(0xffffffffu, d0, o);
+        if (lane == 0) part[((int64_t)r * NCB + cb) * 32 + (warp + 8 * i)] = d0;
+      }
+    }
+    if (t < nr) part[((int64_t)(r0 + t) * NCB + cb) * 32 + 24] = ss_sh[t];
+    if (bi + 1 < n_batches) __syncthreads();
+  }
+}
