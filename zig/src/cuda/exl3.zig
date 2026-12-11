@@ -182,6 +182,7 @@ pub const Linear = struct {
     min_rows: usize = 17,
 
     pub fn load(d: *const Driver) !Linear {
+        @setEvalBranchQuota(60000);
         if (!kernels.available) return error.BuiltWithoutKernels;
         var l: Linear = .{ .mod = try Module.load(d, kernels.exl3_linear), .fns = undefined, .rot_in = undefined };
         errdefer l.mod.unload();
@@ -214,10 +215,15 @@ pub const Linear = struct {
         l.mod.unload();
     }
 
-    /// Shared bytes one call needs: WK * min(m, 8) * 128 floats of warp sums, at most 32 KB.
+    /// Shared bytes one call needs: WK * min(m, 8) * 128 floats of warp sums, or per-warp weight staging for vectorized 5/6-bit mul1.
     pub fn sharedBytes(w: Weight, m: usize) u32 {
         const p = planOf(w);
-        return @intCast(p.wk * @min(m, 8) * 128 * 4);
+        const red = p.wk * @min(m, 8) * 128 * 4;
+        if (w.codebook == .mul1 and (w.halves == 10 or w.halves == 12)) {
+            const wsh = p.wk * 8 * 4 * w.halves * 4;
+            return @intCast(@max(red, wsh));
+        }
+        return @intCast(red);
     }
 
     /// Split partials one call needs (fp32 [sk, m, n]) when the plan splits K, else 0.
@@ -375,8 +381,8 @@ pub const Pfdense = struct {
         errdefer mod_k10.unload();
         var mod_k12 = try Module.load(d, kernels.exl3_pfdense_k12);
         errdefer mod_k12.unload();
-        const fn_k10 = try mod_k10.function("_ZN9dsv41_pfd10pfd_kernelILi10ELb0ENS_3CfgILi128ELi2ELi4ELi2ELi2EEEEEvNS_4ArgsE");
-        const fn_k12 = try mod_k12.function("_ZN9dsv41_pfd10pfd_kernelILi12ELb0ENS_3CfgILi128ELi2ELi4ELi2ELi2EEEEEvNS_4ArgsE");
+        const fn_k10 = try mod_k10.function("_ZN9dsv41_pfd10pfd_kernelILi10ELb0ENS_3CfgILi128ELi4ELi2ELi2ELi2EEEEEvNS_4ArgsE");
+        const fn_k12 = try mod_k12.function("_ZN9dsv41_pfd10pfd_kernelILi12ELb0ENS_3CfgILi128ELi4ELi2ELi2ELi2EEEEEvNS_4ArgsE");
         return .{ .mod_k10 = mod_k10, .mod_k12 = mod_k12, .fn_k10 = fn_k10, .fn_k12 = fn_k12 };
     }
 
@@ -436,6 +442,7 @@ pub const Pfdense = struct {
             .grid = .{ .x = @intCast(((m + 127) / 128) * (w.n >> 7)), .y = 1, .z = 1 },
             .block = .{ .x = 256, .y = 1, .z = 1 },
             .shared = smem,
+            .pdl = lin.pdl,
         }, s, &args);
     }
 };

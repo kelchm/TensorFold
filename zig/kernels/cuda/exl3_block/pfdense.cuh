@@ -60,6 +60,9 @@ struct Lay {
 
 // -- small device helpers -----------------------------------------------------------------------------------------
 __device__ __forceinline__ void cp_async16(void* smem, const void* gmem, bool ok) { tf_common::cp16z(smem, gmem, ok); }
+__device__ __forceinline__ void cp_async16_l2(void* smem, const void* gmem) {
+    asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n" :: "r"(tf_common::smem(smem)), "l"(gmem));
+}
 using tf_common::cp_commit;
 using tf_common::cp_wait;
 __device__ __forceinline__ void bar_sync() { asm volatile("bar.sync 0;\n" ::: "memory"); }
@@ -84,6 +87,22 @@ __device__ __forceinline__ uint4 frag_strips(const uint32_t* tile, int lane) {
     uint32_t b0[2], b1[2];
     decode_lane<K2, CB_MUL1>(w, lane, b0, b1);
     return make_uint4(b0[0], b0[1], b1[0], b1[1]);
+}
+
+template <int K2>
+__device__ __forceinline__ uint4 frag_strips_hoisted(const uint32_t* tile, int lword, int w1, int w2, int loff) {
+    const uint32_t a0 = tile[lword], a1 = tile[w1], a2 = tile[w2];
+    const uint32_t hi = __funnelshift_l(a1, a0, loff);
+    const uint32_t mid = __funnelshift_l(a2, a1, loff);
+    const uint32_t lo = a2 << loff;
+    uint32_t s[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) s[j] = window16(hi, mid, lo, stream_end<K2>(j) - stream_end<K2>(0));
+    return make_uint4(
+        decode2<CB_MUL1>(s[0], s[1]),
+        decode2<CB_MUL1>(s[2], s[3]),
+        decode2<CB_MUL1>(s[4], s[5]),
+        decode2<CB_MUL1>(s[6], s[7]));
 }
 
 // lanes (dense3.cu): lane L's words at ((w / 4) * 32 + L) * 4 + w % 4; tiles j, j + 1 by 64-bit funnel shifts
@@ -197,6 +216,7 @@ __global__ void __launch_bounds__(C::THREADS, (Lay<K2, LANES, C>::MINB)) pfd_ker
     using L = Lay<K2, LANES, C>;
     constexpr int BM = C::BM, KS = C::KS, NST = C::NST, CPR = C::CPR, LDA = C::LDA, MT = C::MT, NT = C::NT;
     constexpr int TW = L::TW;
+    constexpr bool FAST_4X2 = (!LANES && (K2 == 10 || K2 == 12) && BM == 128 && C::WM == 4 && C::WN == 2 && KS == 2 && NST == 2);
     extern __shared__ __align__(128) unsigned char smem[];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int wm = warp / C::WN, wn = warp % C::WN;
@@ -212,6 +232,194 @@ __global__ void __launch_bounds__(C::THREADS, (Lay<K2, LANES, C>::MINB)) pfd_ker
     const uint32_t* Tb = a.T + (size_t)pn * a.stride_nb;
     const half* xh = static_cast<const half*>(a.xh);
     unsigned char* bdec = smem + L::RING;
+
+    if constexpr (FAST_4X2) {
+        qmm_frag::grid_launch();
+        int lword, loff;
+        lane_start<K2>(lane, lword, loff);
+        const int w1_idx = (lword + 1 >= TW) ? (lword + 1 - TW) : (lword + 1);
+        const int w2_idx = (lword + 2 >= TW) ? (lword + 2 - TW) : (lword + 2);
+
+        constexpr int A_ITERS = (BM * CPR) / C::THREADS;
+        const half* a_src[A_ITERS];
+        uint32_t a_dst[A_ITERS];
+        bool a_ok[A_ITERS];
+#pragma unroll
+        for (int u = 0; u < A_ITERS; ++u) {
+            const int i = threadIdx.x + u * C::THREADS;
+            const int r = i / CPR, c = i % CPR;
+            a_ok[u] = m0 + r < M;
+            a_src[u] = xh + (size_t)(a_ok[u] ? m0 + r : 0) * K + c * 8;
+            a_dst[u] = (uint32_t)(r * LDA + swz<CPR>(r, c) * 8);
+        }
+        constexpr int W_TOTAL = KS * 8 * K2; // 160 (K2=10) or 192 (K2=12) <= 256
+        const bool w_live = threadIdx.x < W_TOTAL;
+        const uint32_t* w_src = Tb;
+        uint32_t w_dst = 0;
+        if (w_live) {
+            const int kk = threadIdx.x / (8 * K2), q = threadIdx.x % (8 * K2);
+            w_src = Tb + (size_t)kk * a.stride_k + q * 4;
+            w_dst = (uint32_t)(kk * 8 * TW + q * 4);
+        }
+        const size_t w_stride = (size_t)KS * a.stride_k;
+        auto load_a_f = [&](int s) {
+            half* A = reinterpret_cast<half*>(smem + (s % NST) * L::STAGE);
+            const int k0 = s * KS * 16;
+#pragma unroll
+            for (int u = 0; u < A_ITERS; ++u) {
+                if (a_ok[u]) cp_async16_l2(A + a_dst[u], a_src[u] + k0);
+                else cp_async16(A + a_dst[u], a_src[u] + k0, false);
+            }
+        };
+        auto load_w_f = [&](int s, int slot) {
+            uint32_t* W = reinterpret_cast<uint32_t*>(smem + slot * L::STAGE + L::A_BYTES);
+            if (w_live) cp_async16_l2(W + w_dst, w_src + (size_t)s * w_stride);
+        };
+        auto words_of_f = [&](int slot) {
+            return reinterpret_cast<const uint32_t*>(smem + slot * L::STAGE + L::A_BYTES);
+        };
+        auto bbuf_f = [&](int b) { return reinterpret_cast<uint4*>(bdec + b * L::BBUF); };
+
+        float acc[MT][2 * NT][4];
+#pragma unroll
+        for (int i = 0; i < MT; ++i)
+#pragma unroll
+            for (int j = 0; j < 2 * NT; ++j)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) acc[i][j][c] = 0.f;
+
+        load_w_f(0, NST - 1);
+        cp_commit();
+        qmm_frag::grid_wait(); // overlap W(0) cp.async with upstream rot_in
+#pragma unroll
+        for (int s = 0; s < NST - 1; ++s) {
+            if (s < S) load_a_f(s);
+            if (s + 1 < S) load_w_f(s + 1, s);
+            cp_commit();
+        }
+        cp_wait<NST - 1>();
+        bar_sync();
+        {
+            const uint32_t* W0 = words_of_f(NST - 1);
+            uint4* D0 = bbuf_f(0);
+#pragma unroll
+            for (int i = 0; i < L::TPW; ++i) {
+                const int ti = warp * L::TPW + i;
+                D0[ti * 32 + lane] = frag_strips_hoisted<K2>(W0 + ti * TW, lword, w1_idx, w2_idx, loff);
+            }
+        }
+#pragma unroll 1
+        for (int s = 0; s < S; ++s) {
+            cp_wait<NST - 2>();
+            bar_sync();
+            {
+                const int f = s + NST - 1;
+                if (f < S) load_a_f(f);
+                if (f + 1 < S) load_w_f(f + 1, f % NST);
+                cp_commit();
+            }
+            const half* A = reinterpret_cast<const half*>(smem + (s % NST) * L::STAGE);
+            const uint4* D = bbuf_f(s & 1);
+            const uint32_t* Wnext = words_of_f(s % NST);
+            uint4* Dnext = bbuf_f((s + 1) & 1);
+#pragma unroll
+            for (int kk = 0; kk < KS; ++kk) {
+                uint32_t af[MT][4];
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    const int r = (wm * MT + mt) * 16 + (lane & 15);
+                    ldmatrix4(af[mt], A + r * LDA + swz<CPR>(r, 2 * kk + (lane >> 4)) * 8);
+                }
+                uint4 dec_f;
+                if (s + 1 < S) {
+                    const int ti = warp * L::TPW + kk;
+                    dec_f = frag_strips_hoisted<K2>(Wnext + ti * TW, lword, w1_idx, w2_idx, loff);
+                }
+#pragma unroll
+                for (int nt = 0; nt < NT; ++nt) {
+                    const uint4 bb = D[(kk * 8 + wn * NT + nt) * 32 + lane];
+                    const uint32_t b0[2] = {bb.x, bb.y}, b1[2] = {bb.z, bb.w};
+#pragma unroll
+                    for (int mt = 0; mt < MT; ++mt) {
+                        mma16816(acc[mt][2 * nt], af[mt], b0);
+                        mma16816(acc[mt][2 * nt + 1], af[mt], b1);
+                    }
+                }
+                if (s + 1 < S) {
+                    const int ti = warp * L::TPW + kk;
+                    Dnext[ti * 32 + lane] = dec_f;
+                }
+            }
+        }
+        cp_wait<0>();
+        bar_sync();
+
+        // All-warp parallel FP32 FWHT128 epilogue (64 rows/round across 8 warps, 33,792 B <= 37,888 B SMEM).
+        constexpr int ES = 132;
+        float* E = reinterpret_cast<float*>(smem);
+        const int col_n = pn * 128 + 4 * lane;
+        const uint2 sv2 = *reinterpret_cast<const uint2*>(static_cast<const half*>(a.svh) + col_n);
+        const half* hsv = reinterpret_cast<const half*>(&sv2);
+        float fsv[4], fbb[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) fsv[j] = __half2float(hsv[j]) * HAD_SCALE;
+        const bool has_bias = a.bias != nullptr;
+        if (has_bias) {
+            const uint2 b2 = *reinterpret_cast<const uint2*>(static_cast<const half*>(a.bias) + col_n);
+            const half* hbb = reinterpret_cast<const half*>(&b2);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) fbb[j] = __half2float(hbb[j]);
+        }
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+            if (mt > 0) bar_sync();
+#pragma unroll
+            for (int j = 0; j < 2 * NT; ++j) {
+                const int col = 16 * (wn * NT + (j >> 1)) + 8 * (j & 1) + 2 * t;
+                const int r0 = wm * 16 + g, r1 = r0 + 8;
+                *reinterpret_cast<float2*>(E + r0 * ES + col) = make_float2(acc[mt][j][0], acc[mt][j][1]);
+                *reinterpret_cast<float2*>(E + r1 * ES + col) = make_float2(acc[mt][j][2], acc[mt][j][3]);
+            }
+            bar_sync();
+            for (int rr = warp; rr < C::WM * 16; rr += C::NW) {
+                const int r_wm = rr >> 4, r_in = rr & 15;
+                const long long grow = m0 + (r_wm * MT + mt) * 16 + r_in;
+                if (grow < M) {
+                    const float4 e4 = *reinterpret_cast<const float4*>(E + rr * ES + 4 * lane);
+                    float v[4] = {e4.x, e4.y, e4.z, e4.w};
+                    fwht128(v, lane);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) v[j] = has_bias ? __fmaf_rn(v[j], fsv[j], fbb[j]) : __fmul_rn(v[j], fsv[j]);
+                    const long long at = grow * a.o_stride + col_n;
+                    if (a.out_type == OUT_BF16) {
+                        __nv_bfloat162 b0 = __floats2bfloat162_rn(v[0], v[1]);
+                        __nv_bfloat162 b1 = __floats2bfloat162_rn(v[2], v[3]);
+                        uint2 u;
+                        u.x = *reinterpret_cast<uint32_t*>(&b0);
+                        u.y = *reinterpret_cast<uint32_t*>(&b1);
+                        *reinterpret_cast<uint2*>(static_cast<__nv_bfloat16*>(a.out) + at) = u;
+                    } else if (a.out_type == OUT_F32) {
+                        *reinterpret_cast<float4*>(static_cast<float*>(a.out) + at) = make_float4(v[0], v[1], v[2], v[3]);
+                    } else if (a.out_type == OUT_Q16_I32) {
+                        int4 q;
+                        q.x = __float2int_rn(fminf(fmaxf(v[0] * 65536.0f, -2.0e8f), 2.0e8f));
+                        q.y = __float2int_rn(fminf(fmaxf(v[1] * 65536.0f, -2.0e8f), 2.0e8f));
+                        q.z = __float2int_rn(fminf(fmaxf(v[2] * 65536.0f, -2.0e8f), 2.0e8f));
+                        q.w = __float2int_rn(fminf(fmaxf(v[3] * 65536.0f, -2.0e8f), 2.0e8f));
+                        *reinterpret_cast<int4*>(static_cast<int*>(a.out) + at) = q;
+                    } else {
+                        half2 h0 = __floats2half2_rn(v[0], v[1]);
+                        half2 h1 = __floats2half2_rn(v[2], v[3]);
+                        uint2 u;
+                        u.x = *reinterpret_cast<uint32_t*>(&h0);
+                        u.y = *reinterpret_cast<uint32_t*>(&h1);
+                        *reinterpret_cast<uint2*>(static_cast<half*>(a.out) + at) = u;
+                    }
+                }
+            }
+        }
+        return;
+    }
 
     // stage s's xh rows into ring slot s % NST (rows >= M: zero-filled, never stored)
     auto load_a = [&](int s) {

@@ -61,6 +61,10 @@ __device__ __forceinline__ void linear_wc_body(const WcArgs& a) {
     const half* xh = static_cast<const half*>(a.xh);
     const int col0 = nb * 128, mg = grp * RG, rows = imin(RG, M - mg);
     const int S = nks / KS;
+    int lword, loff;
+    lane_start<K2>(lane, lword, loff);
+    const int w1_idx = (lword + 1 >= TW) ? (lword + 1 - TW) : (lword + 1);
+    const int w2_idx = (LW > 2) ? ((lword + 2 >= TW) ? (lword + 2 - TW) : (lword + 2)) : 0;
 
     // stage s: k steps s KS .. s KS + KS - 1 of the split into ring slot s % NS; always one commit group
     auto issue = [&](int s) {
@@ -105,9 +109,15 @@ __device__ __forceinline__ void linear_wc_body(const WcArgs& a) {
         uint32_t b[KS][2][2];
 #pragma unroll
         for (int ks = 0; ks < KS; ++ks) {
-            uint32_t w[LW];
-            sh_lane_words<K2>(raw + ks * Lay::RAW + warp * TW, lane, w);
-            decode_lane<K2, CB>(w, lane, b[ks][0], b[ks][1]);
+            const uint32_t* tj = raw + ks * Lay::RAW + warp * TW;
+            if constexpr (K2 == 10 || K2 == 12) {
+                const uint32_t w[3] = {tj[lword], tj[w1_idx], tj[w2_idx]};
+                decode_lane_mul1_hoisted<K2>(w, loff, b[ks][0], b[ks][1]);
+            } else {
+                uint32_t w[LW];
+                sh_lane_words<K2>(tj, lane, w);
+                decode_lane<K2, CB>(w, lane, b[ks][0], b[ks][1]);
+            }
         }
 #pragma unroll
         for (int ks = 0; ks < KS; ++ks)
@@ -214,6 +224,6 @@ __device__ __forceinline__ void linear_wc_body(const WcArgs& a) {
     TF_EXL3_WC(K2, 2, 2, false, 0) TF_EXL3_WC(K2, 2, 4, false, 0) TF_EXL3_WC(K2, 4, 2, false, 0)            \
     TF_EXL3_WC(K2, 4, 4, false, 0) TF_EXL3_WC(K2, 2, 2, true, 1) TF_EXL3_WC(K2, 2, 4, true, 1)              \
     TF_EXL3_WC(K2, 4, 2, true, 1) TF_EXL3_WC(K2, 4, 4, true, 1)
-TF_EXL3_WC_K2(8) TF_EXL3_WC_K2(12)
+TF_EXL3_WC_K2(8) TF_EXL3_WC_K2(10) TF_EXL3_WC_K2(12)
 #undef TF_EXL3_WC_K2
 #undef TF_EXL3_WC

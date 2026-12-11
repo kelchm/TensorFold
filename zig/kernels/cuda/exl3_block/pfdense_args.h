@@ -32,8 +32,9 @@ struct Args {
     X(4, 64, 1, 4, 2, 4)   \
     X(5, 128, 2, 4, 2, 2)  \
     X(6, 32, 1, 4, 2, 4)   \
-    X(7, 256, 4, 2, 2, 3)
-#define DSV41_PFD_NCFG 8
+    X(7, 256, 4, 2, 2, 3)  \
+    X(8, 128, 4, 2, 2, 2)
+#define DSV41_PFD_NCFG 9
 
 // (BM, WM, WN, KS, NST) of configuration id, or all zeros
 inline void cfg_of(int id, int (&o)[5]) {

@@ -72,13 +72,38 @@ __device__ __forceinline__ void store4(void* p, int dtype, size_t i, const float
 // The finished outputs of one row's 128 columns from their fp32 sums (4 a lane): H / sqrt(128), * svh, + bias.
 __device__ __forceinline__ void finish(float (&v)[4], int lane, const half* svh, const half* bias, int col) {
     fwht128(v, lane);
+    const uint2 sv2 = *reinterpret_cast<const uint2*>(svh + col);
+    const half* hsv = reinterpret_cast<const half*>(&sv2);
+    if (bias) {
+        const uint2 b2 = *reinterpret_cast<const uint2*>(bias + col);
+        const half* hbb = reinterpret_cast<const half*>(&b2);
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        v[j] = v[j] * HAD_SCALE * __half2float(__ldg(svh + col + j));
-        // Speculative loads must have a valid address even when the split-K result has no bias.
-        const half bv = __ldg((bias ? bias : svh) + col + j);
-        if (bias) v[j] += __half2float(bv);
+        for (int j = 0; j < 4; ++j) v[j] = v[j] * HAD_SCALE * __half2float(hsv[j]) + __half2float(hbb[j]);
+    } else {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] = v[j] * HAD_SCALE * __half2float(hsv[j]);
     }
+}
+
+__device__ __forceinline__ uint4 ld_cs_u4(const uint4* p) {
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+
+template <int K2>
+__device__ __forceinline__ void decode_lane_mul1_hoisted(const uint32_t (&w)[3], int offset, uint32_t (&b0)[2], uint32_t (&b1)[2]) {
+    const uint32_t hi = __funnelshift_l(w[1], w[0], offset);
+    const uint32_t mid = __funnelshift_l(w[2], w[1], offset);
+    const uint32_t lo = w[2] << offset;
+    uint32_t s[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) s[j] = window16(hi, mid, lo, stream_end<K2>(j) - stream_end<K2>(0));
+    b0[0] = decode2<CB_MUL1>(s[0], s[1]);
+    b0[1] = decode2<CB_MUL1>(s[2], s[3]);
+    b1[0] = decode2<CB_MUL1>(s[4], s[5]);
+    b1[1] = decode2<CB_MUL1>(s[6], s[7]);
 }
 
 // A k step's words for one lane: the step is 8 tiles back to back, each lane takes the same slice of every tile.
@@ -145,9 +170,11 @@ extern "C" __global__ void __launch_bounds__(128) tf_exl3_rot_group(RotGroupArgs
 template <int K2, int CB, int WK>
 __device__ __forceinline__ void linear_body(const LinearArgs& a, int bid) {
     constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
-    constexpr bool PF = K2 <= 12;                             // the next k step's words load while this one decodes
+    constexpr bool VEC_MUL1 = (CB == CB_MUL1 && (K2 == 10 || K2 == 12));
+    constexpr bool PF = !VEC_MUL1 && (K2 <= 12);              // the next k step's words load while this one decodes
     constexpr int SR = 8 * LW;
-    extern __shared__ __align__(16) float red[];              // WK * RH * 128 floats
+    extern __shared__ __align__(16) unsigned char smem_raw[]; // red[WK * RH * 128] floats (aliased with wsh for VEC_MUL1)
+    float* red = reinterpret_cast<float*>(smem_raw);
     __shared__ int last;
     const int M = a.m, K = a.k, N = a.n, SK = a.sk, NB = N >> 7;
     const size_t y_stride = a.o_stride > 0 ? (size_t)a.o_stride : (size_t)N;
@@ -160,11 +187,21 @@ __device__ __forceinline__ void linear_body(const LinearArgs& a, int bid) {
     const uint32_t* tiles = a.t + nb * a.stride_nb;
     const int col0 = nb * 128;
 
-    // (prefetching the first k steps to L2 before the wait measured a millisecond slower a token on GB10)
-    pdl_wait();
+    if constexpr (!VEC_MUL1) {
+        // (prefetching the first k steps to L2 before the wait measured a millisecond slower a token on GB10)
+        pdl_wait();
+    }
+
+    int lword = 0, loff = 0, w1_idx = 0, w2_idx = 0;
+    if constexpr (VEC_MUL1) {
+        lane_start<K2>(lane, lword, loff);
+        w1_idx = (lword + 1 >= TW) ? (lword + 1 - TW) : (lword + 1);
+        w2_idx = (lword + 2 >= TW) ? (lword + 2 - TW) : (lword + 2);
+    }
 
     for (int m0 = 0, pass = 0; m0 < M; m0 += 16, ++pass) {
         const int R = imin(16, M - m0);
+        const bool has_hi = R > 8;
 
         float acc[8][2][4];
 #pragma unroll
@@ -175,40 +212,89 @@ __device__ __forceinline__ void linear_body(const LinearArgs& a, int bid) {
                 for (int c = 0; c < 4; ++c) acc[i][h][c] = 0.f;
 
         // the walk's rows for the mma, clamped so rows past the pass read inside the buffer (their outputs are dropped)
-        const int r0 = m0 + (g < R ? g : R - 1), r1 = m0 + (g + 8 < R ? g + 8 : R - 1);
+        const int r0 = m0 + (g < R ? g : R - 1), r1 = has_hi ? (m0 + (g + 8 < R ? g + 8 : R - 1)) : r0;
         const half* x0 = static_cast<const half*>(a.xh) + (size_t)r0 * K;
         const half* x1 = static_cast<const half*>(a.xh) + (size_t)r1 * K;
         const uint32_t* tile = tiles + (size_t)kt0 * a.stride_k;
-        uint32_t cur[PF ? SR : 1], nxt[PF ? SR : 1];
-        if constexpr (PF) load_step<K2>(tile, lane, cur);     // the weights do not wait for the previous kernel
 
-        // x's fragments of k step kt: rows g (and g + 8): [0] [2] k 2t.., 2t + 8..; [1] [3] the same of row g + 8
-        auto load_x = [&](int kt, uint32_t (&u)[4]) {
-            u[0] = __ldg(reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t));
-            u[2] = __ldg(reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t + 8));
-            u[1] = __ldg(reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t));
-            u[3] = __ldg(reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t + 8));
-        };
+        if constexpr (VEC_MUL1) {
+            constexpr int STEP_U4 = 8 * TW / 4; // 80 for K2=10, 96 for K2=12
+            uint32_t* wsh = reinterpret_cast<uint32_t*>(smem_raw) + warp * (8 * TW);
+            uint4 nx0 = make_uint4(0u, 0u, 0u, 0u), nx1 = make_uint4(0u, 0u, 0u, 0u), nx2 = make_uint4(0u, 0u, 0u, 0u);
+            auto load1 = [&](int i) {
+                const uint4* s0 = reinterpret_cast<const uint4*>(tile + (size_t)i * a.stride_k);
+                nx0 = ld_cs_u4(s0 + lane);
+                nx1 = ld_cs_u4(s0 + 32 + lane);
+                if constexpr (STEP_U4 == 96) {
+                    nx2 = ld_cs_u4(s0 + 64 + lane);
+                } else {
+                    if (lane < STEP_U4 - 64) nx2 = ld_cs_u4(s0 + 64 + lane);
+                }
+            };
+            if (per_warp > 0) load1(0); // overlaps with rot_in on pass 0 before pdl_wait()
+            if (pass == 0) pdl_wait();
 #pragma unroll 1
-        for (int i = 0; i < per_warp; ++i) {
-            uint32_t u[4];
-            load_x(kt0 + i, u);
-            if constexpr (PF) {
-                if (i + 1 < per_warp) load_step<K2>(tile + (size_t)(i + 1) * a.stride_k, lane, nxt);
-            }
+            for (int i = 0; i < per_warp; ++i) {
+                uint4* dst = reinterpret_cast<uint4*>(wsh);
+                dst[lane] = nx0;
+                dst[32 + lane] = nx1;
+                if constexpr (STEP_U4 == 96) {
+                    dst[64 + lane] = nx2;
+                } else {
+                    if (lane < STEP_U4 - 64) dst[64 + lane] = nx2;
+                }
+                if (i + 1 < per_warp) load1(i + 1);
+                __syncwarp();
+                const int k = (kt0 + i) * 16 + 2 * t;
+                const uint32_t u[4] = {
+                    __ldg(reinterpret_cast<const uint32_t*>(x0 + k)),
+                    has_hi ? __ldg(reinterpret_cast<const uint32_t*>(x1 + k)) : 0u,
+                    __ldg(reinterpret_cast<const uint32_t*>(x0 + k + 8)),
+                    has_hi ? __ldg(reinterpret_cast<const uint32_t*>(x1 + k + 8)) : 0u,
+                };
 #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                uint32_t w[LW];
-                if constexpr (PF) step_lane_words<K2>(cur, j, w);
-                else ldg_lane_words<K2>(tile + (size_t)i * a.stride_k + j * TW, lane, w);
-                uint32_t b0[2], b1[2];
-                decode_lane<K2, CB>(w, lane, b0, b1);
-                mma16816(acc[j][0], u, b0);
-                mma16816(acc[j][1], u, b1);
+                for (int j = 0; j < 8; ++j) {
+                    const uint32_t* tj = wsh + j * TW;
+                    const uint32_t w[3] = {tj[lword], tj[w1_idx], tj[w2_idx]};
+                    uint32_t b0[2], b1[2];
+                    decode_lane_mul1_hoisted<K2>(w, loff, b0, b1);
+                    mma16816(acc[j][0], u, b0);
+                    mma16816(acc[j][1], u, b1);
+                }
+                __syncwarp();
             }
-            if constexpr (PF) {
+        } else {
+            uint32_t cur[PF ? SR : 1], nxt[PF ? SR : 1];
+            if constexpr (PF) load_step<K2>(tile, lane, cur);     // the weights do not wait for the previous kernel
+
+            // x's fragments of k step kt: rows g (and g + 8): [0] [2] k 2t.., 2t + 8..; [1] [3] the same of row g + 8
+            auto load_x = [&](int kt, uint32_t (&u)[4]) {
+                u[0] = __ldg(reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t));
+                u[2] = __ldg(reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t + 8));
+                u[1] = __ldg(reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t));
+                u[3] = __ldg(reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t + 8));
+            };
+#pragma unroll 1
+            for (int i = 0; i < per_warp; ++i) {
+                uint32_t u[4];
+                load_x(kt0 + i, u);
+                if constexpr (PF) {
+                    if (i + 1 < per_warp) load_step<K2>(tile + (size_t)(i + 1) * a.stride_k, lane, nxt);
+                }
 #pragma unroll
-                for (int q = 0; q < SR; ++q) cur[q] = nxt[q];
+                for (int j = 0; j < 8; ++j) {
+                    uint32_t w[LW];
+                    if constexpr (PF) step_lane_words<K2>(cur, j, w);
+                    else ldg_lane_words<K2>(tile + (size_t)i * a.stride_k + j * TW, lane, w);
+                    uint32_t b0[2], b1[2];
+                    decode_lane<K2, CB>(w, lane, b0, b1);
+                    mma16816(acc[j][0], u, b0);
+                    mma16816(acc[j][1], u, b1);
+                }
+                if constexpr (PF) {
+#pragma unroll
+                    for (int q = 0; q < SR; ++q) cur[q] = nxt[q];
+                }
             }
         }
 
@@ -431,10 +517,11 @@ __device__ __forceinline__ void linear_mpg_body(LinearArgs a) {
 #include "exl3_linear_wc.cuh"
 
 // One extern "C" kernel per instantiation: the fatbin carries __global__ functions, the host resolves them by name.
-#define TF_EXL3_LINEAR(K2, CB, WK)                                                       \
-    extern "C" __global__ void __launch_bounds__((WK) * 32)                              \
-        tf_exl3_linear_##K2##_##CB##_##WK(tf_exl3::LinearArgs a) {                       \
-        tf_exl3::linear_body<K2, CB, WK>(a, blockIdx.x);                                 \
+#define TF_EXL3_LINEAR(K2, CB, WK)                                                                               \
+    extern "C" __global__ void __launch_bounds__((WK) * 32,                                                      \
+        ((CB) == 2 && ((K2) == 10 || (K2) == 12)) ? ((WK) == 4 ? 4 : ((WK) == 8 ? 2 : 1)) : 1)                   \
+        tf_exl3_linear_##K2##_##CB##_##WK(tf_exl3::LinearArgs a) {                                               \
+        tf_exl3::linear_body<K2, CB, WK>(a, blockIdx.x);                                                         \
     }
 
 // Every width the format serves (linear.cu TF_EXL3_ALL plus 4.5-6.5): whole bits, all codebooks; 7.5 is not a width.
@@ -475,19 +562,19 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_group_8_2_8(tf_exl3::G
     const int b = blockIdx.x, i = group_member(g, b);
     tf_exl3::linear_body<8, 2, 8>(g.l[i], b - (i ? g.ends[i - 1] : 0));
 }
-extern "C" __global__ void __launch_bounds__(128) tf_exl3_group_10_2_4(tf_exl3::GroupArgs g) {
+extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_group_10_2_4(tf_exl3::GroupArgs g) {
     const int b = blockIdx.x, i = group_member(g, b);
     tf_exl3::linear_body<10, 2, 4>(g.l[i], b - (i ? g.ends[i - 1] : 0));
 }
-extern "C" __global__ void __launch_bounds__(256) tf_exl3_group_10_2_8(tf_exl3::GroupArgs g) {
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_group_10_2_8(tf_exl3::GroupArgs g) {
     const int b = blockIdx.x, i = group_member(g, b);
     tf_exl3::linear_body<10, 2, 8>(g.l[i], b - (i ? g.ends[i - 1] : 0));
 }
-extern "C" __global__ void __launch_bounds__(128) tf_exl3_group_12_2_4(tf_exl3::GroupArgs g) {
+extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_group_12_2_4(tf_exl3::GroupArgs g) {
     const int b = blockIdx.x, i = group_member(g, b);
     tf_exl3::linear_body<12, 2, 4>(g.l[i], b - (i ? g.ends[i - 1] : 0));
 }
-extern "C" __global__ void __launch_bounds__(256) tf_exl3_group_12_2_8(tf_exl3::GroupArgs g) {
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_group_12_2_8(tf_exl3::GroupArgs g) {
     const int b = blockIdx.x, i = group_member(g, b);
     tf_exl3::linear_body<12, 2, 8>(g.l[i], b - (i ? g.ends[i - 1] : 0));
 }

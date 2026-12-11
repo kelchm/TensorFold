@@ -273,8 +273,8 @@ pub const Experts = struct {
         const is_mul1 = l.codebook == .mul1;
         // Dedicated quant-path split-K cutoffs:
         // - mcg (2.33bpw, K2=4/6): keep original rows>=9 cutoff (C=1 rows<=8 bit-identical).
-        // - mul1 (2.5bpw, K2=5): 2-step bundled load hits 239-242 GB/s at sk=1 from rows>=3, eliminating 4x sc.z split-K traffic.
-        const g_sk_cut: usize = if (is_mul1) 3 else 9;
+        // - mul1 (2.5bpw, K2=5): 2-step bundled load hits peak bandwidth at sk=1 from rows>=2, eliminating 4x sc.z split-K traffic.
+        const g_sk_cut: usize = if (is_mul1) 2 else 9;
         const g_sk: u32 = if (e.gateup_sk_env != 0 and e.gateup_sk_env <= plan_g_sk and d % (16 * e.gateup_sk_env * 4) == 0)
             e.gateup_sk_env
         else if (rows >= g_sk_cut and d % (16 * 4) == 0)
@@ -480,8 +480,8 @@ pub const Experts = struct {
         const is_mul1 = l.codebook == .mul1;
         // Dedicated quant-path split-K cutoffs:
         // - mcg (2.33bpw, K2=4/6): keep original rows>=9 cutoff (C=1 rows<=8 bit-identical).
-        // - mul1 (2.5bpw, K2=5): 2-step bundled load hits 239-242 GB/s at sk=1 from rows>=3, eliminating 4x sc.z split-K traffic.
-        const g_sk_cut: usize = if (is_mul1) 3 else 9;
+        // - mul1 (2.5bpw, K2=5): 2-step bundled load hits peak bandwidth at sk=1 from rows>=2, eliminating 4x sc.z split-K traffic.
+        const g_sk_cut: usize = if (is_mul1) 2 else 9;
         const g_sk: u32 = if (e.gateup_sk_env != 0 and e.gateup_sk_env <= plan_g_sk and d % (16 * e.gateup_sk_env * 4) == 0)
             e.gateup_sk_env
         else if (rows >= g_sk_cut and d % (16 * 4) == 0)
