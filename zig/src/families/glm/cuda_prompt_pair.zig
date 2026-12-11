@@ -68,20 +68,23 @@ pub fn piecesOf(e: *const Engine, b: *const fw.Buffers) ?*const fw.Pieces {
     return if (b == &p.bp) &p.pieces else null;
 }
 
-/// Balanced first-chunk size for a final pair4096 step with `rem = len - start` in `(solo_rows, pair4096_rows]`.
-/// Keeps `ra` and `rb = rem - ra` balanced (128-aligned) while respecting `min_rows`, `world`, and `dflash.WIN`.
+/// Balanced first-chunk size for a final pair4096 step with `rem = len - start` in `[prefill_rows + 256, pair4096_rows]`.
+/// Keeps `ra` and `rb = rem - ra` balanced (128-aligned when possible) while respecting `world` and `dflash.WIN`.
 fn tailPairRa(start: usize, len: usize, ra_max: usize, world: usize, has_drafter: bool) ?usize {
     if (len <= start) return null;
     const rem = len - start;
-    if (rem <= ra_max or rem > 2 * ra_max) return null;
+    const min_ra_tail: usize = 256;
+    if (rem < fw.prefill_rows + min_ra_tail or rem > 2 * ra_max) return null;
     const min_rb = @max(@max(min_rows, world), if (has_drafter) @as(usize, @intCast(dflash.WIN)) else 0);
-    if (rem < min_rb + min_rows) return null;
+    if (rem < min_rb + min_ra_tail) return null;
     const max_ra = @min(ra_max, rem - min_rb);
-    const min_ra = @max(min_rows, rem -| ra_max);
+    const min_ra = @max(@max(min_ra_tail, world), rem -| ra_max);
     if (min_ra > max_ra) return null;
     const half_aligned = ((rem / 2) / 128) * 128;
-    const ra = std.math.clamp(half_aligned, min_ra, max_ra);
-    if (ra < min_rows or ra > ra_max or rem - ra < min_rb or rem - ra > ra_max) return null;
+    const clamped = std.math.clamp(half_aligned, min_ra, max_ra);
+    const aligned = (clamped / 128) * 128;
+    const ra = if (aligned >= min_ra) aligned else clamped;
+    if (ra < min_ra_tail or ra > ra_max or rem - ra < min_rb or rem - ra > ra_max) return null;
     return ra;
 }
 
@@ -125,12 +128,14 @@ pub fn pairedAt(e: *const Engine, start: usize, len: usize, from: ?engine.Resume
 
 /// Engine.prefillChunk of two chunks (`part`: both, then the next id): one pass, then each chunk's MTP rows and commit.
 pub fn prefill(e: *Engine, part: []const u32, start: usize, len: usize, step_rows: usize, cancel: ?engine.Cancel, marks: ?engine.Marks, split: bool) !?u32 {
-    const ra: usize = if (step_rows > fw.solo_rows)
+    const no_img = if (e.images) |v| v.rowCount() == 0 else true;
+    const use_tail = step_rows > fw.solo_rows or (no_img and len - start <= fw.solo_rows and e.bp.rows >= fw.solo_rows and e.cur.st.ring_rows >= fw.pair4096_rows);
+    const ra: usize = if (use_tail)
         (tailPairRa(start, len, fw.solo_rows, e.share.world, e.drafter != null) orelse fw.solo_rows)
     else
         fw.prefill_rows;
     if (len <= start + ra or ra > e.bp.rows) return error.BadChunk;
-    const rb_max: usize = if (step_rows > fw.solo_rows) fw.solo_rows else fw.prefill_rows;
+    const rb_max: usize = if (use_tail) fw.solo_rows else fw.prefill_rows;
     const rb: usize = @min(len - start - ra, rb_max);
     const pair = if (e.pair) |*p| p else return error.BadChunk;
     const keep_from = len -| @as(usize, @intCast(dflash.WIN));

@@ -6,6 +6,8 @@ pub const Rules = struct {
     planned: bool = false,
     /// A planned family's own zero-anchored chunk rows, its starts when a request names none (0: none).
     grid: u32 = 0,
+    /// Optional coarser grid for prompt_interior checkpoints (0: use `grid`). Keeps TP=2 pair4096 boundaries intact.
+    interior_grid: u32 = 0,
     /// A mark other than the history's is kept only this far from every other mark and the resume point.
     min_gap: u32 = 256,
     /// Shorter prompts keep only the history's mark, at a chunk end (`chunk`); a planned family's marks add no call.

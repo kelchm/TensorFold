@@ -600,7 +600,7 @@ pub const Pfdense = struct {
 
     fn launchPreRotFp8(p: *const Pfdense, s: Stream, w: Weight, m: usize, y: u64, out_type: c_int, o_stride: usize, x8: u64, xsc: u64, pdl: bool) !void {
         if (!supports(w) or m == 0 or x8 == 0 or xsc == 0) return error.Exl3Shape;
-        const use_256 = pfdFp8_256On() and w.k >= 4096 and ((m >= 3072 and w.n >= 4096) or (m >= 2048 and w.n >= 6144));
+        const use_256 = pfdFp8_256On() and w.k >= 4096 and ((m >= 3072 and w.n >= 1024) or (m >= 2048 and w.n >= 6144));
         const fn_k = if (use_256)
             (if (w.halves == 10) p.fn_fp8_256_k10 else p.fn_fp8_256_k12)
         else

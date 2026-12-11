@@ -550,8 +550,11 @@ __device__ __forceinline__ void hc_post_partial_r16_mma_body(
   const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
   const int64_t wide = S * d;
   const int q_t = t >> 4, c_t = t & 15;
-  __shared__ __align__(16) __nv_bfloat16 x_tile[S][R][128];
-  __shared__ __align__(16) __nv_bfloat16 w_tile[24][128];
+  __shared__ __align__(16) union {
+    __nv_bfloat16 x_tile[S][R][128];
+    float red_out[S][R][24];
+  } su;
+  __shared__ __align__(16) __nv_bfloat16 w_tile[S][24][128];
   float ss_acc[S] = {};
   const int ws = warp >> 1, wk = warp & 1;
   float acc[3][4] = {};
@@ -653,53 +656,50 @@ __device__ __forceinline__ void hc_post_partial_r16_mma_body(
           ss_acc[s] = __fmaf_rn(f, f, ss_acc[s]);
         }
         *reinterpret_cast<uint4*>(xout + r * wide + s * d + c) = ou;
-        *reinterpret_cast<uint4*>(x_tile[s][q_t] + ((c_t ^ (q_t & 7)) * 8)) = ou;
+        *reinterpret_cast<uint4*>(su.x_tile[s][q_t] + ((c_t ^ (q_t & 7)) * 8)) = ou;
       }
     } else {
       uint4 z = make_uint4(0, 0, 0, 0);
 #pragma unroll
       for (int s = 0; s < S; ++s)
-        *reinterpret_cast<uint4*>(x_tile[s][q_t] + ((c_t ^ (q_t & 7)) * 8)) = z;
+        *reinterpret_cast<uint4*>(su.x_tile[s][q_t] + ((c_t ^ (q_t & 7)) * 8)) = z;
+    }
+    {
+      const int64_t b = ws * 4 + by;
+      const int64_t base = b * KB + step * 128;
+      const int lt = t & 63;
+      const int wr0 = lt >> 4, wc = lt & 15;
+#pragma unroll
+      for (int i = 0; i < 6; ++i) {
+        const int wr = i * 4 + wr0;
+        *reinterpret_cast<uint4*>(w_tile[ws][wr] + ((wc ^ (wr & 7)) * 8)) =
+            __ldg(reinterpret_cast<const uint4*>(fn + static_cast<int64_t>(wr) * wide + base + wc * 8));
+      }
     }
     __syncthreads();
-    for (int s = 0; s < S; ++s) {
-      const int64_t b = s * 4 + by;
-      const int64_t base = b * KB + step * 128;
-      {
-        const int wr = t >> 4, wc = t & 15;
-        *reinterpret_cast<uint4*>(w_tile[wr] + ((wc ^ (wr & 7)) * 8)) =
-            __ldg(reinterpret_cast<const uint4*>(fn + static_cast<int64_t>(wr) * wide + base + wc * 8));
-        if (t < 128) {
-          const int wr2 = 16 + (t >> 4);
-          *reinterpret_cast<uint4*>(w_tile[wr2] + ((wc ^ (wr2 & 7)) * 8)) =
-              __ldg(reinterpret_cast<const uint4*>(fn + static_cast<int64_t>(wr2) * wide + base + wc * 8));
+    {
+      const int k0 = wk * 64;
+#pragma unroll
+      for (int kk = 0; kk < 64; kk += 16) {
+        const int row_a = lane & 15;
+        const int ch_a = ((k0 + kk) >> 3) + (lane >> 4);
+        uint32_t a[4];
+        unsigned addr_a = static_cast<unsigned>(__cvta_generic_to_shared(&su.x_tile[ws][row_a][(ch_a ^ (row_a & 7)) * 8]));
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(addr_a));
+#pragma unroll
+        for (int nt = 0; nt < 3; ++nt) {
+          const int row_b = nt * 8 + (lane & 7);
+          const int ch_b = ((k0 + kk) >> 3) + ((lane >> 3) & 1);
+          uint32_t b2[2];
+          unsigned addr_b = static_cast<unsigned>(__cvta_generic_to_shared(&w_tile[ws][row_b][(ch_b ^ (row_b & 7)) * 8]));
+          asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                       : "=r"(b2[0]), "=r"(b2[1]) : "r"(addr_b));
+          hc_mma16816_bf16(acc[nt], a, b2);
         }
       }
-      __syncthreads();
-      if (ws == s) {
-        const int k0 = wk * 64;
-#pragma unroll
-        for (int kk = 0; kk < 64; kk += 16) {
-          const int row_a = lane & 15;
-          const int ch_a = ((k0 + kk) >> 3) + (lane >> 4);
-          uint32_t a[4];
-          unsigned addr_a = static_cast<unsigned>(__cvta_generic_to_shared(&x_tile[s][row_a][(ch_a ^ (row_a & 7)) * 8]));
-          asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                       : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(addr_a));
-#pragma unroll
-          for (int nt = 0; nt < 3; ++nt) {
-            const int row_b = nt * 8 + (lane & 7);
-            const int ch_b = ((k0 + kk) >> 3) + ((lane >> 3) & 1);
-            uint32_t b2[2];
-            unsigned addr_b = static_cast<unsigned>(__cvta_generic_to_shared(&w_tile[row_b][(ch_b ^ (row_b & 7)) * 8]));
-            asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
-                         : "=r"(b2[0]), "=r"(b2[1]) : "r"(addr_b));
-            hc_mma16816_bf16(acc[nt], a, b2);
-          }
-        }
-      }
-      __syncthreads();
     }
+    __syncthreads();
   }
   for (int s = 0; s < S; ++s) {
     float v = ss_acc[s];
@@ -708,15 +708,14 @@ __device__ __forceinline__ void hc_post_partial_r16_mma_body(
       part[((r0 + q_t) * NB + s * 4 + by) * 32 + 24] = v;
     }
   }
-  __shared__ float red_out[S][R][24];
   const int g = lane >> 2, qt = lane & 3;
   if (wk == 1) {
 #pragma unroll
     for (int nt = 0; nt < 3; ++nt) {
-      red_out[ws][g][nt * 8 + qt * 2] = acc[nt][0];
-      red_out[ws][g][nt * 8 + qt * 2 + 1] = acc[nt][1];
-      red_out[ws][g + 8][nt * 8 + qt * 2] = acc[nt][2];
-      red_out[ws][g + 8][nt * 8 + qt * 2 + 1] = acc[nt][3];
+      su.red_out[ws][g][nt * 8 + qt * 2] = acc[nt][0];
+      su.red_out[ws][g][nt * 8 + qt * 2 + 1] = acc[nt][1];
+      su.red_out[ws][g + 8][nt * 8 + qt * 2] = acc[nt][2];
+      su.red_out[ws][g + 8][nt * 8 + qt * 2 + 1] = acc[nt][3];
     }
   }
   __syncthreads();
@@ -726,13 +725,13 @@ __device__ __forceinline__ void hc_post_partial_r16_mma_body(
     for (int nt = 0; nt < 3; ++nt) {
       if (r0 + g < rows) {
         float* o0 = part + ((r0 + g) * NB + b) * 32;
-        o0[nt * 8 + qt * 2] = acc[nt][0] + red_out[ws][g][nt * 8 + qt * 2];
-        o0[nt * 8 + qt * 2 + 1] = acc[nt][1] + red_out[ws][g][nt * 8 + qt * 2 + 1];
+        o0[nt * 8 + qt * 2] = acc[nt][0] + su.red_out[ws][g][nt * 8 + qt * 2];
+        o0[nt * 8 + qt * 2 + 1] = acc[nt][1] + su.red_out[ws][g][nt * 8 + qt * 2 + 1];
       }
       if (r0 + g + 8 < rows) {
         float* o1 = part + ((r0 + g + 8) * NB + b) * 32;
-        o1[nt * 8 + qt * 2] = acc[nt][2] + red_out[ws][g + 8][nt * 8 + qt * 2];
-        o1[nt * 8 + qt * 2 + 1] = acc[nt][3] + red_out[ws][g + 8][nt * 8 + qt * 2 + 1];
+        o1[nt * 8 + qt * 2] = acc[nt][2] + su.red_out[ws][g + 8][nt * 8 + qt * 2];
+        o1[nt * 8 + qt * 2 + 1] = acc[nt][3] + su.red_out[ws][g + 8][nt * 8 + qt * 2 + 1];
       }
     }
   }

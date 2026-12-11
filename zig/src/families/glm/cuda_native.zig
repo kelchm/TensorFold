@@ -420,6 +420,19 @@ pub fn snap_min_bytes(ptr: *anyopaque) u64 {
     return snap_bytes(ptr, snap_grid);
 }
 
+/// Align optional prompt_interior marks to pair4096 (8192) on TP=2 so cold prefills don't split on odd 2048/4096 cuts.
+pub fn snap_interior_grid(target: *const engine.Engine) u32 {
+    if (std.c.getenv("TF_GLM_PAIR_MARK_ALIGN")) |v| {
+        if (v[0] == '0') return snap_grid;
+    }
+    if (target.pair != null and target.settings.pair and !target.settings.kv_shard.on and
+        target.bp.rows >= fw.solo_rows and target.cur.st.ring_rows >= fw.pair4096_rows)
+    {
+        return fw.pair4096_rows;
+    }
+    return snap_grid;
+}
+
 /// Reserve every spare page inside the admitted cache budget before requests can enter either rank.
 pub fn snap_ready(ptr: *engine.Engine, budget: u64) !u64 {
     if (ptr.snap_setup) |s| try s.run(s.ptr, budget) else try ptr.prepareSnapshots(budget);
