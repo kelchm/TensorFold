@@ -1,0 +1,35 @@
+Muse-Glimmer-1.5-30B NVFP4 + DFlash-2 on One DGX Spark with TensorFold
+Copyright 2026 MiaAI-Lab
+
+This project's own code, scripts and documentation are licensed under the Apache License, Version 2.0 (see
+LICENSE). If you redistribute this project or a modified version of it, keep this NOTICE file and state what you
+changed (Apache-2.0, section 4).
+
+This project builds on third-party work that keeps its own license:
+
+TensorFold
+  https://github.com/ashhart/TensorFold (commit 7436b454110b83aca95f830a3383b5ad81c149c8)
+  Copyright 2026 TensorFold contributors. Apache License, Version 2.0. TensorFold's NOTICE reads: "TensorFold /
+  Copyright 2026 TensorFold contributors / https://github.com/ashhart/TensorFold".
+  zig/Dockerfile builds upstream TensorFold and applies zig/patches-upstream/0001-muse-glimmer-1.5-nvfp4-dflash2-gb10.patch
+  (Apache-2.0; code modified and quoted as diff context stays under its authors' license).
+
+Muse-Glimmer-1.5-30B (NVFP4 checkpoint, optional DERISKED-NVFP4 checkpoint, and DFlash-2 assistant drafter)
+  https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4
+  https://huggingface.co/Blackfrost-Research/Muse-Glimmer-1.5-30B-DERISKED-NVFP4
+  https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant
+  Model weights are downloaded separately from Hugging Face and remain subject to their upstream model license.
+
+DeepSeek-V4.1-Flash-1214-One-DGX-Spark & GLM-5.3-Flash-EXL3-2x-DGX-Sparks-TensorFold
+  https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark
+  https://github.com/MiaAI-Lab/GLM-5.3-Flash-EXL3-2x-DGX-Sparks-TensorFold
+  Copyright 2026 MiaAI-Lab and its contributors. Apache License, Version 2.0.
+  start.sh, stop.sh, scripts/config.sh, scripts/banner.sh, scripts/prepare.sh, and README layout follow the
+  MiaAI-Lab DGX Spark TensorFold recipe format.
+
+xgrammar (v0.2.8)
+  https://github.com/mlc-ai/xgrammar
+  Apache License, Version 2.0. Built into libtfgrammar.so by zig/Dockerfile for structured output and tool calls.
+
+NVIDIA PyTorch container (nvcr.io/nvidia/pytorch:26.07-py3)
+  The image's base, under NVIDIA's container license and its components' own licenses.
