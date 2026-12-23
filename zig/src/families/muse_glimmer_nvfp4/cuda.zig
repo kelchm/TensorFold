@@ -437,17 +437,22 @@ pub fn embed(p: P) !void {
     }
 }
 
-/// Fused nonfinite flag buffer written by `w4a16_head_softcap` (lets backend skip redundant argmax on sampled rounds!).
-pub fn headNonfinite(e: dense.pass.Engine(R)) ?u64 {
-    return if (e.own.fast_decode and e.w.head.mode == .fp4 and e.w.head.npad % 128 == 0) e.own.head_nonfinite.ptr else null;
+/// Fused nonfinite flags `w4a16_head_softcap` wrote, sparing a sampled round its argmax; null past the rows they hold.
+pub fn headNonfinite(e: dense.pass.Engine(R), heads: usize) ?u64 {
+    return if (heads > 0 and heads <= decode_rows and e.own.fast_decode and e.w.head.mode == .fp4 and e.w.head.npad % 128 == 0) e.own.head_nonfinite.ptr else null;
+}
+
+/// False leaves qmmf-order weights to the qmmf lane; swizzled ones are an error, as it would misread their codes.
+fn untaken(mma4_b: bool) error{SwizzledWeightLane}!bool {
+    return if (mma4_b) error.SwizzledWeightLane else false;
 }
 
 /// Fast W4A16 BF16xFP4 or hardware FP16xFP4 decode dispatch (sk=1, wave-balanced BN=64/128, PDL WFIRST).
 fn w4a16DecodeMany(p: P, x: u64, k: usize, list: []const cuda.qmmf.Many, mma4_b: bool, in_f16: bool) !bool {
-    if (!p.own.fast_decode or p.rows == 0 or p.rows > 64 or list.len == 0 or list.len > 4) return false;
+    if (!p.own.fast_decode or p.rows == 0 or p.rows > decode_rows or list.len == 0 or list.len > 4) return untaken(mma4_b);
     var total_n: usize = 0;
     for (list) |it| {
-        if (it.w.mode != .fp4 or it.w.k != k or it.w.npad % 128 != 0) return false;
+        if (it.w.mode != .fp4 or it.w.k != k or it.w.npad % 128 != 0) return untaken(mma4_b);
         total_n += it.w.n;
     }
     const bi: usize = if (p.rows <= 16) 0 else if (p.rows <= 32) 1 else 2;
@@ -988,6 +993,8 @@ pub fn layer(p: P, i: usize) !void {
 
     const use_attn_fp4_prefill = p.prompt and p.rows >= 64 and p.own.sm12x_fp4 and p.w.attn_mma4 and
         c.hidden % 128 == 0 and qw % 128 == 0;
+    // the other wide prompt kernels read qmmf order alone
+    if (p.prompt and p.rows >= 64 and p.w.attn_mma4 and !use_attn_fp4_prefill) return error.SwizzledWeightLane;
     const use_f16_prefill = !use_attn_fp4_prefill and p.prompt and p.rows >= 128 and p.own.sm12x_fp4 and
         L.q.mode == .fp4 and L.k.mode == .fp4 and L.v.mode == .fp4 and L.gate.mode == .fp4 and L.o.mode == .fp4 and
         L.q.npad % 128 == 0 and L.k.npad % 128 == 0 and L.v.npad % 128 == 0 and L.gate.npad % 128 == 0 and L.o.npad % 128 == 0;
@@ -1603,4 +1610,8 @@ pub fn explain(err: anyerror) ?[]const u8 {
         error.BadNvfp4, error.UnexpectedTensor => "Muse Glimmer 1.5 checkpoint tensors did not match expected ModelOpt NVFP4 layout",
         else => null,
     };
+}
+
+test {
+    _ = @import("decode_rows_test.zig");
 }

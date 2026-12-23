@@ -1,4 +1,4 @@
-//! Host test steps of the small CUDA families (Spark 2.5, the Liquid families, dots.mocr) and the dense engine.
+//! Host test steps of the small CUDA families (Spark 2.5, Liquid, dots.mocr, Muse Glimmer NVFP4) and the dense engine.
 const std = @import("std");
 
 pub fn steps(b: *std.Build, host: std.Build.ResolvedTarget, cuda: *std.Build.Module, core: *std.Build.Module, lanes: *std.Build.Module, all: *std.Build.Step) void {
@@ -10,4 +10,5 @@ pub fn steps(b: *std.Build, host: std.Build.ResolvedTarget, cuda: *std.Build.Mod
     @import("cuda_dense.zig").host(b, dense, all);
     @import("nanbeige43_cuda.zig").host(b, @import("nanbeige43_cuda.zig").module(b, host, .debug, cuda, core, lanes, dense), all);
     @import("dots_mocr_cuda.zig").host(b, @import("dots_mocr_cuda.zig").module(b, host, .debug, cuda, core, lanes, dense), all);
+    @import("muse_glimmer_nvfp4_cuda.zig").host(b, @import("muse_glimmer_nvfp4_cuda.zig").module(b, host, .debug, cuda, core, lanes, dense), all);
 }

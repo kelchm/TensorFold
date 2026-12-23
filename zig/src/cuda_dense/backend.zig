@@ -576,7 +576,7 @@ pub fn Dense(comptime R: type) type {
                 }
                 at += n;
             }
-            const fused_nf: ?u64 = if (all_sampled and @hasDecl(R, "headNonfinite")) R.headNonfinite(x.e) else null;
+            const fused_nf: ?u64 = if (all_sampled and @hasDecl(R, "headNonfinite")) R.headNonfinite(x.e, total) else null;
             if (total > 0 and fused_nf == null) try x.draws.pickRange(x.m.s.logits, 0, total, ring);
             if (any_sampled) {
                 if (all_sampled) {

@@ -35,7 +35,7 @@ const Flagged = struct {
     pub fn layer(_: *const P, _: usize) !void {}
     pub fn final(_: *const P) !void {}
     pub fn projectHead(_: *const P, _: usize, _: usize) !void {}
-    pub fn headNonfinite(e: pass.Engine(Flagged)) ?u64 {
+    pub fn headNonfinite(e: pass.Engine(Flagged), _: usize) ?u64 {
         return e.own.flags.ptr;
     }
 };

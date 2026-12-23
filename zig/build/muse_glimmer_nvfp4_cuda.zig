@@ -16,3 +16,9 @@ pub fn module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         },
     });
 }
+
+pub fn host(b: *std.Build, m: *std.Build.Module, all: *std.Build.Step) void {
+    const run = b.addRunArtifact(b.addTest(.{ .root_module = m }));
+    b.step("test-muse-glimmer-nvfp4-cuda-host", "Muse Glimmer 1.5 NVFP4 on CUDA: decode rows, fused flags and swizzled weights without a GPU").dependOn(&run.step);
+    all.dependOn(&run.step);
+}
