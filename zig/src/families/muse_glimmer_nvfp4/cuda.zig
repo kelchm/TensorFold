@@ -53,6 +53,8 @@ pub const native = struct {
 
 pub const keeps_copied_prefixes = true;
 pub const prompt_tap_reach: usize = 2048;
+/// A decode round's most rows: past them head_nonfinite has no flags and no W4A16 kernel reads the mma4 layout.
+pub const decode_rows: usize = 64;
 pub const name = "Muse-Glimmer-1.5-30B";
 pub const model_type = "muse_glimmer";
 pub const formats: []const []const u8 = &.{ "modelopt-mixed", "modelopt-nvfp4" };
@@ -154,7 +156,7 @@ pub const Kernels = struct {
     df2_head_exact_shortlist_fn: [3]cuda.Function,
     df2_topk_shortlist_fn: cuda.Function,
     logits_f32: cuda.DeviceBuffer, // [round_rows, 202048] f32 for exact pre-softcap logits
-    head_nonfinite: cuda.DeviceBuffer, // [64] u32 fused nonfinite flags written by w4a16_head_softcap
+    head_nonfinite: cuda.DeviceBuffer, // [decode_rows] u32 fused nonfinite flags written by w4a16_head_softcap
 
     pub fn load(ctx: *const cuda.Context) !Kernels {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
@@ -165,7 +167,7 @@ pub const Kernels = struct {
         const prefill_v2 = cuda.nvfp4_prefill.loadOn(&prompt, true, false) catch null;
         var logits_f32 = try cuda.DeviceBuffer.alloc(ctx.d, dense.model.round_rows * 202048 * 4);
         errdefer logits_f32.free();
-        var head_nonfinite = try cuda.DeviceBuffer.alloc(ctx.d, 256);
+        var head_nonfinite = try cuda.DeviceBuffer.alloc(ctx.d, decode_rows * @sizeOf(u32));
         errdefer head_nonfinite.free();
         const df2_ring_attn_fn = try mod.function("tf_mg_df2_ring_attn");
         try df2_ring_attn_fn.allowDynamicShared(2 * 32 * 16 * 16);

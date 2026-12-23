@@ -50,6 +50,11 @@ pub fn Dense(comptime R: type) type {
         const D = @This();
         /// The recipe's opened tower (null: served without --vision); void for a text-only recipe.
         pub const Vision = if (Tower) |T| ?*T else void;
+        /// Rows one decode forward takes over every stream: the recipe's limit when its kernels stop short of a round.
+        pub const decode_rows: usize = if (@hasDecl(R, "decode_rows")) R.decode_rows else round_rows;
+        comptime {
+            if (decode_rows < max_window or decode_rows > round_rows) @compileError(R.name ++ ": decode_rows must hold a whole window and fit a round");
+        }
         gpa: std.mem.Allocator,
         d: *const cuda.Driver,
         e: pass.Engine(R),
@@ -217,7 +222,7 @@ pub fn Dense(comptime R: type) type {
 
         /// The round loop's facts: no draft head; host copies in windows up to 16 rows, streams sharing a forward.
         pub fn facts(_: *const D) lanes.Model {
-            return .{ .exact_width = max_window, .gpu_tokens = false, .mtp = false, .speculate = false, .hidden_rows = true, .batch_rows = round_rows, .max_streams = round_rows };
+            return .{ .exact_width = max_window, .gpu_tokens = false, .mtp = false, .speculate = false, .hidden_rows = true, .batch_rows = decode_rows, .max_streams = round_rows };
         }
 
         fn self(ptr: *anyopaque) *D {
@@ -495,7 +500,7 @@ pub fn Dense(comptime R: type) type {
 
         fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
             const x = self(ptr);
-            if (windows.len > round_rows) return error.RoundTooWide;
+            if (windows.len > decode_rows) return error.RoundTooWide;
             const chains = try x.gpa.alloc(pass.Chain, windows.len);
             defer x.gpa.free(chains);
             var depth_buf: [round_rows]u32 = undefined;
@@ -511,7 +516,7 @@ pub fn Dense(comptime R: type) type {
                 try l.rows.append(x.gpa, w.pending);
                 try l.rows.appendSlice(x.gpa, w.tokens);
                 const n = l.rows.items.len;
-                if (total + n > round_rows) return error.RoundTooWide;
+                if (total + n > decode_rows) return error.RoundTooWide;
                 var tree_d: ?[]const u32 = null;
                 var tree_a: ?[]const u64 = null;
                 if (w.parents) |parents| {
@@ -537,7 +542,6 @@ pub fn Dense(comptime R: type) type {
                 c.* = .{ .slot = l.slot, .p0 = l.base, .tokens = l.rows.items, .tree_depths = tree_d, .tree_anc = tree_a };
                 total += n;
             }
-            if (total > round_rows) return error.RoundTooWide;
             try x.forward(chains, false, 0, total);
             if (x.tap_layers.len > 0) x.tap_step_gen += 1;
             var at: usize = 0;

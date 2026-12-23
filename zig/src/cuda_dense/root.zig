@@ -34,6 +34,7 @@ test {
     _ = @import("native_test.zig");
     _ = @import("put_test.zig");
     _ = @import("device_fail_test.zig");
+    _ = @import("decode_rows_test.zig");
     _ = @import("images_test.zig");
     _ = @import("images_lane_test.zig");
 }
