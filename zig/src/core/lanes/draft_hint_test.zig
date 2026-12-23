@@ -115,6 +115,8 @@ const NoMaskSpy = struct {
     masked_windows: usize = 0,
     verify_calls: usize = 0,
     hinted_rows: usize = 0,
+    widest_round: usize = 0,
+    most_drafted: usize = 0, // windows with drafts in one round
 
     fn backend(s: *NoMaskSpy) be.Backend {
         var b = s.inner;
@@ -161,6 +163,14 @@ const NoMaskSpy = struct {
     fn verify(ptr: *anyopaque, ws: []const be.Window, out: []be.Verified) anyerror!void {
         const x = self(ptr);
         x.verify_calls += 1;
+        var rows: usize = 0;
+        var drafted: usize = 0;
+        for (ws) |w| {
+            rows += w.rows();
+            drafted += @intFromBool(w.rows() > 1);
+        }
+        x.most_drafted = @max(x.most_drafted, drafted);
+        x.widest_round = @max(x.widest_round, rows);
         for (ws) |w| {
             if (w.masks.len > 0) x.masked_windows += 1;
             if (w.rows() > 1) x.hinted_rows += w.rows() - 1;
@@ -338,4 +348,39 @@ test "draft hint: repeated misses trigger automatic bypass and preserve exact to
     try std.testing.expectEqual(@as(usize, 3), wrong.draft_calls);
     try std.testing.expect(hint.bypassed_rounds > 0);
     try std.testing.expectEqual(@as(usize, 0), spy.masked_windows);
+}
+
+test "draft hint: streams hinted in one shared round stay within its rows, their tokens unchanged" {
+    const prompts = [_][]const u32{ &.{ 3, 1, 4, 1, 5, 9 }, &.{ 2, 7, 1, 8, 2, 8 }, &.{ 5, 4, 3, 2, 1 } };
+    var alone: [prompts.len][]u32 = undefined;
+    var made: usize = 0;
+    defer for (alone[0..made]) |tokens| gpa.free(tokens);
+    for (prompts, &alone) |p, *tokens| {
+        var spy: NoMaskSpy = undefined;
+        tokens.* = (try runPlain(p, 24, null, false, null, &spy)).tokens;
+        made += 1;
+    }
+    var target: fake.Fake = .{ .gpa = gpa };
+    defer target.deinit();
+    var spy: NoMaskSpy = .{ .inner = target.backend() };
+    const most = 20; // one hinted window of 16 rows, and too few for a second
+    var cfg = try Config.init(gpa, .{ .exact_width = 16, .hidden_rows = true, .batch_rows = most, .copy_drafts = false }, 16, 15);
+    defer cfg.deinit(gpa);
+    var clock: fake.FixedClock = .{};
+    var engine = Engine.init(gpa, &cfg, spy.backend(), clock.clock());
+    defer engine.deinit();
+    var envelopes: [prompts.len]Envelope = undefined;
+    var hints: [prompts.len]draft_hint.Hint = undefined;
+    var streams: [prompts.len]sm.Stream = undefined;
+    for (prompts, alone, &envelopes, &hints, &streams) |p, tokens, *env, *hint, *s| {
+        env.* = .{ .want = tokens };
+        hint.* = draft_hint.Hint.init(env.rules(), null, .{});
+        s.* = try sm.Stream.init(gpa, .{ .id = "s", .prompt = p, .max_new = 24, .eos = &.{96}, .draft_hint = hint });
+    }
+    defer for (&streams) |*s| s.deinit(gpa);
+    for (&streams) |*s| try engine.addStream(s);
+    while (engine.activeCount() > 0) try engine.step();
+    try std.testing.expect(spy.most_drafted > 1); // several streams' hints were drafted in one round
+    try std.testing.expect(spy.widest_round <= most);
+    for (alone, &streams) |tokens, *s| try std.testing.expectEqualSlices(u32, tokens, s.emitted());
 }
